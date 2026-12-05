@@ -44,6 +44,9 @@ PERSON = (4.2, -1.8)  # where the person stands, metres
 PERSON_SIZE = (0.25, 0.15, 1.70)   # half width, half depth, height: the outline the detector reports
 RAYS = 45              # rays across the picture for reading() (one per 2 degrees)
 ROOM_OF = {"kitchen": "kitchen", "sofa": "living_room", "table": "dining_room"}   # the sim's furniture -> Jev's kind of room
+# the sim's things -> Jev's kinds of thing ahead (src/jev.js AHEAD); walls and the partition are "wall"
+AHEAD_OF = {"person": "person", "sofa": "seating", "table": "table", "shelf": "cabinet", "kitchen_fridge": "appliance", "kitchen_cooker": "appliance",
+            "kitchen_oven": "appliance", "kitchen_knob": "appliance", "kitchen_bin": "box", "kitchen": "cabinet"}
 ROOM_NAMES = ("kitchen", "living_room", "bedroom", "bathroom", "dining_room", "office", "hallway")   # src/jev.js ROOMS
 
 
@@ -255,10 +258,13 @@ class Robot:
             if not rays: return {"top": 0.0, "bottom": 1.0, "left": 0.0, "right": 1.0}
             return {"top": 0.0, "bottom": 1.0, "left": min(rays) / len(seen), "right": (max(rays) + 1) / len(seen)}
         best = max(share, key=share.get)
+        nearest = min(seen[third:-third], key=lambda s: s[1])[0]   # the nearest thing in the middle third
+        ahead = next((v for k, v in AHEAD_OF.items() if nearest.startswith(k)), "wall")
         out = {
             "room_where": {"box": box([i for i, r in enumerate(room_at) if r == best])},
             "path_ahead": {"score": near(seen[third:-third])}, "open_left": {"score": near(seen[:third])}, "open_right": {"score": near(seen[-third:])},
             "thing_in_path": {"noul": 0.0},
+            "thing_ahead": {"choice": ahead, "probabilities": {k: 1.0 if k == ahead else 0.0 for k in set(AHEAD_OF.values()) | {"wall"}}},
             "person_visible": {"noul": 1.0 if any(name == "person" for name, _ in seen) else 0.0},
             # the kind of room: the one whose furniture takes up most of the furniture in the picture
             "room": {"choice": best, "probabilities": share},

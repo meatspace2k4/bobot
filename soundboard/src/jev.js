@@ -2,7 +2,8 @@
 //
 // Jev makes the judgments ("how close is the thing ahead", "which room is this"); the code below decides
 // what to do with them. All question wording and every threshold is in this file.
-//   reads   -> reflex(): slow / stop / veer while driving (nav.js applies it)
+//   reads   -> reflex(): slow / stop / veer while driving (nav.js applies it), and what the thing ahead is,
+//              for the warning
 //   room    -> places: where each kind of room was seen on the map (agent.js drives to them)
 //   person  -> shown to the local model along with the other levels
 //
@@ -30,6 +31,19 @@ const ROOMS = {
   hallway: 'A hallway, corridor or entrance: a narrow passage with doors, coats or shoes.',
 };
 
+// What the thing ahead is: the options Jev picks from, and the words the warning uses for each.
+const AHEAD = {
+  wall: ['A wall, a partition or a closed door.', 'a wall'],
+  person: ['A person: legs, feet or shoes being worn.', 'a person'],
+  seating: ['A sofa, an armchair or a chair.', 'a chair or sofa'],
+  table: ['A table or a desk, or one of its legs.', 'a table'],
+  cabinet: ['A cupboard, a kitchen unit, a shelf, a chest of drawers or a wardrobe.', 'a cupboard'],
+  appliance: ['A fridge, an oven, a washing machine or another appliance.', 'an appliance'],
+  box: ['A box, a bag, a bin or a basket.', 'a box or bin'],
+  small_object: ['A cable, a shoe, a toy or another small loose object.', 'a small object'],
+  pet: ['A cat, a dog or another animal.', 'a pet'],
+};
+
 function questions(goalPlace) {
   const q = {
     path_ahead: {
@@ -46,6 +60,11 @@ function questions(goalPlace) {
       type: 'score',
       instructions: 'How close is the nearest thing standing on the floor in the right third of `camera`?',
       criteria: CLEAR_LEVELS('on the right of the picture'),
+    },
+    thing_ahead: {
+      type: 'choice',
+      instructions: 'What is the nearest thing standing on the floor in the middle third of `camera`?',
+      criteria: Object.fromEntries(Object.entries(AHEAD).map(([k, v]) => [k, v[0]])),
     },
     thing_in_path: {
       type: 'noul',
@@ -114,6 +133,7 @@ export class Jev {
         at: performance.now(), ms: Math.round(performance.now() - t0), pose, cam,
         path: a.path_ahead.score, left: a.open_left.score, right: a.open_right.score,
         thing: a.thing_in_path.noul, person: a.person_visible.noul,
+        what: a.thing_ahead.choice, whatP: a.thing_ahead.probabilities[a.thing_ahead.choice],
         room: a.room.choice, roomP: a.room.probabilities[a.room.choice], roomFits: a.room_fits.noul,
         atGoal: goal ? a.at_goal.noul : null, goal,
         roomBox: a.room_where.box, goalBox: goal ? a.goal_where.box : null,
@@ -160,8 +180,10 @@ export class Jev {
     const r = this.fresh;
     if (!r) return null;
     const veer = Math.abs(r.left - r.right) < 0.5 ? 0 : r.left < r.right ? -1 : 1; // + = right
-    if (r.path >= 2.5) return { speed: 0, veer, why: 'Jev: something right in front' };
-    if (r.path >= 1.5) return { speed: 0.4, veer, why: 'Jev: something close ahead' };
+    // what it is: Jev's pick when it is more likely than not, else just "something"
+    const what = r.whatP > 0.5 ? AHEAD[r.what][1] : 'something';
+    if (r.path >= 2.5) return { speed: 0, veer, why: `Jev: ${what} right in front` };
+    if (r.path >= 1.5) return { speed: 0.4, veer, why: `Jev: ${what} close ahead` };
     if (r.thing > 0.7) return { speed: 0.4, veer, why: 'Jev: object on the floor ahead' };
     return { speed: 1, veer: 0, why: '' };
   }
@@ -173,6 +195,7 @@ export class Jev {
     const level = (s) => ['open floor far ahead', 'clear for a few robot lengths', 'object about one robot length away', 'object right in front'][Math.round(s)];
     return {
       ahead: level(r.path), left: level(r.left), right: level(r.right),
+      nearest_thing_ahead: r.whatP > 0.5 ? AHEAD[r.what][1] : 'cannot tell',
       object_on_floor_ahead: r.thing > 0.7 ? 'yes' : r.thing < 0.3 ? 'no' : 'unsure',
       person_in_view: r.person > 0.7 ? 'yes' : r.person < 0.3 ? 'no' : 'unsure',
       room: r.roomFits > 0.7 && r.roomP > 0.7 ? r.room.replace('_', ' ') : 'cannot tell',
@@ -183,7 +206,7 @@ export class Jev {
     const r = this.fresh;
     return {
       status: this.status,
-      reads: r ? { path: r.path, left: r.left, right: r.right, thing: r.thing, person: r.person, room: r.room, roomP: r.roomP, roomFits: r.roomFits, ms: r.ms } : null,
+      reads: r ? { path: r.path, left: r.left, right: r.right, thing: r.thing, person: r.person, what: r.what, whatP: r.whatP, room: r.room, roomP: r.roomP, roomFits: r.roomFits, ms: r.ms } : null,
       places: [...this.places].map(([name, p]) => ({ name, x: p.x, y: p.y })),
     };
   }
