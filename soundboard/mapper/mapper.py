@@ -38,6 +38,7 @@ RES = 0.10            # metres per map cell
 FLOOR_UP = 0.8        # a surface is floor when its normal is this close to straight up (cosine)
 PATCH = 14            # pixels: the depth model's patch size
 BODY_TOP = 0.60     # a thing lower than this is something Beni can hit
+PERSON = 0.5          # metres: a person's width; what a search has to be able to tell apart
 STRIDE = 4            # every STRIDE-th pixel of the depth picture is one ray
 L_OCC, L_FREE, L_MAX = 0.85, -0.40, 3.5   # log-odds: one "occupied" vote (p 0.7), one "free" vote (p 0.4), clamp
 CLEARANCE = 2         # cells kept between a route and anything occupied (Beni is 0.19 m across the wheels)
@@ -84,7 +85,8 @@ class Grid:
         self.L = {}        # cell -> log-odds of being occupied
         self.rev = self.frames = 0
         self.viewed = set()   # cells the camera has looked at since look(): what a search has covered
-        self.mapped = None    # the camera pose of the last picture put into the map
+        self.stops = set()    # cells where a looked-along ray's floor ended at something (placed roughly, far away)
+        self.mapped = None   # the camera pose of the last picture put into the map
         self.last = None   # (floor mask, world x, world y) of the latest picture's floor points, for /point
         self.lock = threading.Lock()
 
@@ -126,6 +128,26 @@ class Grid:
         keep = ehit | (np.arange(len(ex)) % (STRIDE * STRIDE) == 0)   # every edge; one floor ray in STRIDE x STRIDE
         ex, ey, er, ehit = ex[keep], ey[keep], er[keep], ehit[keep]
         hx, hy = wx[hit], wy[hit]                           # things in the bottom row are marked, with no ray to them
+        # What the camera has looked at, for a search: in every picture column, the whole way from the lens to the
+        # farthest floor in that column, however far (a person standing anywhere along it would have been in the
+        # picture). Whatever that floor ends at stands at its end, known to one picture row: the cells that row
+        # covers there are a stop.
+        cols = np.arange(fwd.shape[1])
+        f = (fwd.shape[1] / 2) / math.tan(math.radians(HFOV_DEG / 2))
+        fr = np.where(floor & (down * f >= fwd), rng, 0.0)   # floor at least one picture row below the horizon: it can be placed
+        top = fr.argmax(0)
+        has = fr[top, cols] > 0
+        qx, qy, qr = wx[top, cols][has] - cx, wy[top, cols][has] - cy, fr[top, cols][has]
+        seen, stops = set(), set()
+        if len(qr):
+            row = qr * qr / (h * f)                          # the depth of floor one picture row covers at the ray's end
+            vf = np.linspace(0.0, 1.0, int(math.ceil(float(qr.max()) / (RES / 2))) + 1, dtype=np.float32)[None, :]
+            vx, vy = cx + qx[:, None] * vf, cy + qy[:, None] * vf
+            seen = set(map(tuple, np.unique(np.stack([np.round(vx / RES), np.round(vy / RES)], -1).reshape(-1, 2).astype(np.int32), axis=0).tolist()))
+            sf = 1.0 + (row / qr)[:, None] * np.linspace(0.0, 1.0, int(math.ceil(float(row.max()) / (RES / 2))) + 1, dtype=np.float32)[None, :]
+            sx, sy = cx + qx[:, None] * sf, cy + qy[:, None] * sf
+            stops = set(map(tuple, np.unique(np.stack([np.round(sx / RES), np.round(sy / RES)], -1).reshape(-1, 2).astype(np.int32), axis=0).tolist()))
+            stops -= seen
         # A ray clears the floor up to its end less the depth of floor its own picture row covers there
         # (the end is known to a row, no better); longer rays are cut at `far`.
         er = np.maximum(er, 1e-6)
@@ -145,7 +167,8 @@ class Grid:
         with self.lock:
             for cell in free: self.L[cell] = max(-L_MAX, self.L.get(cell, 0.0) + L_FREE)
             for cell in occ: self.L[cell] = min(L_MAX, self.L.get(cell, 0.0) + L_OCC)
-            self.viewed |= free | occ
+            self.viewed |= free | occ | seen
+            self.stops = (self.stops - seen | stops) - free
             self.last = (floor, wx, wy)
             self.rev += 1; self.frames += 1
         return len(free), len(occ)
@@ -214,8 +237,8 @@ class Grid:
     def look(self):
         """A search begins: nothing has been looked at yet. -> the picture count now."""
         with self.lock:
-            self.viewed = set()
-            self.mapped = None   # the next picture is mapped wherever it is taken from
+            self.viewed, self.stops = set(), set()
+            self.mapped = None  # the next picture is mapped wherever it is taken from
             return self.frames
 
     def repeat(self, pose):
@@ -255,19 +278,34 @@ class Grid:
                 "end": {"x": pts[-1][0], "y": pts[-1][1]}, "path": [{"x": x, "y": y} for x, y in pts[::3] + pts[-1:]]}
 
     def frontiers(self, fx, fy):
-        """Edges of what the camera has looked at since look(): reachable looked-at cells next to floor it has
-        not looked at (mapped or not), grouped. With nothing mapped before, these are the edges of the map."""
+        """Where space the camera has not looked at since look() can be seen from: floor joined to Beni's (mapped,
+        or looked at from afar) right beside such space, with nothing standing between (no occupied cell, no
+        stop), grouped. Each: the spot of the group nearest Beni by the way there (x, y), a cell of the
+        not-looked-at space beside it to turn the camera to (lx, ly), the group's width, the length of the way."""
         with self.lock:
+            wall = {(a + i, b + j) for a, b in self.stops for i in (-1, 0, 1) for j in (-1, 0, 1)}   # stops are placed roughly
+            solid = lambda c: self.state(c) is True or c in wall
             blocked = self.blocked()
             start = self.nearest((round(fx / RES), round(fy / RES)), blocked)
-            if not start: return []
-            steps, q, edge = {start: 0}, deque([start]), set()
+            steps, q = ({start: 0}, deque([start])) if start else ({}, deque())
             while q:
                 c = q.popleft()
-                if c in self.viewed and any((n := (c[0] + i, c[1] + j)) not in self.viewed and self.state(n) is not True for i, j in NB4): edge.add(c)
                 for i, j in NB4:
                     n = (c[0] + i, c[1] + j)
-                    if n not in steps and n not in blocked and self.state(n) is False: steps[n] = steps[c] + 1; q.append(n)
+                    if n not in steps and n not in blocked and n not in wall and (self.state(n) is False or n in self.viewed):
+                        steps[n] = steps[c] + 1; q.append(n)
+            # Only floor joined to Beni's is an edge: over mapped floor, and over floor looked at from afar up to
+            # where something stands (what was looked at can lie past a wall; nothing joins it to here).
+            edge = {}                                        # cell -> its neighbours not looked at
+            for c in steps:
+                open_ = [n for i, j in NB4 if (n := (c[0] + i, c[1] + j)) not in self.viewed and not solid(n)]
+                if open_: edge[c] = open_
+        sx, sy = fx / RES, fy / RES
+
+        def clear(n):
+            k = int(math.hypot(n[0] - sx, n[1] - sy) * 2) + 1
+            return not any(solid(c) for t in range(1, k) if (c := (round(sx + (n[0] - sx) * t / k), round(sy + (n[1] - sy) * t / k))) != n)
+
         out, seen = [], set()
         for c in edge:
             if c in seen: continue
@@ -277,10 +315,20 @@ class Grid:
                 for i, j in NB8:
                     n = (g[0] + i, g[1] + j)
                     if n in edge and n not in seen: seen.add(n); q.append(n)
-            if len(group) * RES < 2 * BODY_R: continue   # narrower than Beni
-            mx, my = sum(g[0] for g in group) / len(group), sum(g[1] for g in group) / len(group)
-            rep = min(group, key=lambda g: math.hypot(g[0] - mx, g[1] - my))
-            out.append({"x": rep[0] * RES, "y": rep[1] * RES, "width": round(len(group) * RES, 1), "dist": round(steps[rep] * RES, 1)})
+            if len(group) * RES < PERSON: continue          # narrower than a person
+            # In line of sight from where Beni stands (nothing known to stand on the straight line to it): it is
+            # looked at by turning to it, from here. Only space hidden from here is driven to.
+            opens = {n for g in group for n in edge[g]}
+            vis = next((n for n in sorted(opens, key=lambda n: math.hypot(n[0] - sx, n[1] - sy)) if clear(n)), None)
+            if vis:
+                out.append({"x": fx, "y": fy, "lx": vis[0] * RES, "ly": vis[1] * RES, "width": round(len(group) * RES, 1), "dist": 0.0})
+                continue
+            at = min(group, key=steps.get)
+            near = {n for g in group if (steps[g] - steps[at]) * RES <= 1.0 for n in edge[g]}   # not looked at, within a metre of there
+            mx, my = sum(n[0] for n in near) / len(near), sum(n[1] for n in near) / len(near)
+            look = min(near, key=lambda n: math.hypot(n[0] - mx, n[1] - my))
+            out.append({"x": at[0] * RES, "y": at[1] * RES, "lx": look[0] * RES, "ly": look[1] * RES,
+                        "width": round(len(group) * RES, 1), "dist": round(steps[at] * RES, 1)})
         out.sort(key=lambda f: f["dist"])
         return [{"id": i + 1, **f} for i, f in enumerate(out)]
 

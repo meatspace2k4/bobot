@@ -1,19 +1,21 @@
 // Agent: gets Beni to a goal — a person, or a place such as "the kitchen".
 //
 // Who does what:
-//   the local model (brain) picks where to look next, from options this file lays out, reading Jev's levels;
-//   the mapper's planner turns the pick into headings, and nav follows them, replanning as the map grows;
+//   the mapper knows what the camera has looked at: in every picture, all the way to where the floor ends.
+//   What is left is behind Beni, or hidden (round a corner, behind something). The mapper lists the spots
+//   such space can be seen from; the nearest is next: turning to it where Beni stands, or the planner's
+//   headings to it, followed by nav, and moving on the moment the map says it has been looked at;
 //   Jev reads every camera picture: its levels slow or stop the drive (nav) and say which room is in view;
 //   the robot's own detector finds people (device/data/tracking/target_data).
 //
 //   standing    stand up if sitting
-//   thinking    the local model is choosing among: each reachable edge of unmapped space, a turn, giving up
-//   exploring   driving to the chosen edge; the map and the options change on the way
-//   turning     turning the body to look another way
+//   thinking    no one in sight: where is space not looked at yet?
+//   exploring   on the way to the nearest spot it can be seen from
+//   facing      there: turning the camera to it
 //   going       place goal: driving to where Jev saw that place
 //   approaching person goal: the person is selected, the head stays on them (Spotlight), the camera tilts up
-//               to keep their head in the picture, and Beni drives toward the head's bearing until the
-//               robot's measured distance to them is `stopAt`
+//               to keep their head in the picture, and Beni follows the map's route to where they are until
+//               the robot's measured distance to them is `stopAt`
 //   with        stopped at that distance, head and camera still on them
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -37,8 +39,10 @@ export class Finder {
     this.goal = null; // { kind: 'person', want } | { kind: 'place', name, key }
     this.targetId = null;
     this.pitch = 0; // camera pitch held while attending to a person, -1..1, + = up
-    this.history = []; // what was tried and how it went, for the local model
-    this.doing = null; // the option being carried out
+    this.dead = []; // space still not looked at after turning to it, or with no way to where it can be seen from, this search
+    this.way = null; // the planner's latest answer for the way to the person
+    this.checked = null; // the picture count at the last check of the spot being driven to
+    this.doing = null; // { point, look }: the spot being driven to, and the not-looked-at space to turn the camera to there
     this.busy = false;
     setInterval(() => this.tick().catch((e) => { this.busy = false; this.fail(e.message); }), 100);
   }
@@ -59,7 +63,8 @@ export class Finder {
     if (this.phase !== 'idle') await this.stop();
     this.goal = goal;
     this.note = '';
-    this.history = [];
+    this.dead = [];
+    this.way = null;
     this.nav.cancel();
     this.since = await this.mapper.look(); // the search covers what the camera looks at from now on
     if (this.since == null) return this.fail('the mapper is not running');
@@ -112,7 +117,7 @@ export class Finder {
       return;
     }
 
-    const looking = this.phase === 'thinking' || this.phase === 'exploring' || this.phase === 'turning';
+    const looking = this.phase === 'thinking' || this.phase === 'exploring' || this.phase === 'facing';
     if (looking && this.goal.kind === 'person') {
       const t = this.pick();
       if (t) return this.lockOn(t);
@@ -134,17 +139,48 @@ export class Finder {
       return;
     }
 
-    if (this.phase === 'exploring' || this.phase === 'turning') {
-      if (nav.active) return;
-      this.history.push(`${this.doing.text} -> ${nav.phase === 'arrived' ? 'done, goal not in view yet' : nav.phase === 'blocked' ? 'blocked by something' : 'interrupted'}`);
-      if (this.history.length > 6) this.history.shift();
-      this.phase = 'thinking';
+    // On the way to the spot, or there and turning the camera to the space not looked at. The moment the map
+    // says that space has been looked at (often on the way), on to the next. Still not looked at after
+    // turning to it, or no way there: not picked again.
+    if (this.phase === 'exploring' || this.phase === 'facing') {
+      const p = this.doing.point;
+      if (!nav.active) {
+        if (this.phase === 'exploring' && nav.phase === 'arrived') {
+          this.phase = 'facing';
+          return nav.face(Math.atan2(this.doing.look.y - b.camPose.y, this.doing.look.x - b.camPose.x), 'agent');
+        }
+        this.dead.push(this.doing.look);
+        this.phase = 'thinking';
+        return;
+      }
+      if (this.mapper.map?.frames === this.checked) return; // no new picture since the last check
+      this.checked = this.mapper.map?.frames;
+      this.busy = true;
+      try {
+        const fr = await this.mapper.frontiers(b.pose);
+        if (!fr || !this.doing || (this.phase !== 'exploring' && this.phase !== 'facing')) return;
+        const d = this.doing, near = (ax, ay, q) => Math.hypot(ax - q.x, ay - q.y) < 0.5;
+        // Turning where Beni stands: done when that space is off the list. On the way somewhere: Beni stays on
+        // its way while the list still has that spot or that space, and when it has neither goes on to the
+        // next spot to drive to (turning to what is in sight waits until Beni is standing there).
+        if (!d.far) { if (!fr.some((f) => near(f.lx, f.ly, d.look))) this.phase = 'thinking'; return; }
+        const drives = fr.filter((f) => f.dist > 0);
+        if (drives.some((f) => near(f.lx, f.ly, d.look) || near(f.x, f.y, d.point))) return;
+        if (drives.some((f) => !this.dead.some((p) => near(f.lx, f.ly, p)))) this.decide(drives);
+        else { nav.cancel(); this.phase = 'thinking'; }
+      } finally { this.busy = false; }
       return;
     }
 
     if (this.phase === 'thinking') {
       if (!(this.mapper.map?.frames > this.since)) return; // no picture since the search began yet
-      return this.decide();
+      this.busy = true;
+      try {
+        const fr = await this.mapper.frontiers(b.pose);
+        if (!fr) return this.fail('the mapper is not running');
+        if (this.phase === 'thinking') this.decide(fr);
+      } finally { this.busy = false; }
+      return;
     }
 
     // ---- person: approaching / with ----
@@ -169,16 +205,30 @@ export class Finder {
     const box = b.targets.find((t) => t.id === this.targetId);
     if (box) this.pitch = clamp(this.pitch + LOOK_GAIN * (HEAD_AT - (box.y - box.h / 2)), -1, 1);
 
-    // One controller for approaching and for staying with them: the body keeps facing the person and keeps
-    // `stopAt` metres from them, driving forward when farther and backing away when nearer. It never stops
-    // being commanded, so Beni cannot creep or turn on its own while it waits.
-    // Spotlight keeps the head on the person, so the head angle is their bearing from the body.
+    // One controller for approaching and for staying with them: Beni keeps `stopAt` metres from the person,
+    // driving forward when farther and backing away when nearer. It never stops being commanded, so Beni
+    // cannot creep or turn on its own while it waits.
+    // Spotlight keeps the head on the person, so the head angle is their bearing from the body, and with the
+    // measured distance that is where they are on the map. Approaching, the body follows the map's route to
+    // that spot (round whatever is between), as nav does; at `stopAt` it faces them.
     const g = b.gimbalRad; // + = person to the right
-    const turn = clamp(1.5 * g, -1, 1) * this.cap;
+    const pose = b.pose;
+    const now = performance.now();
+    if (d != null && pose && now - (this.asked ?? 0) > 300) {
+      this.asked = now;
+      const at = { x: pose.x + d * Math.cos(pose.yaw - g), y: pose.y + d * Math.sin(pose.yaw - g) };
+      this.mapper.heading(pose, at).then((r) => { this.way = r; });
+    }
+    let fwd = 0, turn = clamp(1.5 * g, -1, 1) * this.cap;
+    if (this.phase === 'with') {
+      if (d != null && Math.abs(g) < 0.5) fwd = this.cap * clamp((d - this.stopAt) / 0.6, -1, 1);
+    } else if (this.way && pose && d != null) {
+      const err = wrap(this.way.heading - pose.yaw);
+      turn = clamp(-1.5 * err, -1, 1) * this.cap; // stick + = right = yaw decreasing
+      if (Math.abs(err) < 0.5) fwd = this.cap * clamp((d - this.stopAt) / 0.6, 0, 1);
+    }
     const obs = b.obstacleCm;
-    const clear = obs == null || obs >= 50;
-    let fwd = d != null && Math.abs(g) < 0.5 ? this.cap * clamp((d - this.stopAt) / 0.6, -1, 1) : 0;
-    if (fwd > 0 && !clear) { fwd = 0; this.note = 'something in the way'; }
+    if (fwd > 0 && obs != null && obs < 50) { fwd = 0; this.note = 'something in the way'; }
     b.drive(fwd, turn, 0, this.pitch);
 
     if (this.phase === 'approaching' && d != null && d <= this.stopAt + 0.1) {
@@ -187,40 +237,19 @@ export class Finder {
     } else if (this.phase === 'with' && d != null && d > this.stopAt + 0.5) this.phase = 'approaching'; // they walked off
   }
 
-  // Lay out the options, let the local model pick, act on the pick.
-  async decide() {
-    this.busy = true;
-    try {
-      const pose = this.beni.pose;
-      if (!this.brain.up) return this.fail('the local model is not running');
-      const fr = await this.mapper.frontiers(pose);
-      if (!fr) return this.fail('the mapper is not running');
-      if (!fr.length) return this.fail('looked everywhere Beni can get to'); // nothing left that a turn or a drive would show
-      const options = fr.slice(0, 6).map((f) => ({
-        key: `explore_${f.id}`, point: { x: f.x, y: f.y },
-        text: `unexplored opening ${f.dist.toFixed(1)} m away, ${bearingWords(wrap(Math.atan2(f.y - pose.y, f.x - pose.x) - pose.yaw))}, ${f.width.toFixed(1)} m wide`,
-      }));
-      options.push(
-        { key: 'turn_left', turn: Math.PI / 2, text: 'turn to face left and look there' },
-        { key: 'turn_right', turn: -Math.PI / 2, text: 'turn to face right and look there' },
-        { key: 'turn_around', turn: Math.PI, text: 'turn around and look behind' },
-        { key: 'give_up', text: 'stop: there is nowhere left to look' },
-      );
-      this.note = 'thinking…';
-      const goal = this.goal.kind === 'person' ? 'find a person' : `reach ${this.goal.name}`;
-      const ans = await this.brain.decide({
-        goal, sees: this.jev.describe(), places: [...this.jev.places.keys()].map((k) => k.replace('_', ' ')),
-        history: this.history, options: options.map(({ key, text }) => ({ key, text })),
-      });
-      if (this.phase !== 'thinking') return; // stopped, or the goal came into view meanwhile
-      const o = options.find((x) => x.key === ans.choice);
-      this.doing = o;
-      this.note = ans.why;
-      this.say(`Beni chose: ${o.text}${ans.why ? ` (${ans.why})` : ''}`);
-      if (o.key === 'give_up') return this.fail('nowhere left to look');
-      if (o.point) { this.phase = 'exploring'; this.nav.goTo(o.point, 'agent'); }
-      else { this.phase = 'turning'; this.nav.face(wrap(this.beni.camPose.yaw + o.turn), 'agent'); }
-    } finally { this.busy = false; }
+  // No one in the pictures so far. Is there space the camera has not looked at, beside floor Beni can get to?
+  // The mapper lists the spots such space can be seen from, nearest first: the nearest is next (when it is
+  // where Beni stands, that is just turning to it). None: everywhere Beni can get to has been looked at.
+  decide(all) {
+    const pose = this.beni.pose;
+    const fr = all.filter((f) => !this.dead.some((p) => Math.hypot(f.lx - p.x, f.ly - p.y) < 0.5));
+    if (!fr.length) return this.fail('looked everywhere Beni can get to: no one');
+    const f = fr[0];
+    this.doing = { point: { x: f.x, y: f.y }, look: { x: f.lx, y: f.ly }, far: f.dist > 0 };
+    this.note = `looking ${bearingWords(wrap(Math.atan2(f.ly - pose.y, f.lx - pose.x) - pose.yaw))}, ${f.dist.toFixed(1)} m away`;
+    this.phase = 'exploring';
+    this.checked = this.mapper.map?.frames;
+    this.nav.goTo(f, 'agent');
   }
 
   async lockOn(t) {
