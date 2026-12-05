@@ -81,6 +81,7 @@ class Grid:
         self.L = {}        # cell -> log-odds of being occupied
         self.rev = self.frames = 0
         self.viewed = set()   # cells the camera has looked at since look(): what a search has covered
+        self.mapped = None    # the camera pose of the last picture put into the map
         self.last = None   # (floor mask, world x, world y) of the latest picture's floor points, for /point
         self.lock = threading.Lock()
 
@@ -196,7 +197,22 @@ class Grid:
         """A search begins: nothing has been looked at yet. -> the picture count now."""
         with self.lock:
             self.viewed = set()
+            self.mapped = None   # the next picture is mapped wherever it is taken from
             return self.frames
+
+    def repeat(self, pose):
+        """Is this picture from the pose the last mapped picture was taken from? Then it is counted and not
+        mapped again. The same pose: the lens within half a map cell, and the view turned or tilted by less
+        than half a cell at the picture's reach."""
+        with self.lock:
+            m = self.mapped
+            turn = RES / 2 / reach(pose["h"], 504)
+            wrap = lambda a: abs(math.atan2(math.sin(a), math.cos(a)))
+            if m and math.hypot(pose["x"] - m["x"], pose["y"] - m["y"]) < RES / 2 and all(wrap(pose[k] - m[k]) < turn for k in ("yaw", "pitch", "roll")):
+                self.frames += 1
+                return True
+            self.mapped = pose
+            return False
 
     def measured(self, x, y, yaw, r):
         """The robot's own range sensor: something is r metres ahead of (x, y) along yaw."""
@@ -308,6 +324,7 @@ def main():
                 seen = resp.headers.get("X-Seq"); pose = json.loads(resp.headers["X-Pose"]); jpeg = resp.read()
         except OSError:
             time.sleep(1); continue
+        if GRID.repeat(pose): continue
         GRID.add(*level(*depth.points(Image.open(io.BytesIO(jpeg))), pose), pose)
 
 
