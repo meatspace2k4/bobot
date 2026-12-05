@@ -220,6 +220,7 @@ class Sim:
         self._sat = False
         self._unfold = False
         self.head = HeadModel()   # ch2 -> head yaw target (rate)
+        self.lean = {}            # joint -> radians its standing pose is moved by (a body pose held by the legs)
         so = ort.SessionOptions()
         so.intra_op_num_threads = so.inter_op_num_threads = 1   # a small net: worker threads only spin
         self.pol = ort.InferenceSession(str(pol), so, providers=["CPUExecutionProvider"])
@@ -310,7 +311,7 @@ class Sim:
                     d.ctrl[self.ja[n]] = 0.         # disabled: wheels unpowered; unknown head: not driven
                     continue
                 damp = KNEE_DAMPING if n in ("L2", "R2") else 1.
-                d.ctrl[self.ja[n]] = torque(n, d.qpos[self.jq[n]], d.qvel[self.jv[n]], a[i], damp)
+                d.ctrl[self.ja[n]] = torque(n, d.qpos[self.jq[n]], d.qvel[self.jv[n]], a[i] + self.lean.get(n, 0.) / SCALE[n], damp)
             if "head_roll_joint" in self.ja:
                 hr = "head_roll_joint"
                 d.ctrl[self.ja[hr]] = torque(hr, d.qpos[self.jq[hr]], d.qvel[self.jv[hr]], 0.)

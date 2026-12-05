@@ -20,8 +20,12 @@ while (Date.now() - t0 < 180000) {
   if (g && (!goal || Math.hypot(g.x - goal.x, g.y - goal.y) > 0.3)) { goal = g; legs.push(`(${g.x.toFixed(1)}, ${g.y.toFixed(1)})`); }
   if (phase === 'with' || phase === 'idle') break;
 }
-const s = await sim(), p = s.true_pose, d = Math.hypot(PERSON[0] - p[0], PERSON[1] - p[1]);
+if (last.find.phase === 'with') await sleep(4000); // the camera settling on their head
+const all = (await (await fetch('http://127.0.0.1:8767/api/state')).json()).data;
+const s = all.sim, p = s.true_pose, d = Math.hypot(PERSON[0] - p[0], PERSON[1] - p[1]);
+const up = -all.topics['device/data/robot/sdk_sensor_batch'].data.gimbal_imu[0].euler[1] * 180 / Math.PI;
+const box = (await (await fetch('http://127.0.0.1:8767/api/vision/targets')).json()).data?.targets?.[0];
 console.log(`ended ${last.find.phase}${last.find.note ? ` (${last.find.note})` : ''} after ${((Date.now() - t0) / 1000).toFixed(0)} s: looked from ${legs.join(' ')}, ${path.toFixed(1)} m driven`);
-console.log(`touched: ${s.touched.join(', ') || 'nothing'}; ${d.toFixed(2)} m from the person`);
+console.log(`touched: ${s.touched.join(', ') || 'nothing'}; ${d.toFixed(2)} m from the person; camera tilted up ${up.toFixed(1)} deg${box ? `, the top of their outline ${(box.center_pos_y - box.height / 720 / 2).toFixed(2)} of the way down the picture` : ''}`);
 ws.close(); await sleep(200);
 process.exit(last.find.phase === 'with' && !s.touched.length ? 0 : 1);

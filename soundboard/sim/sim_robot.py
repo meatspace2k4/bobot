@@ -10,9 +10,10 @@ What is simulated and how:
   posture   /api/stand -> the sim's sit / stand (leg motors, then the policy)
   picture   the head camera, rendered at the field of view in mapper/camera.json, as /api/video/stream
   pose      /api/odom is the sim's true position and heading (no odometry error is modelled)
-  pose      the pitch intent goes to the Beni model's policy as its body pitch command. The policy does not
-            follow pose commands (see POSE_GESTURES), so the camera stays level and the gestures that are a
-            pose command on the robot (nod, tilt_curious, crouch_shy) are refused
+  pose      the pitch intent is carried out by the Beni model's legs: the hips take the pose at which Beni
+            balances with the camera at that pitch (worked out from the model, see Robot.tilts). The policy
+            does not follow its own pose commands (see POSE_GESTURES), so the gestures that are a pose
+            command on the robot (nod, tilt_curious, crouch_shy) are refused
   gestures  shake_head and happy_wiggle: the daemon's curves on the head yaw joint and the turn command
   tilt      gimbal_imu euler in /api/state is the camera's true roll and pitch
   people    /api/vision/targets is the person's outline projected into the picture when a ray from the
@@ -34,7 +35,7 @@ from beni_sim import Sim, DT, DECIMATION
 
 HFOV = math.radians(json.loads((HERE.parent / "mapper" / "camera.json").read_text())["hfov_deg"])
 W, H, FPS = 960, 720, 10
-PITCH_UP = 1.0         # sign of the policy's pitch command that raises the camera (unobservable: see below)
+TILT_MAX = math.radians(45)   # camera pitch at the pitch channel's end (the bench sim's --tilt-max)
 # The policies in open-beni and BENI_PARKOUR are given the pose command but were trained with no reward for
 # following it: a full +-0.1 rad pitch or roll command, or 0.10 / 0.12 m height, moves the body by under
 # 0.5 degrees and 2 mm. So the gestures that are a pose command on the robot cannot be played here.
@@ -97,10 +98,34 @@ class Robot:
         self.touched = set()   # everything Beni has bumped into since the sim started
         self.gesture = None    # {kind, t, dur}: the gesture being played
         self.pose = (0.0, 0.0, 0.11)   # body pitch, roll (rad) and height (m) asked of the policy
+        # Camera pitch is carried out by the legs. From the Beni model: with the hips moved by dq, Beni balances
+        # where its centre of mass is over the wheel axle, and that is a body pitch (and so a camera pitch)
+        # for every dq. tilts: rows of (camera pitch, dq, body pitch), by camera pitch.
+        d = mujoco.MjData(m)
+        jid = lambda n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)
+        rows = []
+        for dq in np.linspace(-1.0, 1.0, 201):
+            mujoco.mj_resetData(m, d)
+            d.qpos[3:7] = (1, 0, 0, 0)
+            for n, v in beni_sim.DEFAULT_Q.items():
+                d.qpos[self.sim.jq[n]] = v + (dq if n in ("L1", "R1") else 0.0)
+            mujoco.mj_forward(m, d)
+            v = d.subtree_com[self.base_body] - (d.xanchor[jid("LW")] + d.xanchor[jid("RW")]) / 2
+            phi = -math.atan2(v[0], v[2])                    # the body pitch that puts the centre of mass over the axle
+            f = -d.cam_xmat[self.sim.cam].reshape(3, 3)[:, 2]
+            rows.append((math.asin(-f[0] * math.sin(phi) + f[2] * math.cos(phi)), dq, phi))
+        self.tilts = np.array(sorted(rows))
+        self.level = self.tilts[np.argmin(np.abs(self.tilts[:, 1]))]   # the standing pose: (camera pitch, 0, body pitch)
+        self.lean = 0.0                # the body pitch the legs are holding, relative to the standing pose
         obs = self.sim.obs
         def with_pose(gimbal_yaw):
             o = obs(gimbal_yaw)
             o[28:31] = self.pose   # the policy's pose command; the bench sim leaves it at level, 0.11 m
+            # The policy balances about the pose the legs are holding: it is shown the hips relative to that
+            # pose, and gravity relative to that pose's body pitch.
+            o[9:11] -= self.sim.lean.get("L1", 0.0)
+            c, s = math.cos(self.lean), math.sin(self.lean)
+            o[3], o[5] = o[3] * c + o[5] * s, o[5] * c - o[3] * s
             return o
         self.sim.obs = with_pose
         self.sfx_played = 0
@@ -180,7 +205,12 @@ class Robot:
         # Pitch, roll and height are the Beni model's own pose commands: its policy takes a body pitch and
         # roll of +-0.1 rad and a height of 0.10..0.12 m (open-beni velocity_command.py), and the legs carry
         # them out. Each channel's full range is the policy's full range.
-        self.pose = (PITCH_UP * (ch3 - 31) / 31 * 0.1, (roll - 31) / 31 * 0.1, 0.11 + (height - 15) / 16 * 0.01)
+        self.pose = (0.0, (roll - 31) / 31 * 0.1, 0.11 + (height - 15) / 16 * 0.01)
+        # The pitch channel is the camera's pitch, TILT_MAX at its end; the hips take the pose that gives it.
+        want = self.level[0] + (ch3 - 31) / 31 * TILT_MAX
+        dq = float(np.interp(want, self.tilts[:, 0], self.tilts[:, 1]))
+        s.lean = {"L1": dq, "R1": dq}
+        self.lean = float(np.interp(want, self.tilts[:, 0], self.tilts[:, 2])) - self.level[2]
         x, y, yaw = float(d.qpos[0]), float(d.qpos[1]), self.yaw()
         target = self.person_target()
         tracking = track_id == 1 and target is not None
