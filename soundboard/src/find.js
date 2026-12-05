@@ -164,28 +164,22 @@ export class Finder {
     const box = b.targets.find((t) => t.id === this.targetId);
     if (box) this.pitch = clamp(this.pitch + LOOK_GAIN * (HEAD_AT - (box.y - box.h / 2)), -1, 1);
 
-    if (this.phase === 'approaching') {
-      if (d != null && d <= this.stopAt) {
-        b.drive(0, 0, 0, this.pitch);
-        this.phase = 'with';
-        this.say('Beni is with the person');
-        return;
-      }
-      // Spotlight keeps the head on the person, so the head angle is their bearing from the body.
-      const g = b.gimbalRad; // + = person to the right
-      const turn = clamp(1.5 * g, -1, 1) * this.cap;
-      const obs = b.obstacleCm;
-      const clear = obs == null || obs >= 50;
-      const fwd = d != null && Math.abs(g) < 0.5 && clear ? this.cap * clamp((d - this.stopAt) / 0.6, 0.3, 1) : 0;
-      if (!clear) this.note = 'something in the way';
-      b.drive(fwd, turn, 0, this.pitch);
-      return;
-    }
+    // One controller for approaching and for staying with them: the body keeps facing the person and keeps
+    // `stopAt` metres from them, driving forward when farther and backing away when nearer. It never stops
+    // being commanded, so Beni cannot creep or turn on its own while it waits.
+    // Spotlight keeps the head on the person, so the head angle is their bearing from the body.
+    const g = b.gimbalRad; // + = person to the right
+    const turn = clamp(1.5 * g, -1, 1) * this.cap;
+    const obs = b.obstacleCm;
+    const clear = obs == null || obs >= 50;
+    let fwd = d != null && Math.abs(g) < 0.5 ? this.cap * clamp((d - this.stopAt) / 0.6, -1, 1) : 0;
+    if (fwd > 0 && !clear) { fwd = 0; this.note = 'something in the way'; }
+    b.drive(fwd, turn, 0, this.pitch);
 
-    if (this.phase === 'with') {
-      b.drive(0, 0, 0, this.pitch); // keep looking up at them
-      if (d != null && d > this.stopAt + 0.5) this.phase = 'approaching'; // they walked off
-    }
+    if (this.phase === 'approaching' && d != null && d <= this.stopAt + 0.1) {
+      this.phase = 'with';
+      this.say('Beni is with the person');
+    } else if (this.phase === 'with' && d != null && d > this.stopAt + 0.5) this.phase = 'approaching'; // they walked off
   }
 
   // Lay out the options, let the local model pick, act on the pick.
