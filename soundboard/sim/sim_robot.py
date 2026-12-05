@@ -53,13 +53,7 @@ def room(xml, plan):
     box = lambda name, pos, size, rgba: ET.SubElement(wb, "geom", name=name, type="box", pos=pos, size=size, rgba=rgba)
     wall = ".85 .82 .76 1"
     if plan:
-        m = json.loads(Path(plan).read_text())
-        res, top, runs = m["res"], m["top"], []
-        for iy, ix in sorted((iy, ix) for ix, iy, l in m["cells"] if l > 0):
-            if runs and runs[-1][0] == iy and runs[-1][2] == ix - 1: runs[-1][2] = ix
-            else: runs.append([iy, ix, ix])
-        for k, (iy, a, b) in enumerate(runs):
-            box(f"real{k}", f"{(a + b) / 2 * res} {iy * res} {top / 2}", f"{(b - a + 1) * res / 2} {res / 2} {top / 2}", wall)
+        beni_sim.room_from_map(wb, plan)
         return ET.tostring(root, encoding="unicode")
     box("wall_n", "2 3.05 1.2", "3.6 .05 1.2", wall)
     box("wall_s", "2 -3.05 1.2", "3.6 .05 1.2", wall)
@@ -86,7 +80,7 @@ def room(xml, plan):
 class Robot:
     def __init__(self, a):
         build = beni_sim.build_xml
-        beni_sim.build_xml = lambda root_dir: room(build(root_dir), a.room)
+        beni_sim.build_xml = lambda root_dir, plan=None: room(build(root_dir), a.room)
         self.sim = Sim(a)
         self.a = a
         m = self.sim.m

@@ -47,6 +47,31 @@ the simulator's true pose and its person boxes come from geometry, not a detecto
 
 The daemon's own mock robot: no camera picture (so no map), one fake person, simulated driving.
 
+## The real room, and the real Beni through the Pi bridge
+
+```bash
+./start.sh bridge
+```
+
+The Pi joins Beni's Wi-Fi and runs the bridge (`tools/pi/beni_bridge.py`); `bridge/bridge_robot.py` answers the
+daemon's calls on top of it. The bridge carries sticks and video only, so the pose is worked out from the camera
+(floor points followed from picture to picture; it starts when Beni stands), the lens height is a number, and
+there is no range sensor, person detector, speaker or battery reading. The mapper keeps the room's map in
+`maps/real.json` (also with `./start.sh` on the SDK).
+
+```bash
+./start.sh twin                    # the soundboard sim, in the room built from maps/real.json
+./start.sh bench [maps/real.json]  # the bridge path with the bench simulator (tools/sim/beni_sim.py) as Beni
+```
+
+Tests:
+
+```bash
+npm test                                   # unit: camera odometry, sticks, map file, map-built room
+./start.sh bench > log &  python3 tests/bench_drive.py log     # camera pose against the bench simulator's truth
+./start.sh sim &  node tests/sim_drive.mjs '[[1.5,0.5],[4,1.5],[0,0]]'   # drives; reports what Beni touched
+```
+
 ## Real setup
 
 1. **Beni**: in the Mondo app, Firmware Center → Device Information → tap the robot card 5 times →

@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "../.venv-sim/bin/python -m unittest tests/test_bridge.py && PYTHONPATH=../third_party/depth-anything-3/src KMP_DUPLICATE_LIB_OK=TRUE ../.venv-perc/bin/python -W ignore -m unittest tests/test_map.py",
     "start": "node src/main.js",
     "build": "esbuild web/app.js --bundle --format=esm --outfile=web/dist/app.js"
   },

@@ -13,8 +13,11 @@ Channel -> sim mapping (scales are bench parameters, NOT measured robot units):
   ch2 -> head yaw joint target     -(ch2-1000)/999 * --pan-max (ch2 low = left) (overrides the policy's head action)
   ch3 low 6 bits -> camera pitch    (tilt-31)/31 * --tilt-max  (render only; no tilt joint in the model)
   ch4 code 1 -> jump; flip codes are logged only (the policy has no flips)
+  ch5 -> posture: 554 / 562 sit (disabled), 816 / 801 / 546 stand; 554 and 816 centre the head
 
 usage: beni_sim.py --open-beni ~/src/open-beni [--port 19007] [--no-video] [--view]
+       --room maps/real.json   the room is the real one (map made by soundboard/mapper/mapper.py --map)
+       --hfov 87.3             head camera's horizontal field of view
 needs: pip install mujoco onnxruntime numpy; ffmpeg on PATH for video
 """
 import argparse, math, os, socket, struct, subprocess, sys, threading, time
@@ -59,7 +62,21 @@ ACTIONS = {1: "jump", 2: "flip_forward", 4: "flip_back", 6: "flip_left", 8: "fli
 TWIN_W, TWIN_H, TWIN_MARKS = 320, 240, 16
 
 
-def build_xml(root_dir: Path) -> str:
+def room_from_map(wb, plan):
+    """A room from a map file (soundboard/mapper/mapper.py --map, made by the real Beni's camera): one box per run
+    of occupied map cells, as tall as the map records things (its `top`)."""
+    import json
+    m = json.loads(Path(plan).read_text())
+    res, top, runs = m["res"], m["top"], []
+    for iy, ix in sorted((iy, ix) for ix, iy, l in m["cells"] if l > 0):
+        if runs and runs[-1][0] == iy and runs[-1][2] == ix - 1: runs[-1][2] = ix
+        else: runs.append([iy, ix, ix])
+    for k, (iy, a, b) in enumerate(runs):
+        ET.SubElement(wb, "geom", name=f"real{k}", type="box", pos=f"{(a + b) / 2 * res} {iy * res} {top / 2}",
+                      size=f"{(b - a + 1) * res / 2} {res / 2} {top / 2}", rgba=".85 .82 .76 1")
+
+
+def build_xml(root_dir: Path, room=None) -> str:
     src = root_dir / "assets/beni_base"
     root = ET.parse(src / "mjcf/beni.xml").getroot()
     root.find("compiler").attrib.update(meshdir=str(src / "meshes"), texturedir=str(src / "textures"), autolimits="true")
@@ -130,8 +147,11 @@ def build_xml(root_dir: Path) -> str:
     wb = root.find("worldbody")
     wb.insert(0, ET.Element("geom", name="floor", type="plane", size="20 20 .1", material="grid"))
     wb.insert(0, ET.Element("light", pos="0 0 4", dir="0 0 -1", directional="true"))
-    for i, (x, y, s) in enumerate([(3, 1.5, .1), (4, -2, .15), (-2, 2, .1), (-3, -1.5, .12), (1, 4, .2)]):
-        wb.insert(0, ET.Element("geom", name=f"block{i}", type="box", pos=f"{x} {y} {s}", size=f"{s} {s} {s}", rgba=".8 .4 .2 1"))
+    if room:
+        room_from_map(wb, room)       # the real room, from the map the real Beni made
+    else:
+        for i, (x, y, s) in enumerate([(3, 1.5, .1), (4, -2, .15), (-2, 2, .1), (-3, -1.5, .12), (1, 4, .2)]):
+            wb.insert(0, ET.Element("geom", name=f"block{i}", type="box", pos=f"{x} {y} {s}", size=f"{s} {s} {s}", rgba=".8 .4 .2 1"))
     # Twin layer (tools/nav/twin.py -> beni_view live scene): the real camera image on a plane at the
     # estimated camera pose, and mapped objects as boxes. Mocap, no collision, parked below the floor.
     ET.SubElement(asset, "texture", name="twin_img", type="2d", builtin="flat", rgb1=".2 .2 .2",
@@ -182,7 +202,7 @@ class Channels:
 class Sim:
     def __init__(self, a):
         self.a = a
-        self.m = mujoco.MjModel.from_xml_string(build_xml(Path(a.open_beni).expanduser()))
+        self.m = mujoco.MjModel.from_xml_string(build_xml(Path(a.open_beni).expanduser(), getattr(a, "room", None)))
         self.d = mujoco.MjData(self.m)
         self.jq, self.jv, self.ja = {}, {}, {}
         for n in DEFAULT_Q:
@@ -414,6 +434,8 @@ def main():
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick")
     ap.add_argument("--pan-max", type=float, default=math.radians(168), help="head yaw rad at ch2=1 (left; ch2=1999 right), measured by head-sweep flow")
     ap.add_argument("--tilt-max", type=float, default=math.radians(45), help="camera pitch rad at tilt 62")
+    ap.add_argument("--room", help="map file from soundboard/mapper/mapper.py --map: the room is built from it")
+    ap.add_argument("--hfov", type=float, help="head camera's horizontal field of view, degrees (default: the model's 80)")
     ap.add_argument("--no-video", action="store_true")
     ap.add_argument("--encoder", choices=["vt", "x265"], default="vt")
     ap.add_argument("--width", type=int, default=960)
@@ -423,6 +445,8 @@ def main():
     a = ap.parse_args()
 
     sim = Sim(a)
+    if a.hfov:
+        sim.m.cam_fovy[sim.cam] = math.degrees(2 * math.atan(math.tan(math.radians(a.hfov) / 2) * a.height / a.width))
     chs = Channels()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", a.port))
@@ -436,7 +460,7 @@ def main():
     print(f"bench Beni on udp 127.0.0.1:{a.port}", flush=True)
 
     period, render_every = DT * DECIMATION, max(1, round(1 / (a.fps * DT * DECIMATION)))
-    last_ch4, k, t_next, t_log, zmax = 32, 0, time.monotonic(), 0., 0.
+    last_ch4, last_ch5, k, t_next, t_log, zmax = 32, 560, 0, time.monotonic(), 0., 0.
     while True:
         with chs.lock:
             ch = list(chs.ch)
@@ -454,6 +478,16 @@ def main():
             if viewer:
                 viewer.action(code)
         last_ch4 = ch[4]
+        # ch5 is the posture, as the app sends it: sit 554 then 562 held; stand 816, 801, then 546 held.
+        # The posture command (554 / 816) centres the head.
+        if ch[5] != last_ch5:
+            if ch[5] in (554, 816):
+                sim.head.q = 0.0
+            if ch[5] in (554, 562):
+                sim.sit = True
+            elif ch[5] in (816, 801, 545, 546, 547):
+                sim.sit = False
+            last_ch5 = ch[5]
         if viewer and viewer.reset_requested:
             viewer.reset_requested = False
             sim.reset()
@@ -478,7 +512,8 @@ def main():
             spd = float(np.hypot(*sim.d.qvel[0:2]))
             w, x, y, z = sim.d.qpos[3:7]
             hdg = math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
-            print(f"ch0={ch[0]} ch1={ch[1]} ch2={ch[2]} cmd vx={vx:+.2f} wz={wz:+.2f} | speed {spd:.2f} m/s "
+            cp = sim.d.cam_xpos[sim.cam]
+            print(f"ch0={ch[0]} ch1={ch[1]} ch2={ch[2]} ch5={ch[5]} cmd vx={vx:+.2f} wz={wz:+.2f} | cam {cp[0]:+.3f} {cp[1]:+.3f} {cp[2]:.3f} speed {spd:.2f} m/s "
                   f"z {sim.d.qpos[2]:.3f} (max {zmax:.3f}) hdg {hdg:+.0f} head {sim.d.qpos[sim.jq['head_yaw_joint']]:+.2f} rad", flush=True)
             zmax = 0.
         k += 1
