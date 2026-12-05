@@ -9,7 +9,10 @@ What is simulated and how:
   posture   /api/stand -> the sim's sit / stand (leg motors, then the policy)
   picture   the head camera, rendered at the field of view in mapper/camera.json, as /api/video/stream
   pose      /api/odom is the sim's true position and heading (no odometry error is modelled)
-  camera    the pitch intent tilts the camera (the bench sim's --tilt-max scale); level again when intents stop
+  pose      the pitch intent goes to the Beni model's policy as its body pitch command. The policy does not
+            follow pose commands (see POSE_GESTURES), so the camera stays level and the gestures that are a
+            pose command on the robot (nod, tilt_curious, crouch_shy) are refused
+  gestures  shake_head and happy_wiggle: the daemon's curves on the head yaw joint and the turn command
   tilt      gimbal_imu euler in /api/state is the camera's true roll and pitch
   people    /api/vision/targets is the person's outline projected into the picture when a ray from the
             camera reaches them; Spotlight turns the head to them; horizontal_dis is the true distance
@@ -30,7 +33,12 @@ from beni_sim import Sim, DT, DECIMATION
 
 HFOV = math.radians(json.loads((HERE.parent / "mapper" / "camera.json").read_text())["hfov_deg"])
 W, H, FPS = 960, 720, 10
-PERSON = (4.2, -1.8)   # where the person stands, metres
+PITCH_UP = 1.0         # sign of the policy's pitch command that raises the camera (unobservable: see below)
+# The policies in open-beni and BENI_PARKOUR are given the pose command but were trained with no reward for
+# following it: a full +-0.1 rad pitch or roll command, or 0.10 / 0.12 m height, moves the body by under
+# 0.5 degrees and 2 mm. So the gestures that are a pose command on the robot cannot be played here.
+POSE_GESTURES = {"nod": "body pitch", "tilt_curious": "body roll", "crouch_shy": "body height"}
+PERSON = (4.2, -1.8)  # where the person stands, metres
 PERSON_SIZE = (0.25, 0.15, 1.70)   # half width, half depth, height: the outline the detector reports
 
 
@@ -82,6 +90,13 @@ class Robot:
         self.audio_frames = 0
         self.touched = set()   # everything Beni has bumped into since the sim started
         self.gesture = None    # {kind, t, dur}: the gesture being played
+        self.pose = (0.0, 0.0, 0.11)   # body pitch, roll (rad) and height (m) asked of the policy
+        obs = self.sim.obs
+        def with_pose(gimbal_yaw):
+            o = obs(gimbal_yaw)
+            o[28:31] = self.pose   # the policy's pose command; the bench sim leaves it at level, 0.11 m
+            return o
+        self.sim.obs = with_pose
         self.sfx_played = 0
         self.call_open = False
         self.snap = None
@@ -141,16 +156,23 @@ class Robot:
             sub_mode, track_id = self.sub_mode, self.track_id
         if time.monotonic() - it["t"] > 0.2:
             it.update(forward=0.0, turn=0.0, gimbal_yaw=0.0, pitch=0.0)   # the daemon's 200 ms deadman
-            # With no stick intent the daemon plays the gesture in progress: one sine wave on the same
-            # channels the sticks use (beni-daemon core.rs, motion_curve). Stick units here are the daemon's
-            # channel offsets: ch1/ch2 offset / 1000, ch3 offset / 20.
-            g = self.gesture
-            t = (time.monotonic() - g["t"]) / g["dur"] if g else 1.0
-            if t < 1.0:
-                wave = math.sin(t * math.tau)
-                if g["kind"] == "nod": it["pitch"] = wave * 12 / 20
-                elif g["kind"] == "shake_head": it["gimbal_yaw"] = wave * 0.28
-                elif g["kind"] == "happy_wiggle": it["turn"], it["gimbal_yaw"] = wave * 0.2, -wave * 0.22
+        # The joystick frame the daemon would send (beni-daemon core.rs): ch3 pitch 0..62 centre 31, roll
+        # centre 31, height 0..31 centre 15. A stick intent sets ch3 = 31 + 20 * pitch. With no stick intent
+        # the daemon plays the gesture in progress on the same channels (its motion_curve).
+        ch3, roll, height = 31 + 20 * it["pitch"], 31.0, 15.0
+        g = self.gesture
+        t = (time.monotonic() - g["t"]) / g["dur"] if g and time.monotonic() - it["t"] > 0.2 else 1.0
+        if t < 1.0:
+            wave = math.sin(t * math.tau)
+            if g["kind"] == "nod": ch3 = 31 + wave * 12
+            elif g["kind"] == "shake_head": it["gimbal_yaw"] = wave * 0.28
+            elif g["kind"] == "tilt_curious": roll = 31 + 8 * math.sin(t * math.pi)
+            elif g["kind"] == "happy_wiggle": it["turn"], it["gimbal_yaw"] = wave * 0.2, -wave * 0.22
+            elif g["kind"] == "crouch_shy": height = 15 - 4
+        # Pitch, roll and height are the Beni model's own pose commands: its policy takes a body pitch and
+        # roll of +-0.1 rad and a height of 0.10..0.12 m (open-beni velocity_command.py), and the legs carry
+        # them out. Each channel's full range is the policy's full range.
+        self.pose = (PITCH_UP * (ch3 - 31) / 31 * 0.1, (roll - 31) / 31 * 0.1, 0.11 + (height - 15) / 16 * 0.01)
         x, y, yaw = float(d.qpos[0]), float(d.qpos[1]), self.yaw()
         target = self.person_target()
         tracking = track_id == 1 and target is not None
@@ -162,7 +184,6 @@ class Robot:
         else:
             u = -it["gimbal_yaw"]
         head = s.head.step(u, period)
-        s.set_tilt(it["pitch"] * 20 / 31 * self.a.tilt_max)   # the daemon sends ch3 = 31 + 20 * pitch; ch3 31 +- 31 is +- tilt-max
         standing = not s.sit and not s._unfold
         vx = it["forward"] * self.a.vx_max if standing else 0.0
         wz = -it["turn"] * self.a.wz_max if standing else 0.0
@@ -303,8 +324,10 @@ def handler(robot):
                     else:
                         return self.send_error(400)
                 elif path == "/api/gesture":
-                    if m["kind"] not in ("nod", "shake_head", "happy_wiggle"):
-                        return self.reply(None, f"the simulated Beni cannot do {m['kind']}: it takes no body roll or height command")
+                    if m["kind"] in POSE_GESTURES:
+                        return self.reply(None, f"the simulated Beni cannot {m['kind'].replace('_', ' ')}: the Beni model's policy takes a {POSE_GESTURES[m['kind']]} command and does not follow it")
+                    if m["kind"] not in ("shake_head", "happy_wiggle"):
+                        return self.reply(None, f"no gesture called {m['kind']}")
                     robot.gesture = dict(kind=m["kind"], t=time.monotonic(), dur=float(m.get("duration_ms", 1400)) / 1000)
                 elif path == "/api/sfx":
                     robot.sfx_played += 1   # Beni's own speaker: the sim has none, the count is in /api/state
@@ -326,7 +349,6 @@ def main():
     ap.add_argument("--port", type=int, default=8767)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick (the bench sim's scale)")
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick (the bench sim's scale)")
-    ap.add_argument("--tilt-max", type=float, default=math.radians(45), help="camera pitch rad at full tilt (the bench sim's scale)")
     a = ap.parse_args()
     robot = Robot(a)
     robot.start_video()
