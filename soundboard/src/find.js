@@ -9,6 +9,7 @@
 //   the robot's own detector finds people (device/data/tracking/target_data).
 //
 //   standing    stand up if sitting
+//   recalling   a person was seen on an earlier errand (Jev remembers where): going there first
 //   thinking    no one in sight: where is space not looked at yet?
 //   exploring   on the way to the nearest spot it can be seen from
 //   facing      there: turning the camera to it
@@ -65,6 +66,7 @@ export class Finder {
     this.note = '';
     this.dead = [];
     this.way = null;
+    this.recalled = false; // whether this search has already been to where a person was last seen
     this.nav.cancel();
     this.since = await this.mapper.look(); // the search covers what the camera looks at from now on
     if (this.since == null) return this.fail('the mapper is not running');
@@ -117,7 +119,7 @@ export class Finder {
       return;
     }
 
-    const looking = this.phase === 'thinking' || this.phase === 'exploring' || this.phase === 'facing';
+    const looking = this.phase === 'thinking' || this.phase === 'exploring' || this.phase === 'facing' || this.phase === 'recalling';
     if (looking && this.goal.kind === 'person') {
       const t = this.pick();
       if (t) return this.lockOn(t);
@@ -172,7 +174,27 @@ export class Finder {
       return;
     }
 
+    // A person was seen on an earlier errand: Beni goes to where they stood before it looks anywhere else.
+    // Not there any more (Beni arrives, or cannot get there, and the detector has shown no one): forgotten,
+    // and the search goes on from where Beni is.
+    if (this.phase === 'recalling') {
+      if (nav.active) return;
+      this.jev.places.delete('person');
+      this.say('No one where Beni last saw a person; looking around');
+      this.phase = 'thinking';
+      return;
+    }
+
     if (this.phase === 'thinking') {
+      const seen = this.goal.kind === 'person' && !this.recalled && this.jev.places.get('person');
+      if (seen) {
+        this.recalled = true;
+        this.phase = 'recalling';
+        this.note = 'going to where a person was last seen';
+        this.say(`Beni remembers a person ${Math.hypot(seen.x - b.pose.x, seen.y - b.pose.y).toFixed(1)} m away and is going there`);
+        this.log(`agent: a person was last seen at (${seen.x.toFixed(2)}, ${seen.y.toFixed(2)})`);
+        return nav.goTo(seen, 'agent');
+      }
       if (!(this.mapper.map?.frames > this.since)) return; // no picture since the search began yet
       this.busy = true;
       try {

@@ -75,6 +75,7 @@ function questions(goalPlace) {
       type: 'noul',
       instructions: 'Is a person, or part of a person such as legs or feet, visible in `camera`?',
     },
+    person_where: { type: 'box', instructions: 'Where is the person in `camera`?' },
     room: { type: 'choice', instructions: 'What kind of room is `camera` taken in?', criteria: ROOMS },
     room_fits: {
       type: 'noul',
@@ -99,7 +100,9 @@ export class Jev {
     this.say = say;
     this.status = this.key ? 'starting' : 'no key'; // no key | starting | ok | error: ...
     this.reads = null; // { at, ms, pose, path, left, right, thing, person, room, roomP, roomFits, atGoal }
-    this.places = new Map(); // room name -> { x, y, p } : where on the map that room was when it was seen most surely
+    // What Beni remembers from one command to the next. room name -> { x, y, p }: where on the map that room was
+    // when it was seen most surely; 'person' -> where a person stood the last time one was seen.
+    this.places = new Map();
     this.goalPlace = null; // free-text place the agent is looking for, e.g. "the kitchen"
     this.busy = false;
     this.lastRequest = null; // the last payload sent, without the picture, for inspection
@@ -136,7 +139,7 @@ export class Jev {
         what: a.thing_ahead.choice, whatP: a.thing_ahead.probabilities[a.thing_ahead.choice],
         room: a.room.choice, roomP: a.room.probabilities[a.room.choice], roomFits: a.room_fits.noul,
         atGoal: goal ? a.at_goal.noul : null, goal,
-        roomBox: a.room_where.box, goalBox: goal ? a.goal_where.box : null,
+        roomBox: a.room_where.box, goalBox: goal ? a.goal_where.box : null, personBox: a.person_where.box,
       };
       await this.remember(this.reads);
       this.setStatus('ok');
@@ -158,14 +161,17 @@ export class Jev {
   async remember(r) {
     if (r.roomFits > 0.7 && r.roomP > 0.7) await this.place(r.room, r.roomP * r.roomFits, r.roomBox, `the ${r.room.replace('_', ' ')}`, r.cam);
     if (r.goal && r.atGoal > 0.7) await this.place(r.goal, r.atGoal, r.goalBox, r.goal, r.cam);
+    // A person seen on any errand is remembered too, where they stood the last time they were seen (people
+    // move, rooms do not): the next search for a person starts there.
+    if (r.person > 0.7) await this.place('person', r.person, r.personBox, 'a person', r.cam, true);
   }
 
-  async place(key, p, box, words, cam) {
+  async place(key, p, box, words, cam, latest = false) {
     const old = this.places.get(key);
-    if (old && p < old.p) return;
+    if (old && p < old.p && !latest) return;
     const at = await this.locate(cam, box);
     if (!at) return; // the map has nothing standing along that line of sight yet: it cannot be placed from here
-    if (!old) this.say?.(`Beni found ${words}`);
+    if (!old) { this.say?.(`Beni found ${words}`); this.log(`jev: ${key} is at (${at.x.toFixed(2)}, ${at.y.toFixed(2)})`); }
     this.places.set(key, { x: at.x, y: at.y, p });
   }
 

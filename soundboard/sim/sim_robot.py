@@ -266,6 +266,7 @@ class Robot:
             "thing_in_path": {"noul": 0.0},
             "thing_ahead": {"choice": ahead, "probabilities": {k: 1.0 if k == ahead else 0.0 for k in set(AHEAD_OF.values()) | {"wall"}}},
             "person_visible": {"noul": 1.0 if any(name == "person" for name, _ in seen) else 0.0},
+            "person_where": {"box": box([i for i, (name, _) in enumerate(seen) if name == "person"])},
             # the kind of room: the one whose furniture takes up most of the furniture in the picture
             "room": {"choice": best, "probabilities": share},
             "room_fits": {"noul": 1.0 if rooms else 0.0},

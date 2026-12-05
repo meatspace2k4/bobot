@@ -68,7 +68,7 @@ function picture(blob) {
 }
 
 // ---- render ----------------------------------------------------------------------------------------
-const FIND = { idle: 'Find a person', standing: 'Standing up…', thinking: 'Looking…', exploring: 'Looking…', facing: 'Looking…', going: 'On the way…', approaching: 'Going to them…', with: 'With them — tap to end' };
+const FIND = { idle: 'Find a person', standing: 'Standing up…', recalling: 'Going to where a person was…', thinking: 'Looking…', exploring: 'Looking…', facing: 'Looking…', going: 'On the way…', approaching: 'Going to them…', with: 'With them — tap to end' };
 const LEVEL = ['open floor', 'clear for a bit', 'something near', 'right in front'];
 
 // Jev's levels for the current picture, and which models are running.
