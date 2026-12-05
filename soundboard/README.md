@@ -77,7 +77,8 @@ The daemon's own mock robot: no camera picture (so no map), one fake person, sim
   sensor reads under 50 cm.
 - **Tap above the floor**: Beni turns to face that direction.
 - **Tap a person** (boxes come from Beni's own detector): Beni goes to them and stops `APPROACH_DIST`
-  metres away (default 1.0), head staying on them.
+  metres away (default 1.8, the firmware's own Follow distance), head staying on them and the camera
+  tilted up so their head, not their feet, is in the picture.
 - **Find a person**: Beni stands; the local model picks which unexplored opening to drive to, or a turn,
   one pick at a time, each shown in the Activity feed with its reason. When Beni's detector sees someone
   it goes to them as above.

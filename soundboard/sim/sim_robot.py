@@ -9,6 +9,7 @@ What is simulated and how:
   posture   /api/stand -> the sim's sit / stand (leg motors, then the policy)
   picture   the head camera, rendered at the field of view in mapper/camera.json, as /api/video/stream
   pose      /api/odom is the sim's true position and heading (no odometry error is modelled)
+  camera    the pitch intent tilts the camera (the bench sim's --tilt-max scale); level again when intents stop
   tilt      gimbal_imu euler in /api/state is the camera's true roll and pitch
   people    /api/vision/targets is the person's outline projected into the picture when a ray from the
             camera reaches them; Spotlight turns the head to them; horizontal_dis is the true distance
@@ -75,7 +76,7 @@ class Robot:
         self.base_body = m.body_rootid[self.head_body]
         self.sim.reset(sitting=True)
         self.lock = threading.Lock()
-        self.intent = dict(forward=0.0, turn=0.0, gimbal_yaw=0.0, t=0.0)
+        self.intent = dict(forward=0.0, turn=0.0, gimbal_yaw=0.0, pitch=0.0, t=0.0)
         self.sub_mode = 0
         self.track_id = None
         self.audio_frames = 0
@@ -136,7 +137,7 @@ class Robot:
             it = dict(self.intent)
             sub_mode, track_id = self.sub_mode, self.track_id
         if time.monotonic() - it["t"] > 0.2:
-            it.update(forward=0.0, turn=0.0, gimbal_yaw=0.0)   # the daemon's 200 ms deadman
+            it.update(forward=0.0, turn=0.0, gimbal_yaw=0.0, pitch=0.0)   # the daemon's 200 ms deadman
         x, y, yaw = float(d.qpos[0]), float(d.qpos[1]), self.yaw()
         target = self.person_target()
         tracking = track_id == 1 and target is not None
@@ -148,6 +149,7 @@ class Robot:
         else:
             u = -it["gimbal_yaw"]
         head = s.head.step(u, period)
+        s.set_tilt(it["pitch"] * 20 / 31 * self.a.tilt_max)   # the daemon sends ch3 = 31 + 20 * pitch; ch3 31 +- 31 is +- tilt-max
         standing = not s.sit and not s._unfold
         vx = it["forward"] * self.a.vx_max if standing else 0.0
         wz = -it["turn"] * self.a.wz_max if standing else 0.0
@@ -260,7 +262,7 @@ def handler(robot):
             with robot.lock:
                 if path == "/api/joystick/intent":
                     robot.intent = dict(forward=float(m.get("forward", 0)), turn=float(m.get("turn", 0)),
-                                        gimbal_yaw=float(m.get("gimbal_yaw", 0)), t=time.monotonic())
+                                        gimbal_yaw=float(m.get("gimbal_yaw", 0)), pitch=max(-1.0, min(1.0, float(m.get("pitch", 0)))), t=time.monotonic())
                 elif path == "/api/stand":
                     robot.sim.sit = not m["stand"]
                 elif path == "/api/mode":
@@ -279,7 +281,7 @@ def handler(robot):
                 elif path in ("/api/gesture", "/api/sfx"):
                     print(f"{time.strftime('%H:%M:%S')} {path[5:]} {m}", flush=True)
                 elif path == "/api/estop":
-                    robot.intent = dict(forward=0.0, turn=0.0, gimbal_yaw=0.0, t=0.0)
+                    robot.intent = dict(forward=0.0, turn=0.0, gimbal_yaw=0.0, pitch=0.0, t=0.0)
                 elif path in ("/api/preview", "/api/resume"):
                     pass
                 else:
@@ -296,6 +298,7 @@ def main():
     ap.add_argument("--port", type=int, default=8767)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick (the bench sim's scale)")
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick (the bench sim's scale)")
+    ap.add_argument("--tilt-max", type=float, default=math.radians(45), help="camera pitch rad at full tilt (the bench sim's scale)")
     a = ap.parse_args()
     robot = Robot(a)
     robot.start_video()

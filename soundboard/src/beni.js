@@ -210,12 +210,13 @@ export class Beni {
   // ---- motion ---------------------------------------------------------------------------------
   // forward, turn (+ = right), head (+ = pan right): -1..1. The daemon drops an intent after 200 ms,
   // so callers keep sending while they want motion and send one zero to stop.
-  drive(forward, turn, head = 0) {
-    const moving = forward !== 0 || turn !== 0 || head !== 0;
+  // pitch (+ = camera up): a held camera angle, -1..1; it returns to level when the intents stop.
+  drive(forward, turn, head = 0, pitch = 0) {
+    const moving = forward !== 0 || turn !== 0 || head !== 0 || pitch !== 0;
     if (!moving && !this.driving) return;
     this.driving = moving;
     if (!this.connected) return;
-    this.post('/api/joystick/intent', { forward, turn, gimbal_yaw: head, pitch: 0 }).catch((e) => this.driveErr(e));
+    this.post('/api/joystick/intent', { forward, turn, gimbal_yaw: head, pitch }).catch((e) => this.driveErr(e));
   }
 
   driveErr(e) {

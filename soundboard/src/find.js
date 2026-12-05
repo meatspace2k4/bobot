@@ -11,12 +11,15 @@
 //   exploring   driving to the chosen edge; the map and the options change on the way
 //   turning     turning the body to look another way
 //   going       place goal: driving to where Jev saw that place
-//   approaching person goal: the person is selected, the head stays on them (Spotlight), Beni drives toward
-//               the head's bearing until the robot's measured distance to them is `stopAt`
-//   with        stopped beside them, head still tracking
+//   approaching person goal: the person is selected, the head stays on them (Spotlight), the camera tilts up
+//               to keep their head in the picture, and Beni drives toward the head's bearing until the
+//               robot's measured distance to them is `stopAt`
+//   with        stopped at that distance, head and camera still on them
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-const ROOM_KEYS = ['kitchen', 'living_room', 'bedroom', 'bathroom', 'dining_room', 'office', 'hallway'];
+const HEAD_AT = 0.15; // where the top of the person's box is held, as a fraction of the picture height from the top
+const LOOK_GAIN = 0.15; // camera pitch change per 100 ms per picture-height of error
+const ROOM_KEYS =['kitchen', 'living_room', 'bedroom', 'bathroom', 'dining_room', 'office', 'hallway'];
 
 function bearingWords(rel) { // rel: radians, + = left
   const a = Math.abs(rel), side = rel > 0 ? 'left' : 'right';
@@ -33,6 +36,7 @@ export class Finder {
     this.note = '';
     this.goal = null; // { kind: 'person', want } | { kind: 'place', name, key }
     this.targetId = null;
+    this.pitch = 0; // camera pitch held while attending to a person, -1..1, + = up
     this.history = []; // what was tried and how it went, for the local model
     this.doing = null; // the option being carried out
     this.busy = false;
@@ -155,9 +159,14 @@ export class Finder {
     const d = tr?.horizontal_dis > 0 && tr.horizontal_dis < 65535 ? tr.horizontal_dis / 100 : null;
     this.note = d != null ? `${d.toFixed(1)} m away` : '';
 
+    // Attention: tilt the camera so the person's head, not their feet, is in the picture. The top of their
+    // box (from the robot's detector) is held at HEAD_AT of the way down the picture.
+    const box = b.targets.find((t) => t.id === this.targetId);
+    if (box) this.pitch = clamp(this.pitch + LOOK_GAIN * (HEAD_AT - (box.y - box.h / 2)), -1, 1);
+
     if (this.phase === 'approaching') {
       if (d != null && d <= this.stopAt) {
-        b.drive(0, 0, 0);
+        b.drive(0, 0, 0, this.pitch);
         this.phase = 'with';
         this.say('Beni is with the person');
         return;
@@ -169,11 +178,14 @@ export class Finder {
       const clear = obs == null || obs >= 50;
       const fwd = d != null && Math.abs(g) < 0.5 && clear ? this.cap * clamp((d - this.stopAt) / 0.6, 0.3, 1) : 0;
       if (!clear) this.note = 'something in the way';
-      b.drive(fwd, turn);
+      b.drive(fwd, turn, 0, this.pitch);
       return;
     }
 
-    if (this.phase === 'with' && d != null && d > this.stopAt + 0.5) this.phase = 'approaching'; // they walked off
+    if (this.phase === 'with') {
+      b.drive(0, 0, 0, this.pitch); // keep looking up at them
+      if (d != null && d > this.stopAt + 0.5) this.phase = 'approaching'; // they walked off
+    }
   }
 
   // Lay out the options, let the local model pick, act on the pick.
@@ -221,6 +233,7 @@ export class Finder {
       if (result !== 0) throw new Error('tracking refused, result ' + result);
       await this.beni.mode(1); // Spotlight: head tracks, sticks still drive
       this.targetId = t.id;
+      this.pitch = 0;
       this.phase = 'approaching';
       this.say('Beni sees a person and is going to them');
     } finally { this.busy = false; }

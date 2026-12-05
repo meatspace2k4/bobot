@@ -20,7 +20,7 @@ const env = process.env;
 const PORT = Number(env.PORT ?? 8811);
 const DEV = env.DEV === '1'; // local testing without Discord: localhost clients skip sign-in
 const DRIVE_CAP = Number(env.DRIVE_CAP ?? 0.5); // fraction of full stick for anything this server drives
-const APPROACH_DIST = Number(env.APPROACH_DIST ?? 1.0); // metres from a person where Beni stops
+const APPROACH_DIST = Number(env.APPROACH_DIST ?? 1.8); // metres from a person where Beni stops (the firmware's own Follow distance)
 const UPLOAD_MAX_BYTES = 5 << 20;
 const UPLOAD_MAX_SECONDS = 20;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
