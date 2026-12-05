@@ -81,6 +81,8 @@ class Robot:
         self.track_id = None
         self.audio_frames = 0
         self.touched = set()   # everything Beni has bumped into since the sim started
+        self.gesture = None    # {kind, t, dur}: the gesture being played
+        self.sfx_played = 0
         self.call_open = False
         self.snap = None
         self.jpeg = None
@@ -139,6 +141,16 @@ class Robot:
             sub_mode, track_id = self.sub_mode, self.track_id
         if time.monotonic() - it["t"] > 0.2:
             it.update(forward=0.0, turn=0.0, gimbal_yaw=0.0, pitch=0.0)   # the daemon's 200 ms deadman
+            # With no stick intent the daemon plays the gesture in progress: one sine wave on the same
+            # channels the sticks use (beni-daemon core.rs, motion_curve). Stick units here are the daemon's
+            # channel offsets: ch1/ch2 offset / 1000, ch3 offset / 20.
+            g = self.gesture
+            t = (time.monotonic() - g["t"]) / g["dur"] if g else 1.0
+            if t < 1.0:
+                wave = math.sin(t * math.tau)
+                if g["kind"] == "nod": it["pitch"] = wave * 12 / 20
+                elif g["kind"] == "shake_head": it["gimbal_yaw"] = wave * 0.28
+                elif g["kind"] == "happy_wiggle": it["turn"], it["gimbal_yaw"] = wave * 0.2, -wave * 0.22
         x, y, yaw = float(d.qpos[0]), float(d.qpos[1]), self.yaw()
         target = self.person_target()
         tracking = track_id == 1 and target is not None
@@ -181,7 +193,7 @@ class Robot:
                     "camera_lens_height_cm": round(float(pos[2]) * 100, 1)}},
                 "connection": {"stage": "online", "robot_addr": "mujoco"},
                 "hms_faults": [],
-                "audio": {"call_open": self.call_open, "frames_sent": self.audio_frames},
+                "audio": {"call_open": self.call_open, "frames_sent": self.audio_frames, "sfx_played": self.sfx_played},
                 "sim": {"touching": sorted(touching), "touched": sorted(self.touched), "true_pose": [x, y, yaw]},
                 "topics": {"device/data/robot/sdk_sensor_batch": {"data": {"gimbal_imu": [{
                     "online": 1, "euler": [math.asin(max(-1, min(1, -right[2]))), -math.asin(max(-1, min(1, fwd[2]))), 0.0]}]}}},
@@ -234,9 +246,9 @@ def handler(robot):
 
         def log_message(self, *a): pass
 
-        def reply(self, data):
-            b = json.dumps({"ok": True, "data": data}).encode()
-            self.send_response(200)
+        def reply(self, data, error=None):
+            b = json.dumps({"ok": False, "error": error} if error else {"ok": True, "data": data}).encode()
+            self.send_response(501 if error else 200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
@@ -290,8 +302,12 @@ def handler(robot):
                         robot.audio_frames += 1
                     else:
                         return self.send_error(400)
-                elif path in ("/api/gesture", "/api/sfx"):
-                    print(f"{time.strftime('%H:%M:%S')} {path[5:]} {m}", flush=True)
+                elif path == "/api/gesture":
+                    if m["kind"] not in ("nod", "shake_head", "happy_wiggle"):
+                        return self.reply(None, f"the simulated Beni cannot do {m['kind']}: it takes no body roll or height command")
+                    robot.gesture = dict(kind=m["kind"], t=time.monotonic(), dur=float(m.get("duration_ms", 1400)) / 1000)
+                elif path == "/api/sfx":
+                    robot.sfx_played += 1   # Beni's own speaker: the sim has none, the count is in /api/state
                 elif path == "/api/estop":
                     robot.intent = dict(forward=0.0, turn=0.0, gimbal_yaw=0.0, pitch=0.0, t=0.0)
                 elif path in ("/api/preview", "/api/resume"):
