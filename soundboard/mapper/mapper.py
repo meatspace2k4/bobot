@@ -18,6 +18,9 @@ later pictures, standing still or driving.
   GET /frontiers?fx=&fy=       reachable edges of what has been looked at     -> {frontiers: [{id, x, y, width, dist}]}
   GET /look                    a search begins: nothing looked at yet         -> {frames}
 
+--map FILE keeps the map in a file across runs: the real room, as the real Beni's camera has mapped it.
+sim/sim_robot.py --room FILE builds the simulated room from that file.
+
 Offline check:  mapper.py --image frame.jpg --height 0.25 --pitch 3
 """
 import argparse, heapq, io, json, math, pathlib, threading, time, urllib.request
@@ -146,6 +149,21 @@ class Grid:
             self.last = (floor, wx, wy)
             self.rev += 1; self.frames += 1
         return len(free), len(occ)
+
+    def save(self, path):
+        """The map so far, to a file: the room as the robot has seen it. sim_robot.py --room builds its room from it."""
+        with self.lock:
+            out = {"res": RES, "top": BODY_TOP, "frames": self.frames, "cells": [[c[0], c[1], l] for c, l in self.L.items() if l != 0]}
+        tmp = pathlib.Path(str(path) + ".tmp")
+        tmp.write_text(json.dumps(out))
+        tmp.replace(path)
+
+    def load(self, path):
+        m = json.loads(pathlib.Path(path).read_text())
+        if m["res"] != RES: raise SystemExit(f"{path} has {m['res']} m cells, the mapper has {RES} m")
+        with self.lock:
+            self.L = {(ix, iy): l for ix, iy, l in m["cells"]}
+            self.frames = m["frames"]; self.rev += 1
 
     def state(self, c):
         """True occupied, False free, None unknown."""
@@ -294,6 +312,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="http://127.0.0.1:8811")
     ap.add_argument("--port", type=int, default=8812)
+    ap.add_argument("--map", help="the room's map file: read at start when it exists, written after every mapped picture")
     ap.add_argument("--image", help="offline check on one picture")
     ap.add_argument("--height", type=float, default=0.25, help="lens height for --image, metres")
     ap.add_argument("--pitch", type=float, default=0.0, help="camera pitch for --image, degrees, + = looking up")
@@ -313,6 +332,9 @@ def main():
         print(f"  map cells from this picture: {nf} free, {no} occupied")
         return
 
+    if a.map and pathlib.Path(a.map).exists():
+        GRID.load(a.map)
+        print(f"map {a.map}: {len(GRID.L)} cells from {GRID.frames} pictures", flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"mapper on :{a.port}, pictures from {a.server}, depth on {depth.dev}", flush=True)
@@ -326,6 +348,7 @@ def main():
             time.sleep(1); continue
         if GRID.repeat(pose): continue
         GRID.add(*level(*depth.points(Image.open(io.BytesIO(jpeg))), pose), pose)
+        if a.map: GRID.save(a.map)
 
 
 if __name__ == "__main__":

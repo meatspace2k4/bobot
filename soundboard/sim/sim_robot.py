@@ -3,6 +3,7 @@
 in a room with a person, answering the same HTTP calls the server makes to beni-daemon.
 
   ../.venv-sim/bin/python sim/sim_robot.py --open-beni ../third_party/open-beni --port 8767
+  ... --room maps/real.json     the room is the real one, built from the map the real Beni's camera made
 
 What is simulated and how:
   motion    /api/joystick/intent sticks -> the bench sim's velocity commands (its --vx-max / --wz-max scales)
@@ -42,13 +43,24 @@ PERSON = (4.2, -1.8)  # where the person stands, metres
 PERSON_SIZE = (0.25, 0.15, 1.70)   # half width, half depth, height: the outline the detector reports
 
 
-def room(xml):
-    """The bench scene plus a room: walls, a partition that hides the person from the start, furniture, a person."""
+def room(xml, plan):
+    """The bench scene plus a room. With `plan` (a map file the mapper saved from the real Beni's camera): the real
+    room, one box per run of occupied map cells, as tall as the map records things (its `top`). Without: an
+    invented room, with walls, a partition that hides the person from the start, furniture, a person."""
     root = ET.fromstring(xml)
     wb = root.find("worldbody")
     root.find('.//material[@name="grid"]').set("reflectance", "0")   # a matt floor: no mirror image of the room in it
     box = lambda name, pos, size, rgba: ET.SubElement(wb, "geom", name=name, type="box", pos=pos, size=size, rgba=rgba)
     wall = ".85 .82 .76 1"
+    if plan:
+        m = json.loads(Path(plan).read_text())
+        res, top, runs = m["res"], m["top"], []
+        for iy, ix in sorted((iy, ix) for ix, iy, l in m["cells"] if l > 0):
+            if runs and runs[-1][0] == iy and runs[-1][2] == ix - 1: runs[-1][2] = ix
+            else: runs.append([iy, ix, ix])
+        for k, (iy, a, b) in enumerate(runs):
+            box(f"real{k}", f"{(a + b) / 2 * res} {iy * res} {top / 2}", f"{(b - a + 1) * res / 2} {res / 2} {top / 2}", wall)
+        return ET.tostring(root, encoding="unicode")
     box("wall_n", "2 3.05 1.2", "3.6 .05 1.2", wall)
     box("wall_s", "2 -3.05 1.2", "3.6 .05 1.2", wall)
     box("wall_w", "-1.55 0 1.2", ".05 3 1.2", wall)
@@ -74,7 +86,7 @@ def room(xml):
 class Robot:
     def __init__(self, a):
         build = beni_sim.build_xml
-        beni_sim.build_xml = lambda root_dir: room(build(root_dir))
+        beni_sim.build_xml = lambda root_dir: room(build(root_dir), a.room)
         self.sim = Sim(a)
         self.a = a
         m = self.sim.m
@@ -124,6 +136,8 @@ class Robot:
 
     def person_target(self):
         """The person's outline in the picture, when a ray from the camera reaches them."""
+        if self.person_body < 0:
+            return None   # the real room's map has no person in it
         pos, right, up, fwd = self.camera()
         px, py = PERSON
         seen = any(self.ray(pos, (px, py, z), self.head_body)[0] == self.person_body for z in (0.3, 1.0, 1.55))
@@ -346,6 +360,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True)
     ap.add_argument("--policy")
+    ap.add_argument("--room", help="map file saved by the mapper (mapper.py --map): the sim's room is built from it")
     ap.add_argument("--port", type=int, default=8767)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick (the bench sim's scale)")
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick (the bench sim's scale)")
