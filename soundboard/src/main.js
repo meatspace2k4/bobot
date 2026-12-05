@@ -30,7 +30,7 @@ const sounds = new Sounds(path.join(ROOT, 'sounds'));
 const beni = new Beni({ url: env.BENI_DAEMON ?? 'http://127.0.0.1:8767', log });
 const mapper = new Mapper({ url: env.MAPPER ?? 'http://127.0.0.1:8812', log });
 const brain = new Brain({ url: env.BRAIN ?? 'http://127.0.0.1:8813', log });
-const jev = new Jev({ key: env.TYPESAFE_API_KEY, log, say: (t) => say(t) });
+const jev = new Jev({ key: env.JEV_URL ? 'sim' : env.TYPESAFE_API_KEY, url: env.JEV_URL, locate: (cam, box) => { const yaw = (x) => cam.yaw - Math.atan((x - 0.5) * 2 * Math.tan(CAMERA.hfovDeg * Math.PI / 360)); return mapper.end(cam, yaw(box.left), yaw(box.right)); }, log, say: (t) => say(t) });
 const nav = new Nav({ beni, mapper, log, cap: DRIVE_CAP });
 nav.reflex = () => jev.reflex();
 const finder = new Finder({ beni, nav, mapper, brain, jev, log, say: (t) => say(t), cap: DRIVE_CAP, stopAt: APPROACH_DIST });
@@ -278,7 +278,7 @@ let seq = 0;
 beni.onJpeg = (jpeg) => {
   const cp = beni.camPose;
   frame = { jpeg, seq: ++seq, pose: cp ? { ...cp, h: beni.lensHeight } : null };
-  if (clients.size && beni.standing) jev.see(jpeg, beni.pose); // Jev reads pictures while someone is here and Beni is up
+  if (clients.size && beni.standing) jev.see(jpeg, beni.pose, cp); // Jev reads pictures while someone is here and Beni is up
   for (const ws of clients) if (ws.bufferedAmount < 1 << 20) ws.send(jpeg, { binary: true });
 };
 

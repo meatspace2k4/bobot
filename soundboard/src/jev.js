@@ -63,26 +63,32 @@ function questions(goalPlace) {
       criteria: { true: 'Furniture or fittings typical of one kind of room are visible.', false: 'Only bare floor, walls or unrecognisable objects are visible.' },
     },
   };
-  if (goalPlace) q.at_goal = { type: 'noul', instructions: `Does \`camera\` show ${goalPlace}?` };
+  q.room_where = { type: 'box', instructions: 'Where in `camera` are the furniture or fittings that show what kind of room it is taken in?' };
+  if (goalPlace) {
+    q.at_goal = { type: 'noul', instructions: `Does \`camera\` show ${goalPlace}?` };
+    q.goal_where = { type: 'box', instructions: `Where is ${goalPlace} in \`camera\`?` };
+  }
   return q;
 }
 
 export class Jev {
-  constructor({ key, log, say }) {
+  constructor({ key, url, locate, log, say }) {
     this.key = key || null;
+    this.locate = locate; // (camera pose, box in the picture) -> { x, y } on the map in front of the nearest thing in it, or null
+    this.url = url || API; // ./start.sh sim points this at the sim, which answers from what its camera faces
     this.log = log;
     this.say = say;
     this.status = this.key ? 'starting' : 'no key'; // no key | starting | ok | error: ...
     this.reads = null; // { at, ms, pose, path, left, right, thing, person, room, roomP, roomFits, atGoal }
-    this.places = new Map(); // room name -> { x, y, p } : the robot's position when that room was seen most surely
+    this.places = new Map(); // room name -> { x, y, p } : where on the map that room was when it was seen most surely
     this.goalPlace = null; // free-text place the agent is looking for, e.g. "the kitchen"
     this.busy = false;
     this.lastRequest = null; // the last payload sent, without the picture, for inspection
   }
 
   // Called with every camera picture; one request is in flight at a time, so pictures in between are skipped.
-  async see(jpeg, pose) {
-    if (!this.key || this.busy || !pose) return;
+  async see(jpeg, pose, cam) {
+    if (!this.key || this.busy || !pose || !cam) return;
     this.busy = true;
     const ref = randomUUID();
     const goal = this.goalPlace;
@@ -95,7 +101,7 @@ export class Jev {
     this.lastRequest = { model: body.model, state: body.state, questions: body.questions };
     const t0 = performance.now();
     try {
-      const r = await fetch(API, {
+      const r = await fetch(this.url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json', 'TypeSafe-Danger-Zone-Images': 'true' },
         body: JSON.stringify(body),
@@ -105,13 +111,14 @@ export class Jev {
       if (!r.ok) throw new Error(`HTTP ${r.status} ${text.slice(0, 200)}`);
       const a = JSON.parse(text).answers;
       this.reads = {
-        at: performance.now(), ms: Math.round(performance.now() - t0), pose,
+        at: performance.now(), ms: Math.round(performance.now() - t0), pose, cam,
         path: a.path_ahead.score, left: a.open_left.score, right: a.open_right.score,
         thing: a.thing_in_path.noul, person: a.person_visible.noul,
         room: a.room.choice, roomP: a.room.probabilities[a.room.choice], roomFits: a.room_fits.noul,
         atGoal: goal ? a.at_goal.noul : null, goal,
+        roomBox: a.room_where.box, goalBox: goal ? a.goal_where.box : null,
       };
-      this.remember(this.reads);
+      await this.remember(this.reads);
       this.setStatus('ok');
     } catch (e) {
       this.reads = null; // a failed call is not an answer
@@ -125,22 +132,21 @@ export class Jev {
     if (s !== this.status) { this.status = s; this.log('jev:', s); if (s.startsWith('error')) this.say?.(`Jev ${s}`); }
   }
 
-  // Where rooms are: keep, for each kind of room, the position where Jev was surest it was looking at one.
-  remember(r) {
-    if (r.roomFits > 0.7 && r.roomP > 0.7) {
-      const old = this.places.get(r.room);
-      if (!old || r.roomP * r.roomFits >= old.p) {
-        if (!old) this.say?.(`Beni found the ${r.room.replace('_', ' ')}`);
-        this.places.set(r.room, { x: r.pose.x, y: r.pose.y, p: r.roomP * r.roomFits });
-      }
-    }
-    if (r.goal && r.atGoal > 0.7) {
-      const old = this.places.get(r.goal);
-      if (!old || r.atGoal >= old.p) {
-        if (!old) this.say?.(`Beni found ${r.goal}`);
-        this.places.set(r.goal, { x: r.pose.x, y: r.pose.y, p: r.atGoal });
-      }
-    }
+  // Where rooms are: for each kind of room, where it was when Jev was surest it was looking at one. Jev says
+  // where in the picture it is (a box); the mapper says where the nearest thing in that part of the view
+  // stands: the floor in front of it.
+  async remember(r) {
+    if (r.roomFits > 0.7 && r.roomP > 0.7) await this.place(r.room, r.roomP * r.roomFits, r.roomBox, `the ${r.room.replace('_', ' ')}`, r.cam);
+    if (r.goal && r.atGoal > 0.7) await this.place(r.goal, r.atGoal, r.goalBox, r.goal, r.cam);
+  }
+
+  async place(key, p, box, words, cam) {
+    const old = this.places.get(key);
+    if (old && p < old.p) return;
+    const at = await this.locate(cam, box);
+    if (!at) return; // the map has nothing standing along that line of sight yet: it cannot be placed from here
+    if (!old) this.say?.(`Beni found ${words}`);
+    this.places.set(key, { x: at.x, y: at.y, p });
   }
 
   get fresh() { return this.reads && performance.now() - this.reads.at < STALE_MS ? this.reads : null; }

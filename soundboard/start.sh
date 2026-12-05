@@ -23,7 +23,8 @@ KMP_DUPLICATE_LIB_OK=TRUE PYTORCH_ENABLE_MPS_FALLBACK=1 PYTHONPATH="$REPO/third_
 "${BRAIN_PYTHON:-$REPO/.venv-brain/bin/python}" -u brain/brain.py 2>&1 | grep --line-buffered -v 'Fetching' | sed 's/^/[brain] /' &
 if [ "$1" = sim ]; then
   "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
-  DEV=1 node src/main.js
+  # the sim also answers Jev's questions about the picture (from what its camera faces): no key, nothing sent out
+  DEV=1 JEV_URL="$BENI_DAEMON/v1/systemone" node src/main.js
 elif [ "$1" = twin ]; then
   "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --room maps/real.json --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
   DEV=1 node src/main.js

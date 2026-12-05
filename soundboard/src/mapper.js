@@ -29,6 +29,9 @@ export class Mapper {
 
   // World floor point under a picture pixel, when the latest picture shows floor there. -> { x, y } | null
   point(x, y) { return this.get(`/point?x=${x}&y=${y}`).then((j) => j?.point ?? null); }
+  // Where the nearest thing stands in the part of the view from `from` between the yaws `left` and `right`, from
+  // the mapped picture taken there. -> { x, y } | null (no mapped picture from there looks that way, or no floor in it)
+  end(from, left, right) { return this.get(`/end?fx=${from.x}&fy=${from.y}&left=${left}&right=${right}`).then((j) => j?.point ?? null); }
   // Which way to drive now to get from `from` to `to` through mapped free space.
   // The route ends at the reachable spot nearest `to`; `reached` says whether that is the destination.
   // -> { heading, dist, reached, end: {x, y}, path: [{x, y}] } | null (nothing mapped around `from` yet, or mapper down)

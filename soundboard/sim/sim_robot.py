@@ -42,6 +42,9 @@ TILT_MAX = math.radians(45)   # camera pitch at the pitch channel's end (the ben
 POSE_GESTURES = {"nod": "body pitch", "tilt_curious": "body roll", "crouch_shy": "body height"}
 PERSON = (4.2, -1.8)  # where the person stands, metres
 PERSON_SIZE = (0.25, 0.15, 1.70)   # half width, half depth, height: the outline the detector reports
+RAYS = 45              # rays across the picture for reading() (one per 2 degrees)
+ROOM_OF = {"kitchen": "kitchen", "sofa": "living_room", "table": "dining_room"}   # the sim's furniture -> Jev's kind of room
+ROOM_NAMES = ("kitchen", "living_room", "bedroom", "bathroom", "dining_room", "office", "hallway")   # src/jev.js ROOMS
 
 
 def room(xml, plan):
@@ -67,6 +70,12 @@ def room(xml, plan):
     for i, (dx, dy) in enumerate(((-.55, -.35), (.55, -.35), (-.55, .35), (.55, .35))):
         box(f"table_leg{i}", f"{0.3 + dx} {-2.2 + dy} .35", ".025 .025 .35", ".45 .32 .22 1")
     box("shelf", "5.2 1.8 .9", ".25 .6 .9", ".50 .38 .30 1")
+    # the kitchen: behind the partition, along the south wall, with a fridge on the east wall
+    box("kitchen_counter", "4.5 -2.72 .45", ".95 .28 .45", ".92 .92 .90 1")
+    box("kitchen_worktop", "4.2 -2.72 .92", "1.27 .30 .02", ".25 .25 .27 1")
+    box("kitchen_cooker", "3.25 -2.71 .45", ".30 .29 .45", ".12 .12 .13 1")
+    box("kitchen_cupboards", "4.2 -2.86 1.75", "1.25 .14 .30", ".92 .92 .90 1")
+    box("kitchen_fridge", "5.22 -1.1 .9", ".28 .30 .9", ".75 .77 .80 1")
     p = ET.SubElement(wb, "body", name="person", pos=f"{PERSON[0]} {PERSON[1]} 0")
     part = lambda **kw: ET.SubElement(p, "geom", **kw)
     for s in (-1, 1):
@@ -96,6 +105,7 @@ class Robot:
         self.track_id = None
         self.audio_frames = 0
         self.touched = set()   # everything Beni has bumped into since the sim started
+        self.seen = [("", math.inf)] * RAYS   # reading() of the latest step
         self.gesture = None    # {kind, t, dur}: the gesture being played
         self.pose = (0.0, 0.0, 0.11)   # body pitch, roll (rad) and height (m) asked of the policy
         # Camera pitch is carried out by the legs. From the Beni model: with the hips moved by dq, Beni balances
@@ -180,6 +190,57 @@ class Robot:
         return {"id": 1, "center_pos_x": (x0 + x1) / 2, "center_pos_y": (y0 + y1) / 2,
                 "width": round((x1 - x0) * W), "height": round((y1 - y0) * H),
                 "target_state": 1 if self.track_id == 1 else 0}
+
+    def reading(self):
+        """What the picture shows, for the questions the server asks Jev about it: rays from the lens fanned
+        across the picture, each ending on the first thing it reaches. -> [(geom name, distance)], left to right."""
+        m, d = self.sim.m, self.sim.d
+        pos, right, up, fwd = self.camera()
+        out = []
+        for i in range(RAYS):
+            a = (i / (RAYS - 1) - 0.5) * HFOV
+            gid = np.array([-1], np.int32)
+            dist = mujoco.mj_ray(m, d, pos, fwd * math.cos(a) + right * math.sin(a), None, 1, self.head_body, gid)
+            if gid[0] >= 0:
+                out.append((mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, gid[0]) or mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[gid[0]]) or "", dist))
+            else:
+                out.append(("", math.inf))
+        return out
+
+    def jev(self, questions):
+        """The answers Jev would give for the current picture, from the sim's truth (the sim stands in for Jev
+        as it stands in for the robot's person detector). Scores: Jev's levels 0..3 for how near the nearest
+        thing is in that third of the picture."""
+        seen = self.seen
+        third = len(seen) // 3
+        def near(part):
+            dist = min(r for _, r in part)
+            return 0 if dist > 3.0 else 1 if dist > 0.5 else 2 if dist > 0.2 else 3   # far / a few robot lengths / one / right in front
+        room_at = [next((ROOM_OF[k] for k in ROOM_OF if name.startswith(k)), None) for name, _ in seen]   # per ray
+        rooms = [r for r in room_at if r]
+        share = {r: rooms.count(r) / len(rooms) if rooms else 0.0 for r in ROOM_NAMES}
+        def box(rays):
+            """The part of the picture those rays cover, as Jev's box (edges as fractions of the picture)."""
+            if not rays: return {"top": 0.0, "bottom": 1.0, "left": 0.0, "right": 1.0}
+            return {"top": 0.0, "bottom": 1.0, "left": min(rays) / len(seen), "right": (max(rays) + 1) / len(seen)}
+        best = max(share, key=share.get)
+        out = {
+            "room_where": {"box": box([i for i, r in enumerate(room_at) if r == best])},
+            "path_ahead": {"score": near(seen[third:-third])}, "open_left": {"score": near(seen[:third])}, "open_right": {"score": near(seen[-third:])},
+            "thing_in_path": {"noul": 0.0},
+            "person_visible": {"noul": 1.0 if any(name == "person" for name, _ in seen) else 0.0},
+            # the kind of room: the one whose furniture takes up most of the furniture in the picture
+            "room": {"choice": best, "probabilities": share},
+            "room_fits": {"noul": 1.0 if rooms else 0.0},
+        }
+        if "at_goal" in questions:
+            # a goal in free words: in the picture when it names something of the sim's that a ray ends on
+            text = questions["at_goal"]["instructions"].lower()
+            words = lambda name: {name.split("_")[-1].rstrip("0123456789"), name.split("_")[0]} - {""}
+            on = [i for i, (name, _) in enumerate(seen) if any(w in text for w in words(name))]
+            out["at_goal"] = {"noul": 1.0 if on else 0.0}
+            out["goal_where"] = {"box": box(on)}
+        return {"answers": out}
 
     # ---- one control period ----
     def step(self, period):
@@ -278,6 +339,7 @@ class Robot:
 
     def render(self):
         self.renderer.update_scene(self.sim.d, camera=self.sim.cam)
+        self.seen = self.reading()   # of this picture
         self.ff.stdin.write(self.renderer.render().tobytes())
         self.ff.stdin.flush()
 
@@ -342,6 +404,10 @@ def handler(robot):
             m = json.loads(self.rfile.read(n) or b"{}")
             path = self.path.split("?")[0]
             out = {}
+            if path == "/v1/systemone":   # Jev's address, when the server is started with JEV_URL pointing here
+                b = json.dumps(robot.jev(m["questions"])).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers()
+                return self.wfile.write(b)
             with robot.lock:
                 if path == "/api/joystick/intent":
                     robot.intent = dict(forward=float(m.get("forward", 0)), turn=float(m.get("turn", 0)),

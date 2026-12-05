@@ -88,6 +88,7 @@ class Grid:
         self.stops = set()    # cells where a looked-along ray's floor ended at something (placed roughly, far away)
         self.mapped = None   # the camera pose of the last picture put into the map
         self.last = None   # (floor mask, world x, world y) of the latest picture's floor points, for /point
+        self.shots = deque(maxlen=60)   # the latest mapped pictures: (lens x, y, yaw, per column: farthest floor x, y), for /end
         self.lock = threading.Lock()
 
     # ---- building ----
@@ -138,6 +139,8 @@ class Grid:
         top = fr.argmax(0)
         has = fr[top, cols] > 0
         qx, qy, qr = wx[top, cols][has] - cx, wy[top, cols][has] - cy, fr[top, cols][has]
+        ptx, pty = np.full(len(cols), np.nan), np.full(len(cols), np.nan)   # per picture column: where its farthest floor is
+        ptx[has], pty[has] = wx[top, cols][has], wy[top, cols][has]
         seen, stops = set(), set()
         if len(qr):
             row = qr * qr / (h * f)                          # the depth of floor one picture row covers at the ray's end
@@ -170,6 +173,7 @@ class Grid:
             self.viewed |= free | occ | seen
             self.stops = (self.stops - seen | stops) - free
             self.last = (floor, wx, wy)
+            self.shots.append((cx, cy, pose["yaw"], ptx, pty))
             self.rev += 1; self.frames += 1
         return len(free), len(occ)
 
@@ -204,6 +208,25 @@ class Grid:
             h, w = floor.shape
             v, u = min(h - 1, int(y * h)), min(w - 1, int(x * w))
             return {"x": float(wx[v, u]), "y": float(wy[v, u])} if floor[v, u] else None
+
+    def end(self, fx, fy, left, right):
+        """Where the nearest thing stands in the part of the view from (fx, fy) between the directions `left` and
+        `right` (yaws): the nearest of the points where the floor ends in those picture columns, in the latest
+        mapped picture taken from there (the lens within a cell and a half) looking between them. None: no such
+        picture, or no floor in those columns."""
+        half = math.tan(math.radians(HFOV_DEG / 2))
+        with self.lock:
+            for cx, cy, cyaw, px, py in reversed(self.shots):
+                wrap = lambda a: math.atan2(math.sin(a), math.cos(a))
+                mid = wrap(right + wrap(left - right) / 2)
+                if math.hypot(cx - fx, cy - fy) > 1.5 * RES or abs(wrap(cyaw - mid)) >= math.radians(HFOV_DEG / 2): continue
+                col = lambda yaw: int(max(0.0, min(1.0, 0.5 + math.tan(max(-1.5, min(1.5, wrap(cyaw - yaw)))) / (2 * half))) * (len(px) - 1))
+                u0, u1 = col(left), col(right)
+                d = np.hypot(px[u0:u1 + 1] - cx, py[u0:u1 + 1] - cy)
+                if np.all(np.isnan(d)): return None
+                u = u0 + int(np.nanargmin(d))
+                return {"x": float(px[u]), "y": float(py[u])}
+            return None
 
     # ---- planning (callers hold the lock) ----
     def blocked(self):
@@ -302,9 +325,13 @@ class Grid:
                 if open_: edge[c] = open_
         sx, sy = fx / RES, fy / RES
 
+        sight = {}
+
         def clear(n):
-            k = int(math.hypot(n[0] - sx, n[1] - sy) * 2) + 1
-            return not any(solid(c) for t in range(1, k) if (c := (round(sx + (n[0] - sx) * t / k), round(sy + (n[1] - sy) * t / k))) != n)
+            if n not in sight:
+                k = int(math.hypot(n[0] - sx, n[1] - sy) * 2) + 1
+                sight[n] = not any(solid(c) for t in range(1, k) if (c := (round(sx + (n[0] - sx) * t / k), round(sy + (n[1] - sy) * t / k))) != n)
+            return sight[n]
 
         out, seen = [], set()
         for c in edge:
@@ -319,11 +346,17 @@ class Grid:
             # In line of sight from where Beni stands (nothing known to stand on the straight line to it): it is
             # looked at by turning to it, from here. Only space hidden from here is driven to.
             opens = {n for g in group for n in edge[g]}
-            vis = next((n for n in sorted(opens, key=lambda n: math.hypot(n[0] - sx, n[1] - sy)) if clear(n)), None)
+            # the cell to turn to: the nearest in sight that is a metre away or more (one right beside Beni gives
+            # no direction to turn to), else the farthest in sight
+            away = lambda n: math.hypot(n[0] - sx, n[1] - sy)
+            insight = [n for n in sorted(opens, key=away) if clear(n)]
+            vis = next((n for n in insight if away(n) * RES >= 1.0), insight[-1] if insight else None)
+            at = min(group, key=steps.get)
             if vis:
                 out.append({"x": fx, "y": fy, "lx": vis[0] * RES, "ly": vis[1] * RES, "width": round(len(group) * RES, 1), "dist": 0.0})
-                continue
-            at = min(group, key=steps.get)
+                # and the nearest spot beside the part of it that is hidden from here, if it has one
+                at = next((g for g in sorted(group, key=steps.get) if steps[g] > 0 and not any(clear(n) for n in edge[g])), None)
+                if at is None: continue
             near = {n for g in group if (steps[g] - steps[at]) * RES <= 1.0 for n in edge[g]}   # not looked at, within a metre of there
             mx, my = sum(n[0] for n in near) / len(near), sum(n[1] for n in near) / len(near)
             look = min(near, key=lambda n: math.hypot(n[0] - mx, n[1] - my))
@@ -345,6 +378,7 @@ class Handler(BaseHTTPRequestHandler):
             q = {k: float(v[0]) for k, v in parse_qs(u.query).items()}
             if u.path == "/map": out = {"rev": GRID.rev, "res": RES, "frames": GRID.frames, "cells": GRID.cells()}
             elif u.path == "/point": out = {"point": GRID.point(q["x"], q["y"])}
+            elif u.path == "/end": out = {"point": GRID.end(q["fx"], q["fy"], q["left"], q["right"])}
             elif u.path == "/heading": out = GRID.heading(q["fx"], q["fy"], q["tx"], q["ty"])
             elif u.path == "/look": out = {"frames": GRID.look()}
             elif u.path == "/measured": GRID.measured(q["x"], q["y"], q["yaw"], q["r"]); out = {}

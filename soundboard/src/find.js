@@ -244,7 +244,7 @@ export class Finder {
     const pose = this.beni.pose;
     const fr = all.filter((f) => !this.dead.some((p) => Math.hypot(f.lx - p.x, f.ly - p.y) < 0.5));
     if (!fr.length) return this.fail(`looked everywhere Beni can get to: ${this.goal.kind === 'person' ? 'no one' : `${this.goal.name} was not seen${this.jev.status === 'no key' ? ' (Jev, which reads the pictures for it, has no key)' : ''}`}`);
-    const f = fr[0];
+    const f = fr.find((c) => c.dist > 0) ?? fr[0]; // somewhere to drive to see hidden space comes first: the camera looks around as Beni drives; turning where it stands is for when nothing is hidden
     this.doing = { point: { x: f.x, y: f.y }, look: { x: f.lx, y: f.ly }, far: f.dist > 0 };
     this.note = `looking ${bearingWords(wrap(Math.atan2(f.ly - pose.y, f.lx - pose.x) - pose.yaw))}, ${f.dist.toFixed(1)} m away`;
     this.phase = 'exploring';
