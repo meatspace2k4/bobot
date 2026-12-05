@@ -13,7 +13,7 @@ KMP_DUPLICATE_LIB_OK=TRUE PYTORCH_ENABLE_MPS_FALLBACK=1 PYTHONPATH="$REPO/third_
 # Brain sidecar (local language model that picks what to do next).
 "${BRAIN_PYTHON:-$REPO/.venv-brain/bin/python}" -u brain/brain.py 2>&1 | grep --line-buffered -v 'Fetching' | sed 's/^/[brain] /' &
 if [ "$1" = sim ]; then
-  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
+  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --policy "$REPO/third_party/BENI_PARKOUR/parkour_web/public/models/crawl.onnx" --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
   DEV=1 node src/main.js
 elif [ "$1" = mock ]; then
   (cd "$OMB" && exec ./target/release/beni-daemon daemon --mock --host 127.0.0.1 --port "${DAEMON_PORT:-8767}") 2>&1 | sed 's/^/[daemon] /' &
