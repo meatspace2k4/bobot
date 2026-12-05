@@ -9,11 +9,10 @@ What is simulated and how:
   posture   /api/stand -> the sim's sit / stand (leg motors, then the policy)
   picture   the head camera, rendered at the field of view in mapper/camera.json, as /api/video/stream
   pose      /api/odom is the sim's true position and heading (no odometry error is modelled)
-  pose      pitch, roll and height go to the Beni model's policy as its body pose command. No published
-            policy follows pitch or roll (see POSE_GESTURES), so the camera stays level and nod and
-            tilt_curious are refused. Height is followed by BENI_PARKOUR's crawl policy (--policy)
-  gestures  shake_head and happy_wiggle: the daemon's curves on the head yaw joint and the turn command;
-            crouch_shy: its height step, through the policy
+  pose      the pitch intent goes to the Beni model's policy as its body pitch command. The policy does not
+            follow pose commands (see POSE_GESTURES), so the camera stays level and the gestures that are a
+            pose command on the robot (nod, tilt_curious, crouch_shy) are refused
+  gestures  shake_head and happy_wiggle: the daemon's curves on the head yaw joint and the turn command
   tilt      gimbal_imu euler in /api/state is the camera's true roll and pitch
   people    /api/vision/targets is the person's outline projected into the picture when a ray from the
             camera reaches them; Spotlight turns the head to them; horizontal_dis is the true distance
@@ -35,11 +34,10 @@ from beni_sim import Sim, DT, DECIMATION
 HFOV = math.radians(json.loads((HERE.parent / "mapper" / "camera.json").read_text())["hfov_deg"])
 W, H, FPS = 960, 720, 10
 PITCH_UP = 1.0         # sign of the policy's pitch command that raises the camera (unobservable: see below)
-# The published Beni policies are given the pose command, and none follows pitch or roll: a full +-0.1 rad
-# command moves the body by under 0.5 degrees (open-beni's policies were trained with no reward for it). So
-# the gestures that are a pitch or roll command on the robot cannot be played here. Height is followed by
-# BENI_PARKOUR's crawl policy, which start.sh runs the sim with; crouch_shy needs that policy.
-POSE_GESTURES = {"nod": "body pitch", "tilt_curious": "body roll"}
+# The policies in open-beni and BENI_PARKOUR are given the pose command but were trained with no reward for
+# following it: a full +-0.1 rad pitch or roll command, or 0.10 / 0.12 m height, moves the body by under
+# 0.5 degrees and 2 mm. So the gestures that are a pose command on the robot cannot be played here.
+POSE_GESTURES = {"nod": "body pitch", "tilt_curious": "body roll", "crouch_shy": "body height"}
 PERSON = (4.2, -1.8)  # where the person stands, metres
 PERSON_SIZE = (0.25, 0.15, 1.70)   # half width, half depth, height: the outline the detector reports
 
@@ -174,9 +172,7 @@ class Robot:
         # Pitch, roll and height are the Beni model's own pose commands: its policy takes a body pitch and
         # roll of +-0.1 rad and a height of 0.10..0.12 m (open-beni velocity_command.py), and the legs carry
         # them out. Each channel's full range is the policy's full range.
-        # Height: the crawl policy (BENI_PARKOUR, fine-tuned from the open-beni policy) follows a body height
-        # from 0.067 m to the standing 0.11 m. The height channel's lower half, 15 down to 0, is that range.
-        self.pose = (PITCH_UP * (ch3 - 31) / 31 * 0.1, (roll - 31) / 31 * 0.1, 0.11 - max(0.0, 15 - height) / 15 * (0.11 - 0.067))
+        self.pose = (PITCH_UP * (ch3 - 31) / 31 * 0.1, (roll - 31) / 31 * 0.1, 0.11 + (height - 15) / 16 * 0.01)
         x, y, yaw = float(d.qpos[0]), float(d.qpos[1]), self.yaw()
         target = self.person_target()
         tracking = track_id == 1 and target is not None
@@ -330,7 +326,7 @@ def handler(robot):
                 elif path == "/api/gesture":
                     if m["kind"] in POSE_GESTURES:
                         return self.reply(None, f"the simulated Beni cannot {m['kind'].replace('_', ' ')}: the Beni model's policy takes a {POSE_GESTURES[m['kind']]} command and does not follow it")
-                    if m["kind"] not in ("shake_head", "happy_wiggle", "crouch_shy"):
+                    if m["kind"] not in ("shake_head", "happy_wiggle"):
                         return self.reply(None, f"no gesture called {m['kind']}")
                     robot.gesture = dict(kind=m["kind"], t=time.monotonic(), dur=float(m.get("duration_ms", 1400)) / 1000)
                 elif path == "/api/sfx":
