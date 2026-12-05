@@ -71,11 +71,42 @@ def room(xml, plan):
         box(f"table_leg{i}", f"{0.3 + dx} {-2.2 + dy} .35", ".025 .025 .35", ".45 .32 .22 1")
     box("shelf", "5.2 1.8 .9", ".25 .6 .9", ".50 .38 .30 1")
     # the kitchen: behind the partition, along the south wall, with a fridge on the east wall
-    box("kitchen_counter", "4.5 -2.72 .45", ".95 .28 .45", ".92 .92 .90 1")
-    box("kitchen_worktop", "4.2 -2.72 .92", "1.27 .30 .02", ".25 .25 .27 1")
-    box("kitchen_cooker", "3.25 -2.71 .45", ".30 .29 .45", ".12 .12 .13 1")
-    box("kitchen_cupboards", "4.2 -2.86 1.75", "1.25 .14 .30", ".92 .92 .90 1")
-    box("kitchen_fridge", "5.22 -1.1 .9", ".28 .30 .9", ".75 .77 .80 1")
+    white, steel, dark, glass = ".93 .93 .90 1", ".72 .74 .77 1", ".16 .16 .18 1", ".04 .05 .08 1"
+    box("kitchen_counter", "4.5 -2.72 .45", ".95 .28 .45", white)
+    box("kitchen_worktop", "4.2 -2.72 .92", "1.27 .31 .02", ".30 .24 .18 1")
+    box("kitchen_plinth", "4.5 -2.437 .05", ".95 .004 .05", dark)
+    box("kitchen_drawer_line", "4.5 -2.438 .74", ".95 .003 .004", dark)
+    for i in range(5):                                   # four base units: the gaps between their doors
+        box(f"kitchen_gap{i}", f"{3.55 + .475 * i} -2.438 .50", ".004 .003 .40", dark)
+    for i in range(4):                                   # a bar handle on each door and each drawer
+        box(f"kitchen_door_handle{i}", f"{3.7875 + .475 * i} -2.428 .66", ".09 .012 .008", steel)
+        box(f"kitchen_drawer_handle{i}", f"{3.7875 + .475 * i} -2.428 .82", ".09 .012 .008", steel)
+    box("kitchen_cooker", "3.25 -2.71 .45", ".30 .29 .45", steel)
+    box("kitchen_oven_door", "3.25 -2.418 .36", ".25 .003 .22", glass)
+    box("kitchen_oven_handle", "3.25 -2.405 .63", ".24 .012 .010", steel)
+    box("kitchen_cooker_panel", "3.25 -2.418 .80", ".28 .003 .06", dark)
+    for i in range(4):
+        box(f"kitchen_knob{i}", f"{3.07 + .12 * i} -2.408 .80", ".02 .008 .02", steel)
+    box("kitchen_hob", "3.25 -2.71 .945", ".28 .27 .005", glass)
+    box("kitchen_pan", "3.15 -2.66 1.00", ".09 .09 .05", ".60 .12 .10 1")
+    box("kitchen_tiles", "4.2 -2.996 1.19", "1.27 .004 .25", ".78 .88 .90 1")
+    box("kitchen_sink_tap", "4.75 -2.86 1.06", ".012 .012 .12", steel)
+    box("kitchen_sink_spout", "4.75 -2.78 1.17", ".012 .08 .012", steel)
+    box("kitchen_sink", "4.75 -2.66 .943", ".25 .18 .003", steel)
+    box("kitchen_microwave", "5.15 -2.78 1.08", ".24 .17 .14", dark)
+    box("kitchen_microwave_door", "5.10 -2.608 1.08", ".16 .003 .11", glass)
+    box("kitchen_kettle", "3.85 -2.78 1.03", ".06 .06 .09", steel)
+    box("kitchen_cupboards", "4.2 -2.86 1.75", "1.27 .14 .30", white)
+    for i in range(6):
+        box(f"kitchen_cupboard_gap{i}", f"{2.93 + .508 * i} -2.718 1.75", ".004 .003 .30", dark)
+    for i in range(5):
+        box(f"kitchen_cupboard_handle{i}", f"{3.184 + .508 * i} -2.708 1.50", ".008 .012 .05", steel)
+    box("kitchen_fridge", "5.22 -1.1 .9", ".28 .30 .9", steel)
+    box("kitchen_fridge_split", "4.938 -1.1 1.15", ".003 .30 .005", dark)
+    box("kitchen_fridge_handle_low", "4.925 -0.85 .80", ".012 .010 .22", dark)
+    box("kitchen_fridge_handle_top", "4.925 -0.85 1.45", ".012 .010 .18", dark)
+    box("kitchen_bin", "4.75 -0.55 .30", ".16 .16 .30", ".20 .45 .30 1")
+    box("kitchen_bin_lid", "4.75 -0.55 .61", ".17 .17 .012", dark)
     p = ET.SubElement(wb, "body", name="person", pos=f"{PERSON[0]} {PERSON[1]} 0")
     part = lambda **kw: ET.SubElement(p, "geom", **kw)
     for s in (-1, 1):
