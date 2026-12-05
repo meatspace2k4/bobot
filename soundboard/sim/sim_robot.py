@@ -80,6 +80,7 @@ class Robot:
         self.sub_mode = 0
         self.track_id = None
         self.audio_frames = 0
+        self.touched = set()   # everything Beni has bumped into since the sim started
         self.call_open = False
         self.snap = None
         self.jpeg = None
@@ -161,6 +162,16 @@ class Robot:
         _, od = self.ray(start, start + ahead, self.base_body)
         obstacle = 0xFFFF if od is None else round((od + 0.20) * 100)
         gimbal = -float(d.qpos[s.jq["head_yaw_joint"]])   # + = head turned right
+        # sim truth for checking the drive: everything except the floor that any part of Beni is touching
+        m, touching = s.m, set()
+        for i in range(d.ncon):
+            g1, g2 = d.contact[i].geom1, d.contact[i].geom2
+            r1, r2 = m.body_rootid[m.geom_bodyid[g1]], m.body_rootid[m.geom_bodyid[g2]]
+            if (r1 == self.base_body) != (r2 == self.base_body):
+                other = g2 if r1 == self.base_body else g1
+                name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, other) or mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[other])
+                if name != "floor": touching.add(name)
+        self.touched |= touching
         dist = math.hypot(PERSON[0] - x, PERSON[1] - y)
         self.snap = {
             "state": {
@@ -171,6 +182,7 @@ class Robot:
                 "connection": {"stage": "online", "robot_addr": "mujoco"},
                 "hms_faults": [],
                 "audio": {"call_open": self.call_open, "frames_sent": self.audio_frames},
+                "sim": {"touching": sorted(touching), "touched": sorted(self.touched), "true_pose": [x, y, yaw]},
                 "topics": {"device/data/robot/sdk_sensor_batch": {"data": {"gimbal_imu": [{
                     "online": 1, "euler": [math.asin(max(-1, min(1, -right[2]))), -math.asin(max(-1, min(1, fwd[2]))), 0.0]}]}}},
             },

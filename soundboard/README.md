@@ -72,18 +72,23 @@ The daemon's own mock robot: no camera picture (so no map), one fake person, sim
   turns the sentence into a command. For a place, Beni drives to where Jev recognised that room; if it has
   not seen it yet it explores until it does.
 - **Tap the floor** in the picture: Beni drives to that spot and stops. While it drives, the planner is
-  asked several times a second which heading to follow, on a map that keeps updating as Beni moves. With
-  no route through what is mapped yet, it heads straight for the spot. Beni stops if its own obstacle
-  sensor reads under 50 cm.
+  asked several times a second which heading to follow, on a map that keeps updating as Beni moves. Beni
+  only drives over floor the map has seen: when the map does not reach the spot yet, the route ends at the
+  mapped place nearest it and carries on as the pictures from there extend the map. The reading of Beni's
+  own obstacle sensor goes into the map too, so the route turns away from what it measures.
+- **Tap the map**: the same, to that point on the map.
 - **Tap above the floor**: Beni turns to face that direction.
 - **Tap a person** (boxes come from Beni's own detector): Beni goes to them and stops `APPROACH_DIST`
   metres away (default 1.8, the firmware's own Follow distance), head staying on them and the camera
   tilted up so their head, not their feet, is in the picture.
-- **Find a person**: Beni stands; the local model picks which unexplored opening to drive to, or a turn,
-  one pick at a time, each shown in the Activity feed with its reason. When Beni's detector sees someone
-  it goes to them as above.
+- **Find a person**: Beni stands; the local model picks which opening the camera has not looked into yet
+  (since this search began) to drive to, or a turn, one pick at a time, each shown in the Activity feed
+  with its reason. When Beni's detector sees someone it goes to them as above.
 - **Map**: free and occupied floor, Beni's trail, its route, people, recognised rooms, and where the
-  camera points. Each picture casts a grid of rays into the map and each cell gets one vote per picture.
+  camera points. Distances come from the floor: lens height and head tilt fix how far away every floor
+  pixel is, the depth model says which pixels are floor (surfaces facing up), and where the floor ends
+  something stands. A picture is carried into the map to about 2.3 m, where one picture row of floor is
+  one map cell deep. Each cell gets one vote per picture.
   Position is the daemon's wheel-encoder + IMU odometry; there is no visual correction of it.
 - **What Beni reads**: Jev's levels for the current picture and its answer time.
 - **Sounds**: files in `sounds/`, the server's own Discord soundboard, and anything added with

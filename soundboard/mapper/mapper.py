@@ -13,8 +13,10 @@ later pictures, standing still or driving.
 
   GET /map                     {rev, res, frames, cells: [[ix, iy, occupied]]}
   GET /point?x=&y=             floor point under a picture pixel (0..1)       -> {point: {x, y} | null}
-  GET /heading?fx=&fy=&tx=&ty= which way to drive now to reach (tx, ty)       -> {heading, dist, path} | {heading: null}
-  GET /frontiers?fx=&fy=       reachable edges of unmapped space              -> {frontiers: [{id, x, y, width, dist}]}
+  GET /heading?fx=&fy=&tx=&ty= which way to drive now to reach (tx, ty)       -> {heading, dist, reached, end, path} | {heading: null}
+  GET /measured?x=&y=&yaw=&r=  the robot's range sensor reads r metres ahead  -> {}
+  GET /frontiers?fx=&fy=       reachable edges of what has been looked at     -> {frontiers: [{id, x, y, width, dist}]}
+  GET /look                    a search begins: nothing looked at yet         -> {frames}
 
 Offline check:  mapper.py --image frame.jpg --height 0.25 --pitch 3
 """
@@ -30,9 +32,9 @@ from depth_anything_3.api import DepthAnything3
 
 HFOV_DEG = json.loads(pathlib.Path(__file__).with_name("camera.json").read_text())["hfov_deg"]   # from calibrate.py
 RES = 0.10            # metres per map cell
-FLOOR_TOP = 0.06      # a point below this height is floor
-BODY_TOP = 0.60       # a point between FLOOR_TOP and this is something Beni can hit
-MAX_RANGE = 4.0       # metres: rays are not carried into the map beyond this
+FLOOR_UP = 0.8        # a surface is floor when its normal is this close to straight up (cosine)
+PATCH = 14            # pixels: the depth model's patch size
+BODY_TOP = 0.60     # a thing lower than this is something Beni can hit
 STRIDE = 4            # every STRIDE-th pixel of the depth picture is one ray
 L_OCC, L_FREE, L_MAX = 0.85, -0.40, 3.5   # log-odds: one "occupied" vote (p 0.7), one "free" vote (p 0.4), clamp
 CLEARANCE = 2         # cells kept between a route and anything occupied (Beni is 0.19 m across the wheels)
@@ -67,10 +69,18 @@ def level(right, down, fwd, pose):
     return right, down * cp - fwd * sp, fwd * cp + down * sp
 
 
+def reach(h, w):
+    """How far a picture is carried into the map: to where one picture row of floor is one map cell deep.
+    Beyond that the floor's edge cannot be placed to a cell (the lens is low, so far floor is seen edge-on)."""
+    f = (w / 2) / math.tan(math.radians(HFOV_DEG / 2))
+    return math.sqrt(RES * h * f)
+
+
 class Grid:
     def __init__(self):
         self.L = {}        # cell -> log-odds of being occupied
         self.rev = self.frames = 0
+        self.viewed = set()   # cells the camera has looked at since look(): what a search has covered
         self.last = None   # (floor mask, world x, world y) of the latest picture's floor points, for /point
         self.lock = threading.Lock()
 
@@ -79,25 +89,49 @@ class Grid:
         """One picture. right/down/fwd: levelled camera-frame points (metres). pose: x, y, yaw, h of the camera."""
         c, s = math.cos(pose["yaw"]), math.sin(pose["yaw"])
         cx, cy, h = pose["x"], pose["y"], pose["h"]
-        height = h - down
-        floor = (height < FLOOR_TOP) & (down > 1e-3)
-        # A floor ray ends where it meets the floor plane (lens height and tilt), or sooner if the model puts the
-        # surface nearer: the foot of a wall reads as floor height, and its ray must not run on through the wall.
-        t = np.where(floor, np.minimum(h / np.maximum(down, 1e-3), 1.0), 1.0)
+        # Distances come from the floor, not from the model's scale. The lens height and tilt are known, so
+        # every floor pixel's true distance is known: its ray meets the floor plane. The model says which
+        # pixels are floor (surfaces facing up, below the lens; orientation does not depend on its scale) and
+        # how far a thing is relative to the floor pixel right under it in the picture.
+        P = np.stack([right, down, fwd], -1)
+        n = np.cross(np.gradient(P, axis=1), np.gradient(P, axis=0))
+        floor = (np.abs(n[..., 1]) > FLOOR_UP * np.linalg.norm(n, axis=-1)) & (down > 1e-3)
+        # the model's outermost patch bends away at the picture's border: it takes its neighbour's answer
+        floor[:PATCH], floor[-PATCH:] = floor[PATCH], floor[-PATCH - 1]
+        floor[:, :PATCH], floor[:, -PATCH:] = floor[:, PATCH:PATCH + 1], floor[:, -PATCH - 1:-PATCH]
+        floor &= down > 1e-3
+        t = np.ones_like(fwd)                              # per pixel: true distance / model distance
+        t[floor] = h / down[floor]
+        # Where the floor ends going up the picture, something stands (or hangs in front of farther floor):
+        # it takes the scale of the floor pixel under it.
+        edge = np.zeros_like(floor)
+        edge[:-1] = ~floor[:-1] & floor[1:]
+        t[:-1][edge[:-1]] = t[1:][edge[:-1]]
+        # A column with no floor at the bottom of the picture: the thing there is nearer than the floor the
+        # bottom ray would reach, so the model's distance is cut to that.
+        low = ~floor[-1]
+        edge[-1] = low
+        t[-1, low] = np.where(down[-1, low] > h, h / np.maximum(down[-1, low], 1e-3), 1.0)
         ax, ay = fwd * t, right * t                         # along the camera heading, to its right
         wx, wy = cx + ax * c + ay * s, cy + ax * s - ay * c
         rng = np.hypot(ax, ay)
-        hit = (height >= FLOOR_TOP) & (height < BODY_TOP) & (fwd > 0.15) & (rng <= MAX_RANGE)
-        ray = (floor | ((height >= FLOOR_TOP) & (height < BODY_TOP) & (fwd > 0.15)))
-        sl = (slice(None, None, STRIDE), slice(None, None, STRIDE))
-        ex, ey, er, eray, ehit = wx[sl][ray[sl]], wy[sl][ray[sl]], rng[sl][ray[sl]], None, hit[sl][ray[sl]]
-        k = np.minimum(1.0, MAX_RANGE / np.maximum(er, 1e-6))   # rays longer than MAX_RANGE are cut there
+        far = reach(h, fwd.shape[1])
+        hit = edge & (h - down * t < BODY_TOP) & (rng <= far)
+        ray = (floor | hit) & ~(edge & low[None, :] & (np.arange(fwd.shape[0])[:, None] == fwd.shape[0] - 1))
+        ex, ey, er, ehit = wx[ray], wy[ray], rng[ray], hit[ray]
+        keep = ehit | (np.arange(len(ex)) % (STRIDE * STRIDE) == 0)   # every edge; one floor ray in STRIDE x STRIDE
+        ex, ey, er, ehit = ex[keep], ey[keep], er[keep], ehit[keep]
+        hx, hy = wx[hit], wy[hit]                           # things in the bottom row are marked, with no ray to them
+        # A ray clears the floor up to its end less the depth of floor its own picture row covers there
+        # (the end is known to a row, no better); longer rays are cut at `far`.
+        er = np.maximum(er, 1e-6)
+        k = np.minimum(er - er * er / far ** 2 * RES, far) / er
         ex, ey = cx + (ex - cx) * k, cy + (ey - cy) * k
-        n = int(math.ceil(MAX_RANGE / (RES / 2)))
+        n = int(math.ceil(far / (RES / 2)))
         frac = np.linspace(0.0, 1.0, n, dtype=np.float32)[None, :]
         px, py = cx + (ex[:, None] - cx) * frac, cy + (ey[:, None] - cy) * frac
         free = set(map(tuple, np.unique(np.stack([np.round(px / RES), np.round(py / RES)], -1).reshape(-1, 2).astype(np.int32), axis=0).tolist()))
-        occ = set(map(tuple, np.unique(np.stack([np.round(ex[ehit] / RES), np.round(ey[ehit] / RES)], -1).astype(np.int32), axis=0).tolist()))
+        occ = set(map(tuple, np.unique(np.stack([np.round(hx / RES), np.round(hy / RES)], -1).astype(np.int32), axis=0).tolist()))
         r = int(math.ceil(BODY_R / RES))
         bx, by = round(pose.get("bx", cx) / RES), round(pose.get("by", cy) / RES)
         body = {(bx + i, by + j) for i in range(-r, r + 1) for j in range(-r, r + 1) if math.hypot(i, j) * RES <= BODY_R}
@@ -106,6 +140,7 @@ class Grid:
         with self.lock:
             for cell in free: self.L[cell] = max(-L_MAX, self.L.get(cell, 0.0) + L_FREE)
             for cell in occ: self.L[cell] = min(L_MAX, self.L.get(cell, 0.0) + L_OCC)
+            self.viewed |= free | occ
             self.last = (floor, wx, wy)
             self.rev += 1; self.frames += 1
         return len(free), len(occ)
@@ -138,40 +173,55 @@ class Grid:
                 if (a, b) not in blocked and self.state((a, b)) is False]
         return min(near, key=lambda n: math.hypot(n[0] - c[0], n[1] - c[1])) if near else None
 
-    def astar(self, start, goal, blocked):
+    def toward(self, start, goal, blocked):
+        """The route through mapped free space from `start` to the reachable cell nearest `goal` (a cell, mapped or not)."""
         ok = lambda n: n not in blocked and self.state(n) is False
         cost, came, pq = {start: 0.0}, {start: None}, [(0.0, start)]
         while pq:
-            _, c = heapq.heappop(pq)
-            if c == goal:
-                path = []
-                while c is not None: path.append(c); c = came[c]
-                return path[::-1]
+            g, c = heapq.heappop(pq)
+            if g > cost[c]: continue
             for i, j in NB8:
                 n = (c[0] + i, c[1] + j)
                 if not ok(n) or (i and j and not (ok((c[0] + i, c[1])) and ok((c[0], c[1] + j)))): continue   # no corner cutting
-                g = cost[c] + math.hypot(i, j)
-                if g < cost.get(n, 1e18):
-                    cost[n] = g; came[n] = c
-                    heapq.heappush(pq, (g + math.hypot(goal[0] - n[0], goal[1] - n[1]), n))
-        return None
+                if g + math.hypot(i, j) < cost.get(n, 1e18):
+                    cost[n] = g + math.hypot(i, j); came[n] = c
+                    heapq.heappush(pq, (cost[n], n))
+        c = min(cost, key=lambda n: (math.hypot(n[0] - goal[0], n[1] - goal[1]), cost[n]))
+        path = []
+        while c is not None: path.append(c); c = came[c]
+        return path[::-1]
+
+    def look(self):
+        """A search begins: nothing has been looked at yet. -> the picture count now."""
+        with self.lock:
+            self.viewed = set()
+            return self.frames
+
+    def measured(self, x, y, yaw, r):
+        """The robot's own range sensor: something is r metres ahead of (x, y) along yaw."""
+        with self.lock:
+            cell = (round((x + r * math.cos(yaw)) / RES), round((y + r * math.sin(yaw)) / RES))
+            self.L[cell] = min(L_MAX, self.L.get(cell, 0.0) + L_OCC)
+            self.rev += 1
 
     def heading(self, fx, fy, tx, ty):
-        """Which way to drive from (fx, fy) to get to (tx, ty) through mapped free space."""
+        """Which way to drive from (fx, fy) to get to (tx, ty) through mapped free space. The route ends at the
+        reachable cell nearest (tx, ty): the destination itself, or as near as the map so far lets Beni get."""
         with self.lock:
             blocked = self.blocked()
             start = self.nearest((round(fx / RES), round(fy / RES)), blocked)
-            goal = self.nearest((round(tx / RES), round(ty / RES)), blocked)
-            path = self.astar(start, goal, blocked) if start and goal else None
+            path = self.toward(start, (round(tx / RES), round(ty / RES)), blocked) if start else None
         if not path: return {"heading": None}
         pts = [(a * RES, b * RES) for a, b in path]
         dist = math.hypot(pts[0][0] - fx, pts[0][1] - fy) + sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(pts, pts[1:]))
         aim = next((p for p in pts if math.hypot(p[0] - fx, p[1] - fy) >= LOOKAHEAD), pts[-1])
         return {"heading": math.atan2(aim[1] - fy, aim[0] - fx), "dist": dist,
+                "reached": math.hypot(pts[-1][0] - tx, pts[-1][1] - ty) <= BLIND * RES,
                 "end": {"x": pts[-1][0], "y": pts[-1][1]}, "path": [{"x": x, "y": y} for x, y in pts[::3] + pts[-1:]]}
 
     def frontiers(self, fx, fy):
-        """Edges of unmapped space that Beni can drive to: free cells next to unknown ones, grouped."""
+        """Edges of what the camera has looked at since look(): reachable looked-at cells next to floor it has
+        not looked at (mapped or not), grouped. With nothing mapped before, these are the edges of the map."""
         with self.lock:
             blocked = self.blocked()
             start = self.nearest((round(fx / RES), round(fy / RES)), blocked)
@@ -179,7 +229,7 @@ class Grid:
             steps, q, edge = {start: 0}, deque([start]), set()
             while q:
                 c = q.popleft()
-                if any(self.state((c[0] + i, c[1] + j)) is None for i, j in NB4): edge.add(c)
+                if c in self.viewed and any((n := (c[0] + i, c[1] + j)) not in self.viewed and self.state(n) is not True for i, j in NB4): edge.add(c)
                 for i, j in NB4:
                     n = (c[0] + i, c[1] + j)
                     if n not in steps and n not in blocked and self.state(n) is False: steps[n] = steps[c] + 1; q.append(n)
@@ -213,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/map": out = {"rev": GRID.rev, "res": RES, "frames": GRID.frames, "cells": GRID.cells()}
             elif u.path == "/point": out = {"point": GRID.point(q["x"], q["y"])}
             elif u.path == "/heading": out = GRID.heading(q["fx"], q["fy"], q["tx"], q["ty"])
+            elif u.path == "/look": out = {"frames": GRID.look()}
+            elif u.path == "/measured": GRID.measured(q["x"], q["y"], q["yaw"], q["r"]); out = {}
             elif u.path == "/frontiers": out = {"frontiers": GRID.frontiers(q["fx"], q["fy"])}
             else: return self.send_error(404)
         except (KeyError, ValueError): return self.send_error(400)

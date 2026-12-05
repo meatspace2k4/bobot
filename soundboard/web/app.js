@@ -105,7 +105,7 @@ function render(s) {
   let chip = '', warn = false;
   if (f.phase !== 'idle') chip = [f.goal ? `Goal: ${f.goal}` : '', FIND[f.phase]?.replace(' — tap to end', ''), f.note, n.note].filter(Boolean).join(' · ');
   else if (f.note) { chip = f.note; warn = true; }
-  else if (n.phase === 'driving') chip = [`Going to the spot${n.by ? ' · ' + n.by : ''}`, n.route === 'direct' ? 'no mapped route yet' : '', n.note].filter(Boolean).join(' · ');
+  else if (n.phase === 'driving') chip = [`Going to the spot${n.by ? ' · ' + n.by : ''}`, n.route === 'map' ? '' : 'mapping the way there', n.note].filter(Boolean).join(' · ');
   else if (n.phase === 'turning') chip = 'Turning';
   else if (n.phase === 'blocked') { chip = 'Stopped: something is in the way'; warn = true; }
   else if (n.phase === 'arrived') chip = 'Arrived';
@@ -191,6 +191,7 @@ function board(sounds) {
 // ---- map -------------------------------------------------------------------------------------------
 // World frame: metres, x forward from where Beni started, y to its left. Drawn with Beni's start
 // heading pointing up. The view follows everything known: trail, goal, mapped cells.
+let mapView = null; // how the last drawing placed the world on the canvas, for taps on the map
 function drawMap(s) {
   const c = $('map'), g = c.getContext('2d');
   const W = c.width, H = c.height;
@@ -210,6 +211,7 @@ function drawMap(s) {
   // pixels per metre: fit everything with a margin, never closer than 4 m x 3 m
   const k = Math.min(W / Math.max(4, (y1 - y0) * 1.25 + 1), H / Math.max(3, (x1 - x0) * 1.25 + 1));
   const px = (p) => [W / 2 - (p.y - cy) * k, H / 2 - (p.x - cx) * k]; // +x up, +y left
+  mapView = { cx, cy, k, W, H };
 
   // 1 m grid lines
   g.strokeStyle = '#191d26'; g.lineWidth = 1;
@@ -271,6 +273,13 @@ stage.addEventListener('click', (ev) => {
 });
 
 $('find').onclick = () => send({ type: state?.find.phase === 'idle' ? 'find' : 'findStop' });
+// Tap the map: send Beni to that point.
+$('map').addEventListener('click', (ev) => {
+  if (!mapView) return;
+  const r = $('map').getBoundingClientRect(), v = mapView;
+  const cxp = (ev.clientX - r.left) / r.width * v.W, cyp = (ev.clientY - r.top) / r.height * v.H;
+  send({ type: 'goto', x: v.cx + (v.H / 2 - cyp) / v.k, y: v.cy + (v.W / 2 - cxp) / v.k });
+});
 $('say').onsubmit = (ev) => {
   ev.preventDefault();
   const text = $('cmd').value.trim();

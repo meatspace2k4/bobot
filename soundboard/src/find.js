@@ -61,6 +61,8 @@ export class Finder {
     this.note = '';
     this.history = [];
     this.nav.cancel();
+    this.since = await this.mapper.look(); // the search covers what the camera looks at from now on
+    if (this.since == null) return this.fail('the mapper is not running');
     this.log('agent: goal', JSON.stringify(goal));
     if (!this.beni.standing) {
       this.phase = 'standing';
@@ -140,7 +142,10 @@ export class Finder {
       return;
     }
 
-    if (this.phase === 'thinking') return this.decide();
+    if (this.phase === 'thinking') {
+      if (!(this.mapper.map?.frames > this.since)) return; // no picture since the search began yet
+      return this.decide();
+    }
 
     // ---- person: approaching / with ----
     const tr = b.tracking;
@@ -190,6 +195,7 @@ export class Finder {
       if (!this.brain.up) return this.fail('the local model is not running');
       const fr = await this.mapper.frontiers(pose);
       if (!fr) return this.fail('the mapper is not running');
+      if (!fr.length) return this.fail('looked everywhere Beni can get to'); // nothing left that a turn or a drive would show
       const options = fr.slice(0, 6).map((f) => ({
         key: `explore_${f.id}`, point: { x: f.x, y: f.y },
         text: `unexplored opening ${f.dist.toFixed(1)} m away, ${bearingWords(wrap(Math.atan2(f.y - pose.y, f.x - pose.x) - pose.yaw))}, ${f.width.toFixed(1)} m wide`,

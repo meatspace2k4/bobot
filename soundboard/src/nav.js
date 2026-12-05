@@ -2,7 +2,8 @@
 //
 // The destination is a point on the map. While driving, the mapper's planner is asked again and again
 // (the map keeps changing as Beni moves) which way to go now; this file only turns that heading into
-// stick commands. Without a route through what is mapped so far, the heading is straight at the destination.
+// stick commands. Beni only drives over floor the map has seen: when the map does not reach the destination
+// yet, the route ends at the mapped spot nearest it, and carries on as the pictures from there extend the map.
 // `reflex` (set by the server from Jev's reads of the camera picture) can slow, stop or veer the drive.
 //
 // Picture -> floor for taps: a pinhole ray through the pixel, levelled with the head IMU, intersected with
@@ -35,7 +36,8 @@ export class Nav {
     this.phase = 'idle'; // idle | turning | driving | arrived | blocked
     this.dest = null; // {x, y} being driven to
     this.steer = null; // heading being followed now (rad, counter-clockwise)
-    this.route = null; // 'map' (heading from the planner) | 'direct' (straight at the destination)
+    this.route = null; // 'map' (the route reaches the destination) | 'partial' (it ends short, at the edge of what is mapped) | 'none'
+    this.looked = null; // the mapper's picture count when Beni began looking from the end of a partial route
     this.path = []; // the planner's current route, for the map picture
     this.end = null; // where the route ends (the free cell nearest the destination)
     this.note = '';
@@ -113,15 +115,17 @@ export class Nav {
     const pose = this.beni.pose, dest = this.dest;
     if (!pose) return;
     this.asking = true;
+    const obs = this.beni.obstacleCm; // the robot's range sensor, straight ahead of the body: into the map
+    if (obs != null) await this.mapper.measured(pose, obs / 100);
     const r = await this.mapper.heading(pose, dest);
     this.asking = false;
     if (this.phase !== 'driving' || this.dest !== dest) return; // cancelled or re-aimed meanwhile
-    const route = r ? 'map' : 'direct';
-    if (route !== this.route) this.log(`nav: ${r ? 'following the map\'s route' : 'no route through the map yet, heading straight for it'}`);
+    const route = r ? (r.reached ? 'map' : 'partial') : 'none';
+    if (route !== this.route) this.log(`nav: ${{ map: 'the map has a route to it', partial: 'the map reaches part of the way so far', none: 'nothing mapped here yet' }[route]}`);
     this.route = route;
-    this.steer = r ? r.heading : Math.atan2(dest.y - pose.y, dest.x - pose.x);
-    this.path = r ? r.path : [dest];
-    this.end = r ? r.end : dest;
+    this.steer = r ? r.heading : null;
+    this.path = r ? r.path : [];
+    this.end = r ? r.end : null;
   }
 
   tick() {
@@ -145,16 +149,26 @@ export class Nav {
       return b.drive(0, clamp(-1.5 * err, -1, 1) * this.cap); // stick + = right = yaw decreasing
     }
 
-    if (this.steer == null) return; // waiting for the first heading
-    const end = this.end ?? this.dest;
-    const dist = Math.hypot(end.x - pose.x, end.y - pose.y);
-    if (dist < 0.15) return this.finish('arrived');
+    if (this.steer == null) return b.drive(0, 0); // nothing mapped around Beni yet: wait for the first pictures
+    const dist = Math.hypot(this.end.x - pose.x, this.end.y - pose.y);
+    if (dist < 0.15) {
+      if (this.route === 'map') return this.finish('arrived');
+      // At the end of what is mapped, short of the destination: look toward it. The map grows from the
+      // pictures taken here; when two more have come in and there is still no way on, it is blocked.
+      const err = wrap(Math.atan2(this.dest.y - pose.y, this.dest.x - pose.x) - yaw);
+      if (Math.abs(err) >= 0.05) { this.looked = null; return b.drive(0, clamp(-1.5 * err, -1, 1) * this.cap); }
+      const frames = this.mapper.map?.frames;
+      this.looked ??= frames;
+      if (frames >= this.looked + 2) return this.finish('blocked');
+      return b.drive(0, 0);
+    }
+    this.looked = null;
     const err = wrap(this.steer - yaw);
     let turn = clamp(-1.5 * err, -1, 1) * this.cap;
     const facing = Math.abs(err) < 0.6 ? Math.cos(err) ** 2 : 0; // turn in place when the heading is off to the side
     let fwd = this.cap * facing * clamp(dist / 0.6, 0.3, 1);
-    const obs = b.obstacleCm;
-    if (fwd > 0 && obs != null && obs < 50) return this.finish('blocked'); // the daemon holds forward at 0 here
+    // When the robot's range sensor reads under 50 cm the daemon holds forward at 0; the reading goes into
+    // the map (replan), and the route turns away from it.
     const rx = this.reflex?.();
     this.note = rx?.why ?? '';
     if (rx) {

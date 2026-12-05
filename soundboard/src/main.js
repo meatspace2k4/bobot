@@ -174,6 +174,15 @@ wss.on('connection', (ws, req) => {
           say(`${user.name} played ${sounds.items.get(m.id)?.name ?? 'a sound'}`);
           break;
         case 'tap': await tap(unit(m.x, 1), unit(m.y, 1), user); break;
+        case 'goto': { // a tap on the map: a world point
+          if (!beni.connected || !beni.standing) { say(`${user.name} tapped the map, but Beni is sitting`); break; }
+          if (finder.phase !== 'idle') await finder.stop();
+          const p = { x: Number(m.x), y: Number(m.y) };
+          if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) break;
+          nav.goTo(p, user.name);
+          say(`${user.name} sent Beni to a spot on the map`);
+          break;
+        }
         case 'find': say(`${user.name} asked Beni to find a person`); await finder.start(); break;
         case 'findStop': await finder.stop(); break;
         case 'command': await command(String(m.text).slice(0, 200), user); break;

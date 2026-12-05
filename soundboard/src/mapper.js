@@ -30,10 +30,15 @@ export class Mapper {
   // World floor point under a picture pixel, when the latest picture shows floor there. -> { x, y } | null
   point(x, y) { return this.get(`/point?x=${x}&y=${y}`).then((j) => j?.point ?? null); }
   // Which way to drive now to get from `from` to `to` through mapped free space.
-  // -> { heading, dist, end: {x, y}, path: [{x, y}] } | null (no route through what is mapped, or mapper down)
+  // The route ends at the reachable spot nearest `to`; `reached` says whether that is the destination.
+  // -> { heading, dist, reached, end: {x, y}, path: [{x, y}] } | null (nothing mapped around `from` yet, or mapper down)
   heading(from, to) {
     return this.get(`/heading?fx=${from.x}&fy=${from.y}&tx=${to.x}&ty=${to.y}`).then((j) => (j?.heading != null ? j : null));
   }
-  // Reachable edges of unmapped space, nearest first. -> [{ id, x, y, width, dist }] | null (mapper down)
+  // The robot's own range sensor reads `r` metres to something straight ahead of `pose`.
+  measured(pose, r) { return this.get(`/measured?x=${pose.x}&y=${pose.y}&yaw=${pose.yaw}&r=${r}`); }
+  // A search begins: nothing has been looked at yet. -> the mapper's picture count now | null (mapper down)
+  look() { return this.get('/look').then((j) => j?.frames ?? null); }
+  // Reachable edges of what the camera has looked at since look(), nearest first. -> [{ id, x, y, width, dist }] | null (mapper down)
   frontiers(from) { return this.get(`/frontiers?fx=${from.x}&fy=${from.y}`).then((j) => j?.frontiers ?? null); }
 }
