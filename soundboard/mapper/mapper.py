@@ -125,7 +125,8 @@ class Grid:
         # A ray clears the floor up to its end less the depth of floor its own picture row covers there
         # (the end is known to a row, no better); longer rays are cut at `far`.
         er = np.maximum(er, 1e-6)
-        k = np.minimum(er - er * er / far ** 2 * RES, far) / er
+        cut = np.minimum(er, far)
+        k = (cut - cut * cut / far ** 2 * RES) / er
         ex, ey = cx + (ex - cx) * k, cy + (ey - cy) * k
         n = int(math.ceil(far / (RES / 2)))
         frac = np.linspace(0.0, 1.0, n, dtype=np.float32)[None, :]
