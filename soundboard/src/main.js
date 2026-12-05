@@ -112,8 +112,11 @@ async function command(text, user) {
   try { c = await brain.command(text, [...jev.places.keys()].map((k) => k.replace('_', ' '))); } catch (e) { return say(`Beni did not understand: ${e.message}`); }
   log('command ->', JSON.stringify(c));
   switch (c.intent) {
-    case 'go_place': return finder.goPlace(c.place);
-    case 'find_person': return finder.start();
+    // A person is found by the robot's own detector; anything else by Jev reading the pictures for it.
+    case 'seek':
+      if (c.person) return finder.start();
+      if (jev.status === 'no key') return say(`Beni cannot look for ${c.goal}: Jev, which reads the pictures for it, has no key`);
+      return finder.goPlace(c.goal);
     case 'stand': return beni.stand(true);
     case 'sit': await finder.stop(); nav.cancel(); return beni.stand(false);
     case 'stop': nav.cancel(); await finder.stop(); return beni.halt();

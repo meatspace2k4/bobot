@@ -2,8 +2,9 @@
 """Brain sidecar: a small language model on this Mac (Qwen2.5 3B, 4-bit, MLX) that decides what Beni does next.
 
 It never drives. It picks one of the options the server offers, and the server acts on the pick:
-  POST /command  {text, places: [names]}                      -> {intent, place}
-       what a typed command asks for: go_place | find_person | stand | sit | stop | none
+  POST /command  {text, places: [names]}                      -> {intent, goal, person}
+       what a typed command asks for: seek | stand | sit | stop | none; for seek, the goal in the sentence's
+       own words (anyone, anything, anywhere) and whether it is a person
   POST /decide   {goal, sees, options: [{key, text}], history} -> {choice, why}
        where to go next while looking for the goal; `sees` carries Jev's levels for the current picture
 
@@ -19,15 +20,23 @@ MODEL = "mlx-community/Qwen2.5-3B-Instruct-4bit"
 LOCK = threading.Lock()
 
 COMMAND_SYSTEM = """You turn one sentence said to a small home robot called Beni into a command.
-Reply with JSON only: {"intent": "...", "place": "..."}
+Reply with JSON only: {"intent": "...", "goal": "..."}
 intent is one of:
-  go_place     the robot should go to a room or place (place = that room or place, e.g. "the kitchen")
-  find_person  the robot should find or go to a person
-  sit          the sentence says to sit, sit down, lie down or rest
-  stand        the sentence says to stand, stand up or get up
-  stop         the robot should stop what it is doing
-  none         anything else
-place is "" unless intent is go_place."""
+  seek   the robot should go to, find, look for or check on someone, something or somewhere
+  sit    the sentence says to sit, sit down, lie down or rest
+  stand  the sentence says to stand, stand up or get up
+  stop   the robot should stop what it is doing
+  none   anything else
+goal is who, what or where the robot should get to: the sentence's own words for it, whole, as a noun phrase with
+no verb and no "to" in front ("" unless intent is seek)."""
+
+KIND_SYSTEM = """A sentence said to a small home robot sends it to find or go to something. What kind of thing is that?
+Reply with JSON only: {"kind": "..."}
+kind is one of:
+  person  a human being (someone, the speaker, a name, a family member)
+  animal  a pet or other animal
+  thing   an object
+  place   a room or a spot in the home"""
 
 DECIDE_SYSTEM = """You steer a small wheeled home robot called Beni that is exploring a home to reach a goal.
 You are given the goal, what the robot's camera shows right now (levels read from the picture), the places it
@@ -69,10 +78,15 @@ def handler(brain):
             m = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             if self.path == "/command":
                 user = f"Places the robot already knows: {', '.join(m.get('places') or []) or 'none yet'}\nSentence: {m['text']}"
-                out, text, ms = brain.ask(COMMAND_SYSTEM, user, 40)
-                if not out or out.get("intent") not in ("go_place", "find_person", "stand", "sit", "stop", "none") or (out["intent"] == "go_place" and not str(out.get("place") or "").strip()):
+                out, text, ms = brain.ask(COMMAND_SYSTEM, user, 60)
+                goal = str((out or {}).get("goal") or "").strip()
+                if not out or out.get("intent") not in ("seek", "stand", "sit", "stop", "none") or (out["intent"] == "seek" and not goal):
                     return self.send(422, {"error": "unusable answer", "text": text, "ms": ms})
-                return self.send(200, {"intent": out["intent"], "place": str(out.get("place") or "").strip(), "ms": ms})
+                if out["intent"] != "seek": return self.send(200, {"intent": out["intent"], "ms": ms})
+                kind, text, ms2 = brain.ask(KIND_SYSTEM, f"Sentence: {m['text']}\nWhat it sends the robot to: {goal}", 20)
+                if not kind or kind.get("kind") not in ("person", "animal", "thing", "place"):
+                    return self.send(422, {"error": "unusable answer", "text": text, "ms": ms + ms2})
+                return self.send(200, {"intent": "seek", "goal": goal, "person": kind["kind"] == "person", "ms": ms + ms2})
             if self.path == "/decide":
                 keys = [o["key"] for o in m["options"]]
                 user = json.dumps({"goal": m["goal"], "camera_shows": m.get("sees") or "no reading", "known_places": m.get("places") or [],

@@ -63,7 +63,7 @@ function questions(goalPlace) {
       criteria: { true: 'Furniture or fittings typical of one kind of room are visible.', false: 'Only bare floor, walls or unrecognisable objects are visible.' },
     },
   };
-  if (goalPlace) q.at_goal = { type: 'noul', instructions: `Is \`camera\` a view of ${goalPlace}, or looking into ${goalPlace}?` };
+  if (goalPlace) q.at_goal = { type: 'noul', instructions: `Does \`camera\` show ${goalPlace}?` };
   return q;
 }
 

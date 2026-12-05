@@ -25,7 +25,7 @@ export class Brain {
     return j;
   }
 
-  // -> { intent: go_place | find_person | stand | sit | stop | none, place }
+  // -> { intent: seek | stand | sit | stop | none, goal, person }
   command(text, places) { return this.post('/command', { text, places }); }
   // -> { choice: <one of options[].key>, why }
   decide(state) { return this.post('/decide', state); }
