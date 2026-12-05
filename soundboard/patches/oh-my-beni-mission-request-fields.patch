@@ -1,0 +1,38 @@
+diff --git a/spec/topics.yaml b/spec/topics.yaml
+index 893fe7e..e49be77 100644
+--- a/spec/topics.yaml
++++ b/spec/topics.yaml
+@@ -1602,7 +1602,32 @@ topics:
+   timeout_ms: 5000
+   response_topic: /cmd/mission/request_ack
+   scrub_fields: []
+-  fields: []
++  fields:
++  - name: version
++    tag: 1
++    type: u8
++    raw_type: u8
++    repeated: false
++    description: Protocol version; currently 1.
++  - name: mission_id
++    tag: 2
++    type: u8
++    raw_type: u8
++    repeated: false
++    description: 1=Camera, 3=Pet.
++  - name: sub_mode
++    tag: 3
++    type: u8
++    raw_type: u8
++    repeated: false
++    description: 'Camera: 0=Manual, 1=Spotlight, 2=Follow.'
++  - name: mode_params
++    tag: 4
++    type: bytes
++    raw_type: u8 [9]
++    repeated: false
++    description: 9 bytes, interpreted by mission_id and sub_mode.
++    max_len: 9
+ - topic: /cmd/mission/request_ack
+   key: device/cmd/mission/request_ack
+   direction: device_to_app

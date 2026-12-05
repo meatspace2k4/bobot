@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Beni Soundboard</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <div class="col">
+    <section id="stage">
+      <img id="video" alt="" draggable="false">
+      <svg id="overlay" viewBox="0 0 1 1" preserveAspectRatio="none"></svg>
+      <div id="chip"></div>
+      <div id="navchip" hidden></div>
+      <div id="hint">Tap the floor to send Beni there · tap a person to go to them</div>
+      <div id="veil">Connecting…</div>
+    </section>
+
+    <section id="bar">
+      <button id="find" class="primary">Find a person</button>
+      <button id="stand">Stand</button>
+      <button id="stop" class="danger">Stop</button>
+    </section>
+
+    <section id="react">
+      <button data-gesture="nod">Nod</button>
+      <button data-gesture="shake_head">Shake head</button>
+      <button data-gesture="happy_wiggle">Wiggle</button>
+      <button data-gesture="tilt_curious">Curious</button>
+      <button data-sfx="0">Bark</button>
+      <button data-sfx="1">Chirp</button>
+    </section>
+
+    <section class="card">
+      <h2>Sounds <label id="add" class="link">Add a sound<input id="file" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.opus,.aac" hidden></label></h2>
+      <div id="board"></div>
+    </section>
+  </div>
+
+  <div class="col">
+    <section class="card">
+      <h2>Map <span id="mapnote" class="dim"></span></h2>
+      <canvas id="map" width="720" height="540"></canvas>
+    </section>
+
+    <section class="card">
+      <h2>Through Beni <span id="live" class="dot"></span></h2>
+      <label class="row"><span class="name">Beni volume</span><input id="master" type="range" min="0" max="2" step="0.05" value="1"><output id="masterOut">100%</output></label>
+      <label class="row"><span class="name">Sounds</span><input id="clipvol" type="range" min="0" max="2" step="0.05" value="1"><output id="clipOut">100%</output></label>
+      <div id="voices"></div>
+    </section>
+
+    <section class="card">
+      <h2>Activity</h2>
+      <ul id="feed"></ul>
+    </section>
+  </div>
+</main>
+<div id="toast" hidden></div>
+<script type="module" src="dist/app.js"></script>
+</body>
+</html>
