@@ -243,7 +243,7 @@ export class Finder {
   decide(all) {
     const pose = this.beni.pose;
     const fr = all.filter((f) => !this.dead.some((p) => Math.hypot(f.lx - p.x, f.ly - p.y) < 0.5));
-    if (!fr.length) return this.fail('looked everywhere Beni can get to: no one');
+    if (!fr.length) return this.fail(`looked everywhere Beni can get to: ${this.goal.kind === 'person' ? 'no one' : `${this.goal.name} was not seen${this.jev.status === 'no key' ? ' (Jev, which reads the pictures for it, has no key)' : ''}`}`);
     const f = fr[0];
     this.doing = { point: { x: f.x, y: f.y }, look: { x: f.lx, y: f.ly }, far: f.dist > 0 };
     this.note = `looking ${bearingWords(wrap(Math.atan2(f.ly - pose.y, f.lx - pose.x) - pose.yaw))}, ${f.dist.toFixed(1)} m away`;

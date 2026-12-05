@@ -115,7 +115,7 @@ async function command(text, user) {
     // A person is found by the robot's own detector; anything else by Jev reading the pictures for it.
     case 'seek':
       if (c.person) return finder.start();
-      if (jev.status === 'no key') return say(`Beni cannot look for ${c.goal}: Jev, which reads the pictures for it, has no key`);
+      say(`Beni is looking for ${c.goal}`);
       return finder.goPlace(c.goal);
     case 'stand': return beni.stand(true);
     case 'sit': await finder.stop(); nav.cancel(); return beni.stand(false);
