@@ -1,105 +1,147 @@
-// Find a person. The robot's own detector does the seeing (device/data/tracking/target_data).
-//   standing    stand up if sitting; wait for the scheduler to report standing
-//   scanning    pan the head one full sweep (out to one side, across to the other, back to centre),
-//               reversing on the measured gimbal angle
-//   exploring   nobody in the sweep: drive to the nearest edge of unmapped space (needs the mapper),
-//               then scan again there
-//   approaching select the person, Camera/Spotlight so the head stays on them, and drive toward the
-//               head's bearing until the robot's measured distance to them is `stopAt`
+// Agent: gets Beni to a goal — a person, or a place such as "the kitchen".
+//
+// Who does what:
+//   the local model (brain) picks where to look next, from options this file lays out, reading Jev's levels;
+//   the mapper's planner turns the pick into headings, and nav follows them, replanning as the map grows;
+//   Jev reads every camera picture: its levels slow or stop the drive (nav) and say which room is in view;
+//   the robot's own detector finds people (device/data/tracking/target_data).
+//
+//   standing    stand up if sitting
+//   thinking    the local model is choosing among: each reachable edge of unmapped space, a turn, giving up
+//   exploring   driving to the chosen edge; the map and the options change on the way
+//   turning     turning the body to look another way
+//   going       place goal: driving to where Jev saw that place
+//   approaching person goal: the person is selected, the head stays on them (Spotlight), Beni drives toward
+//               the head's bearing until the robot's measured distance to them is `stopAt`
 //   with        stopped beside them, head still tracking
-// A lost target goes back to scanning.
-const PAN = 0.5; // head pan stick while scanning
-const SWEEP_DEG = 170; // gimbal angle (relative to the body) where the sweep reverses
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const ROOM_KEYS = ['kitchen', 'living_room', 'bedroom', 'bathroom', 'dining_room', 'office', 'hallway'];
+
+function bearingWords(rel) { // rel: radians, + = left
+  const a = Math.abs(rel), side = rel > 0 ? 'left' : 'right';
+  if (a < 0.4) return 'straight ahead';
+  if (a < 1.2) return `ahead and to the ${side}`;
+  if (a < 2.0) return `to the ${side}`;
+  return `behind, on the ${side}`;
+}
 
 export class Finder {
-  constructor({ beni, nav, mapper, log, cap, stopAt }) {
-    this.beni = beni;
-    this.nav = nav;
-    this.mapper = mapper;
-    this.log = log;
-    this.cap = cap;
-    this.stopAt = stopAt; // metres
+  constructor({ beni, nav, mapper, brain, jev, log, say, cap, stopAt }) {
+    Object.assign(this, { beni, nav, mapper, brain, jev, log, say, cap, stopAt });
     this.phase = 'idle';
     this.note = '';
-    this.want = null; // target id picked by a participant
+    this.goal = null; // { kind: 'person', want } | { kind: 'place', name, key }
     this.targetId = null;
-    this.leg = 0; // sweep leg: 0 out right, 1 across to the left, 2 back to centre
+    this.history = []; // what was tried and how it went, for the local model
+    this.doing = null; // the option being carried out
     this.busy = false;
-    setInterval(() => this.tick().catch((e) => { this.busy = false; this.log('find:', e.message); }), 100);
+    setInterval(() => this.tick().catch((e) => { this.busy = false; this.fail(e.message); }), 100);
   }
 
-  async start(want = null) {
+  // ---- goals ----
+  async start(want = null) { return this.begin({ kind: 'person', want }); }
+
+  async goPlace(name) {
+    const plain = name.toLowerCase().replace(/^the\s+/, '').trim();
+    const key = ROOM_KEYS.find((k) => k.replace('_', ' ') === plain) ?? name;
+    this.jev.goalPlace = ROOM_KEYS.includes(key) ? null : name; // an extra Jev question for places outside its room list
+    return this.begin({ kind: 'place', name, key });
+  }
+
+  async begin(goal) {
     if (!this.beni.connected) return;
-    this.want = want;
-    if (this.phase !== 'idle') return; // already running: just the new choice
+    if (this.goal?.kind === 'person' && goal.kind === 'person' && this.phase !== 'idle') { this.goal = goal; return; } // just the new choice
+    if (this.phase !== 'idle') await this.stop();
+    this.goal = goal;
     this.note = '';
+    this.history = [];
     this.nav.cancel();
+    this.log('agent: goal', JSON.stringify(goal));
     if (!this.beni.standing) {
       this.phase = 'standing';
       await this.beni.stand(true);
-    } else {
-      this.scan();
-    }
-    this.log('find: start', want != null ? `(person ${want})` : '');
+    } else this.phase = 'thinking';
   }
-
-  scan() { this.phase = 'scanning'; this.leg = 0; this.note = ''; }
 
   async stop() {
     if (this.phase === 'idle') return;
     const id = this.targetId;
     this.phase = 'idle';
     this.note = '';
-    this.targetId = this.want = null;
+    this.goal = this.targetId = this.doing = null;
+    this.jev.goalPlace = null;
     this.nav.cancel();
     this.beni.drive(0, 0, 0);
     if (id != null) await this.beni.track(id, false).catch(() => {});
     await this.beni.halt();
-    this.log('find: stopped');
+    this.log('agent: stopped');
+  }
+
+  // Ends the goal and leaves the reason on screen.
+  fail(why) {
+    this.log('agent:', why);
+    this.say(`Beni stopped: ${why}`);
+    this.nav.cancel();
+    this.phase = 'idle';
+    this.goal = this.doing = null;
+    this.jev.goalPlace = null;
+    this.note = why;
   }
 
   // The person asked for, else the biggest box (the nearest one in the picture).
   pick() {
     const ts = this.beni.vision?.targets ?? [];
     if (!ts.length) return null;
-    return ts.find((t) => t.id === this.want) ?? ts.reduce((a, t) => (t.width * t.height > a.width * a.height ? t : a));
+    return ts.find((t) => t.id === this.goal.want) ?? ts.reduce((a, t) => (t.width * t.height > a.width * a.height ? t : a));
   }
 
   async tick() {
     if (this.busy || this.phase === 'idle') return;
-    const b = this.beni;
-    if (!b.connected) { this.phase = 'idle'; this.note = 'lost the robot'; return; }
+    const b = this.beni, nav = this.nav;
+    if (!b.connected) return this.fail('lost the robot');
 
     if (this.phase === 'standing') {
-      if (b.standing) this.scan();
+      if (b.standing) this.phase = 'thinking';
       return;
     }
 
-    if (this.phase === 'scanning' || this.phase === 'exploring') {
+    const looking = this.phase === 'thinking' || this.phase === 'exploring' || this.phase === 'turning';
+    if (looking && this.goal.kind === 'person') {
       const t = this.pick();
       if (t) return this.lockOn(t);
     }
-
-    if (this.phase === 'scanning') {
-      const g = b.summary().gimbalDeg ?? 0;
-      if (this.leg === 0 && g >= SWEEP_DEG) this.leg = 1;
-      if (this.leg === 1 && g <= -SWEEP_DEG) this.leg = 2;
-      if (this.leg === 2 && g >= 0) {
-        b.drive(0, 0, 0);
-        return this.explore();
+    if (looking && this.goal.kind === 'place') {
+      const p = this.jev.places.get(this.goal.key);
+      if (p) {
+        this.phase = 'going';
+        this.note = `${this.goal.name} is on the map`;
+        this.say(`Beni is heading to ${this.goal.name}`);
+        return nav.goTo(p, 'agent');
       }
-      return b.drive(0, 0, PAN * (this.leg === 1 ? -1 : 1));
     }
 
-    if (this.phase === 'exploring') {
-      if (this.nav.phase === 'arrived' || this.nav.phase === 'blocked' || this.nav.phase === 'idle') this.scan();
+    if (this.phase === 'going') {
+      if (nav.phase === 'arrived') { this.say(`Beni is at ${this.goal.name}`); this.phase = 'idle'; this.note = `at ${this.goal.name}`; this.goal = null; this.jev.goalPlace = null; }
+      else if (nav.phase === 'blocked') this.fail(`something is in the way to ${this.goal.name}`);
+      else if (nav.phase === 'idle') this.fail('the drive was interrupted');
       return;
     }
 
+    if (this.phase === 'exploring' || this.phase === 'turning') {
+      if (nav.active) return;
+      this.history.push(`${this.doing.text} -> ${nav.phase === 'arrived' ? 'done, goal not in view yet' : nav.phase === 'blocked' ? 'blocked by something' : 'interrupted'}`);
+      if (this.history.length > 6) this.history.shift();
+      this.phase = 'thinking';
+      return;
+    }
+
+    if (this.phase === 'thinking') return this.decide();
+
+    // ---- person: approaching / with ----
     const tr = b.tracking;
     if (tr?.status === 2 || tr?.status === 255) {
-      this.log('find: person lost, scanning again');
+      this.log('agent: person lost, looking again');
       this.busy = true;
       try {
         b.drive(0, 0, 0);
@@ -107,7 +149,8 @@ export class Finder {
         await b.mode(0);
       } finally { this.busy = false; }
       this.targetId = null;
-      return this.scan();
+      this.phase = 'thinking';
+      return;
     }
     const d = tr?.horizontal_dis > 0 && tr.horizontal_dis < 65535 ? tr.horizontal_dis / 100 : null;
     this.note = d != null ? `${d.toFixed(1)} m away` : '';
@@ -116,7 +159,7 @@ export class Finder {
       if (d != null && d <= this.stopAt) {
         b.drive(0, 0, 0);
         this.phase = 'with';
-        this.log('find: with the person');
+        this.say('Beni is with the person');
         return;
       }
       // Spotlight keeps the head on the person, so the head angle is their bearing from the body.
@@ -133,6 +176,41 @@ export class Finder {
     if (this.phase === 'with' && d != null && d > this.stopAt + 0.5) this.phase = 'approaching'; // they walked off
   }
 
+  // Lay out the options, let the local model pick, act on the pick.
+  async decide() {
+    this.busy = true;
+    try {
+      const pose = this.beni.pose;
+      if (!this.brain.up) return this.fail('the local model is not running');
+      const fr = await this.mapper.frontiers(pose);
+      if (!fr) return this.fail('the mapper is not running');
+      const options = fr.slice(0, 6).map((f) => ({
+        key: `explore_${f.id}`, point: { x: f.x, y: f.y },
+        text: `unexplored opening ${f.dist.toFixed(1)} m away, ${bearingWords(wrap(Math.atan2(f.y - pose.y, f.x - pose.x) - pose.yaw))}, ${f.width.toFixed(1)} m wide`,
+      }));
+      options.push(
+        { key: 'turn_left', turn: Math.PI / 2, text: 'turn to face left and look there' },
+        { key: 'turn_right', turn: -Math.PI / 2, text: 'turn to face right and look there' },
+        { key: 'turn_around', turn: Math.PI, text: 'turn around and look behind' },
+        { key: 'give_up', text: 'stop: there is nowhere left to look' },
+      );
+      this.note = 'thinking…';
+      const goal = this.goal.kind === 'person' ? 'find a person' : `reach ${this.goal.name}`;
+      const ans = await this.brain.decide({
+        goal, sees: this.jev.describe(), places: [...this.jev.places.keys()].map((k) => k.replace('_', ' ')),
+        history: this.history, options: options.map(({ key, text }) => ({ key, text })),
+      });
+      if (this.phase !== 'thinking') return; // stopped, or the goal came into view meanwhile
+      const o = options.find((x) => x.key === ans.choice);
+      this.doing = o;
+      this.note = ans.why;
+      this.say(`Beni chose: ${o.text}${ans.why ? ` (${ans.why})` : ''}`);
+      if (o.key === 'give_up') return this.fail('nowhere left to look');
+      if (o.point) { this.phase = 'exploring'; this.nav.goTo(o.point, 'agent'); }
+      else { this.phase = 'turning'; this.nav.face(wrap(this.beni.camPose.yaw + o.turn), 'agent'); }
+    } finally { this.busy = false; }
+  }
+
   async lockOn(t) {
     this.busy = true;
     try {
@@ -144,17 +222,7 @@ export class Finder {
       await this.beni.mode(1); // Spotlight: head tracks, sticks still drive
       this.targetId = t.id;
       this.phase = 'approaching';
-      this.log('find: approaching person', t.id);
+      this.say('Beni sees a person and is going to them');
     } finally { this.busy = false; }
-  }
-
-  async explore() {
-    const pose = this.beni.pose;
-    const path = pose ? await this.mapper.frontier(pose) : null;
-    if (this.phase !== 'scanning') return; // stopped or locked on meanwhile
-    if (!path) { this.note = this.mapper.up ? 'nowhere new to look' : 'nobody in view'; return this.scan(); }
-    this.phase = 'exploring';
-    this.note = 'looking somewhere new';
-    this.nav.goTo(path, 'find');
   }
 }

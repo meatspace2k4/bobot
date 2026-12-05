@@ -87,7 +87,8 @@ export class Beni {
   }
 
   // ---- state ----------------------------------------------------------------------------------
-  // Full snapshot at 5 Hz (posture, head angle, battery, lens height), odometry at 20 Hz.
+  // Full snapshot (posture, head angle and tilt, battery, lens height) and odometry, both at 20 Hz:
+  // each camera picture is paired with the pose current when it arrives.
   async stateLoop() {
     for (;;) {
       const was = this.connected;
@@ -99,7 +100,7 @@ export class Beni {
         this.log(this.connected ? 'Beni link online' : 'Beni link offline');
         if (!this.connected) this.call = 'closed';
       }
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
 

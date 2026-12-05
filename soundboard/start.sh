@@ -1,4 +1,5 @@
 #!/bin/bash
+# ./start.sh sim     MuJoCo Beni in a room with a person (sim/sim_robot.py), server in DEV mode: picture, map, driving
 # ./start.sh mock    daemon with its built-in mock robot, server in DEV mode (http://127.0.0.1:8811, no Discord sign-in)
 # ./start.sh         real Beni (secrets/beni_pairing.json from the Mondo app), server + public tunnel for the Activity
 cd "$(dirname "$0")"; HERE=$PWD
@@ -9,7 +10,12 @@ trap 'kill 0' EXIT
 REPO="$HERE/.."
 KMP_DUPLICATE_LIB_OK=TRUE PYTORCH_ENABLE_MPS_FALLBACK=1 PYTHONPATH="$REPO/third_party/depth-anything-3/src" \
   "${MAPPER_PYTHON:-$REPO/.venv-perc/bin/python}" -u -W ignore mapper/mapper.py --server "http://127.0.0.1:${PORT:-8811}" 2>&1 | grep --line-buffered -v 'INFO\|WARN' | sed 's/^/[mapper] /' &
-if [ "$1" = mock ]; then
+# Brain sidecar (local language model that picks what to do next).
+"${BRAIN_PYTHON:-$REPO/.venv-brain/bin/python}" -u brain/brain.py 2>&1 | grep --line-buffered -v 'Fetching' | sed 's/^/[brain] /' &
+if [ "$1" = sim ]; then
+  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
+  DEV=1 node src/main.js
+elif [ "$1" = mock ]; then
   (cd "$OMB" && exec ./target/release/beni-daemon daemon --mock --host 127.0.0.1 --port "${DAEMON_PORT:-8767}") 2>&1 | sed 's/^/[daemon] /' &
   DEV=1 node src/main.js
 else

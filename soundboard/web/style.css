@@ -38,6 +38,14 @@ button.primary.on { background: var(--go); border-color: var(--go); color: #0628
 button.danger { background: var(--danger); border-color: var(--danger); font-weight: 700; }
 #react button { flex: 1 1 auto; min-height: 38px; padding: 8px 10px; font-size: 13px; color: var(--dim); }
 
+#say { display: flex; gap: 8px; padding: 8px; }
+#say input { flex: 1; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+#say input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+#reads { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
+#reads dt { color: var(--dim); }
+#reads .warn { color: var(--warn); }
+#reads .off { grid-column: 1 / -1; color: var(--dim); }
+
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
 .card h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; letter-spacing: .02em; color: var(--dim);
   display: flex; align-items: center; gap: 8px; }

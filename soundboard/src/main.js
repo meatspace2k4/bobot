@@ -11,6 +11,8 @@ import { Beni } from './beni.js';
 import { Nav, pixelRay, CAMERA } from './nav.js';
 import { Mapper } from './mapper.js';
 import { Finder } from './find.js';
+import { Brain } from './brain.js';
+import { Jev } from './jev.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 try { process.loadEnvFile(path.join(ROOT, '.env')); } catch { /* no .env: environment only */ }
@@ -27,8 +29,11 @@ const mixer = new Mixer();
 const sounds = new Sounds(path.join(ROOT, 'sounds'));
 const beni = new Beni({ url: env.BENI_DAEMON ?? 'http://127.0.0.1:8767', log });
 const mapper = new Mapper({ url: env.MAPPER ?? 'http://127.0.0.1:8812', log });
-const nav = new Nav({ beni, log, cap: DRIVE_CAP });
-const finder = new Finder({ beni, nav, mapper, log, cap: DRIVE_CAP, stopAt: APPROACH_DIST });
+const brain = new Brain({ url: env.BRAIN ?? 'http://127.0.0.1:8813', log });
+const jev = new Jev({ key: env.TYPESAFE_API_KEY, log, say: (t) => say(t) });
+const nav = new Nav({ beni, mapper, log, cap: DRIVE_CAP });
+nav.reflex = () => jev.reflex();
+const finder = new Finder({ beni, nav, mapper, brain, jev, log, say: (t) => say(t), cap: DRIVE_CAP, stopAt: APPROACH_DIST });
 const discord = env.DISCORD_BOT_TOKEN ? new DiscordSide({ token: env.DISCORD_BOT_TOKEN, mixer, sounds, log }) : null;
 
 mixer.onRobot = (frame) => beni.audio(frame);
@@ -95,9 +100,25 @@ async function tap(x, y, user) {
     nav.face(geo.heading, user.name);
     return say(`${user.name} turned Beni`);
   }
-  const route = (await mapper.plan(beni.pose, point)) ?? [point];
-  nav.goTo(route, user.name);
+  nav.goTo(point, user.name);
   say(`${user.name} sent Beni to a spot ${Math.hypot(point.x - beni.pose.x, point.y - beni.pose.y).toFixed(1)} m away`);
+}
+
+// A typed command ("go to the kitchen"): the local model says what it asks for, the agent carries it out.
+async function command(text, user) {
+  say(`${user.name}: “${text}”`);
+  if (!brain.up) return say('Beni cannot take commands: the local model is not running');
+  let c;
+  try { c = await brain.command(text, [...jev.places.keys()].map((k) => k.replace('_', ' '))); } catch (e) { return say(`Beni did not understand: ${e.message}`); }
+  log('command ->', JSON.stringify(c));
+  switch (c.intent) {
+    case 'go_place': return finder.goPlace(c.place);
+    case 'find_person': return finder.start();
+    case 'stand': return beni.stand(true);
+    case 'sit': await finder.stop(); nav.cancel(); return beni.stand(false);
+    case 'stop': nav.cancel(); await finder.stop(); return beni.halt();
+    default: return say('Beni has nothing to do for that');
+  }
 }
 
 // ---- WebSocket: one per Activity participant ------------------------------------------------------
@@ -155,6 +176,7 @@ wss.on('connection', (ws, req) => {
         case 'tap': await tap(unit(m.x, 1), unit(m.y, 1), user); break;
         case 'find': say(`${user.name} asked Beni to find a person`); await finder.start(); break;
         case 'findStop': await finder.stop(); break;
+        case 'command': await command(String(m.text).slice(0, 200), user); break;
         case 'stand': await beni.stand(!!m.up); say(`${user.name} told Beni to ${m.up ? 'stand' : 'sit'}`); break;
         case 'stop':
           nav.cancel();
@@ -205,7 +227,9 @@ setInterval(() => {
     type: 'state',
     robot: beni.summary(),
     targets: beni.targets,
-    find: { phase: finder.phase, note: finder.note, target: finder.targetId },
+    find: { phase: finder.phase, note: finder.note, target: finder.targetId, goal: finder.goal?.kind === 'place' ? finder.goal.name : finder.goal ? 'a person' : null },
+    jev: jev.summary(),
+    brain: brain.up,
     nav: nav.summary(),
     pose: beni.pose,
     camYaw: beni.camPose?.yaw ?? null,
@@ -242,6 +266,7 @@ let seq = 0;
 beni.onJpeg = (jpeg) => {
   const cp = beni.camPose;
   frame = { jpeg, seq: ++seq, pose: cp ? { ...cp, h: beni.lensHeight } : null };
+  if (clients.size && beni.standing) jev.see(jpeg, beni.pose); // Jev reads pictures while someone is here and Beni is up
   for (const ws of clients) if (ws.bufferedAmount < 1 << 20) ws.send(jpeg, { binary: true });
 };
 

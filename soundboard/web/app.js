@@ -68,7 +68,27 @@ function picture(blob) {
 }
 
 // ---- render ----------------------------------------------------------------------------------------
-const FIND = { idle: 'Find a person', standing: 'Standing up…', scanning: 'Looking around…', exploring: 'Looking somewhere new…', approaching: 'Going to them…', with: 'With them — tap to end' };
+const FIND = { idle: 'Find a person', standing: 'Standing up…', thinking: 'Deciding where to look…', exploring: 'Looking somewhere new…', turning: 'Turning to look…', going: 'On the way…', approaching: 'Going to them…', with: 'With them — tap to end' };
+const LEVEL = ['open floor', 'clear for a bit', 'something near', 'right in front'];
+
+// Jev's levels for the current picture, and which models are running.
+function reads(s) {
+  const j = s.jev, box = $('reads');
+  $('minds').textContent = `Jev ${j.status === 'ok' ? 'on' : j.status} · local model ${s.brain ? 'on' : 'off'}`;
+  if (!j.reads) {
+    box.replaceChildren(el('div', 'off', j.status === 'no key' ? 'Jev is not reading pictures: no TYPESAFE_API_KEY in soundboard/.env.' : j.status === 'ok' || j.status === 'starting' ? 'Waiting for a picture while Beni is standing.' : j.status));
+    return;
+  }
+  const r = j.reads, row = (k, v, warn) => [el('dt', null, k), el('dd', warn ? 'warn' : null, v)];
+  const lv = (x) => `${LEVEL[Math.round(x)]} (${x.toFixed(1)})`;
+  box.replaceChildren(
+    ...row('Ahead', lv(r.path), r.path >= 1.5), ...row('Left', lv(r.left)), ...row('Right', lv(r.right)),
+    ...row('On the floor ahead', `${Math.round(r.thing * 100)}% an object`, r.thing > 0.7),
+    ...row('Person', `${Math.round(r.person * 100)}%`),
+    ...row('Room', r.roomFits > 0.7 ? `${r.room.replace('_', ' ')} (${Math.round(r.roomP * 100)}%)` : 'cannot tell'),
+    ...row('Answer time', `${r.ms} ms`),
+  );
+}
 
 function render(s) {
   const r = s.robot;
@@ -83,8 +103,9 @@ function render(s) {
 
   const n = s.nav, f = s.find;
   let chip = '', warn = false;
-  if (f.phase !== 'idle') chip = [FIND[f.phase]?.replace(' — tap to end', ''), f.note].filter(Boolean).join(' · ');
-  else if (n.phase === 'driving') chip = `Going to the spot${n.by ? ' · ' + n.by : ''}`;
+  if (f.phase !== 'idle') chip = [f.goal ? `Goal: ${f.goal}` : '', FIND[f.phase]?.replace(' — tap to end', ''), f.note, n.note].filter(Boolean).join(' · ');
+  else if (f.note) { chip = f.note; warn = true; }
+  else if (n.phase === 'driving') chip = [`Going to the spot${n.by ? ' · ' + n.by : ''}`, n.route === 'direct' ? 'no mapped route yet' : '', n.note].filter(Boolean).join(' · ');
   else if (n.phase === 'turning') chip = 'Turning';
   else if (n.phase === 'blocked') { chip = 'Stopped: something is in the way'; warn = true; }
   else if (n.phase === 'arrived') chip = 'Arrived';
@@ -96,7 +117,9 @@ function render(s) {
   $('stand').disabled = $('find').disabled = !r.connected;
   for (const b of document.querySelectorAll('#react button')) b.disabled = !r.connected;
   $('find').classList.toggle('on', f.phase !== 'idle');
-  $('find').textContent = FIND[f.phase] ?? f.phase;
+  $('find').textContent = f.phase !== 'idle' && f.goal !== 'a person' ? 'Stop the errand' : FIND[f.phase] ?? f.phase;
+  $('go').disabled = !r.connected || !s.brain;
+  reads(s);
   $('live').classList.toggle('on', s.audioToRobot);
   $('mapnote').textContent = s.mapper ? 'position from wheels + IMU, floor from depth' : 'position from wheels + IMU';
 
@@ -215,6 +238,11 @@ function drawMap(s) {
     const [x, y] = px(s.nav.goal);
     g.fillStyle = '#37c98b'; g.beginPath(); g.arc(x, y, 8, 0, 7); g.fill();
   }
+  for (const p of s.jev?.places ?? []) { // rooms Jev has recognised, at the spot Beni saw them from
+    const [x, y] = px(p);
+    g.fillStyle = '#b48cf2'; g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill();
+    g.font = '14px system-ui'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(p.name.replace('_', ' '), x + 10, y);
+  }
   for (const p of s.people ?? []) {
     const [x, y] = px(p);
     g.fillStyle = '#f2b53f'; g.beginPath(); g.arc(x, y, 10, 0, 7); g.fill();
@@ -243,6 +271,13 @@ stage.addEventListener('click', (ev) => {
 });
 
 $('find').onclick = () => send({ type: state?.find.phase === 'idle' ? 'find' : 'findStop' });
+$('say').onsubmit = (ev) => {
+  ev.preventDefault();
+  const text = $('cmd').value.trim();
+  if (!text) return;
+  send({ type: 'command', text });
+  $('cmd').value = '';
+};
 $('stand').onclick = () => send({ type: 'stand', up: !state?.robot.standing });
 $('stop').onclick = () => send({ type: 'stop' });
 for (const b of document.querySelectorAll('#react button')) {

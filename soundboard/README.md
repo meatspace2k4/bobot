@@ -16,14 +16,36 @@ The robot link is the open-source `oh-my-beni` daemon (`../third_party/oh-my-ben
 official SDK transport. `patches/oh-my-beni-mission-request-fields.patch` is applied to that checkout:
 without it the daemon sends mode switches with no fields, so Spotlight never engages.
 
+## Who decides what
+
+| part | runs | decides |
+|---|---|---|
+| mapper (`mapper/mapper.py`) | this Mac, Depth Anything 3 | the occupancy map, the route, and the heading to drive right now |
+| brain (`brain/brain.py`) | this Mac, Qwen2.5 3B (MLX) | what a typed command asks for; where to look next, picked from options the server lays out |
+| Jev (`src/jev.js`) | api.typesafe.ai | reads of each camera picture as levels: how close the thing ahead / left / right is, an object on the floor, which room, a person |
+| code | this server | what to do with those: `reflex()` in `src/jev.js` slows, stops or veers the drive; `src/find.js` runs the errand |
+| Beni's firmware | the robot | person boxes, tracking, distance to the tracked person |
+
+Jev needs `TYPESAFE_API_KEY` in `.env` (console.typesafe.ai/keys). Camera pictures are sent to TypeSafe
+while Beni is standing and someone has the Activity open. Without the key nothing is sent, the page says
+so, driving has no Jev reflex and rooms are never recognised, so "go to the kitchen" explores without end.
+
 ## Try it without a robot or Discord
+
+```bash
+./start.sh sim
+```
+
+Open http://127.0.0.1:8811. This is the MuJoCo bench Beni (`../tools/sim`, open-beni policy) in a room
+with furniture and a person behind a partition (`sim/sim_robot.py`). It answers the same calls as
+beni-daemon, so the picture, the map, taps, typed commands and the person search all run. Its pose is
+the simulator's true pose and its person boxes come from geometry, not a detector.
 
 ```bash
 ./start.sh mock
 ```
 
-Open http://127.0.0.1:8811. The mock robot has no camera picture (so the map stays empty), but it
-reports one person and simulates driving.
+The daemon's own mock robot: no camera picture (so no map), one fake person, simulated driving.
 
 ## Real setup
 
@@ -46,17 +68,23 @@ reports one person and simulates driving.
 
 ## Using it
 
-- **Tap the floor** in the picture: Beni drives to that spot and stops. The spot comes from the mapper's
-  depth for that pixel, or from the lens height and head tilt when the mapper has no floor there. With a
-  map, the route goes around what the map shows as occupied; Beni also stops if its own obstacle sensor
-  reads under 50 cm.
+- **Tell Beni what to do**: type "go to the kitchen", "find someone", "sit down", "stop". The local model
+  turns the sentence into a command. For a place, Beni drives to where Jev recognised that room; if it has
+  not seen it yet it explores until it does.
+- **Tap the floor** in the picture: Beni drives to that spot and stops. While it drives, the planner is
+  asked several times a second which heading to follow, on a map that keeps updating as Beni moves. With
+  no route through what is mapped yet, it heads straight for the spot. Beni stops if its own obstacle
+  sensor reads under 50 cm.
 - **Tap above the floor**: Beni turns to face that direction.
 - **Tap a person** (boxes come from Beni's own detector): Beni goes to them and stops `APPROACH_DIST`
   metres away (default 1.0), head staying on them.
-- **Find a person**: Beni stands, sweeps its head all the way round, and if nobody is seen drives to the
-  nearest edge of the unmapped area and sweeps again. When someone is seen it goes to them as above.
-- **Map**: floor seen so far (free / occupied), Beni's trail, its route, people, and where the camera points.
+- **Find a person**: Beni stands; the local model picks which unexplored opening to drive to, or a turn,
+  one pick at a time, each shown in the Activity feed with its reason. When Beni's detector sees someone
+  it goes to them as above.
+- **Map**: free and occupied floor, Beni's trail, its route, people, recognised rooms, and where the
+  camera points. Each picture casts a grid of rays into the map and each cell gets one vote per picture.
   Position is the daemon's wheel-encoder + IMU odometry; there is no visual correction of it.
+- **What Beni reads**: Jev's levels for the current picture and its answer time.
 - **Sounds**: files in `sounds/`, the server's own Discord soundboard, and anything added with
   *Add a sound* (up to 5 MB / 20 s). Everyone in the Activity sees the same board.
 - **Through Beni**: overall volume, sounds volume, and a volume and mute for each voice. The ring on an
@@ -85,6 +113,7 @@ Camera tilt comes from the head IMU (`gimbal_imu` in `sdk_sensor_batch`), lens h
 | 8767 | beni-daemon (`DAEMON_PORT`) |
 | 8811 | this server, localhost only (`PORT`) |
 | 8812 | mapper |
+| 8813 | brain (needs `../.venv-brain` with `mlx-lm`) |
 
 ## Files
 
@@ -95,9 +124,12 @@ Camera tilt comes from the head IMU (`gimbal_imu` in `sdk_sensor_batch`), lens h
 | `src/mixer.js` | 20 ms mixer with per-voice, sounds and overall volume |
 | `src/sounds.js` | sound files, Discord soundboard sounds, uploads |
 | `src/beni.js` | daemon client: speaker audio, video, pose, targets, motion |
-| `src/nav.js` | picture point → floor point, drive-to-point |
-| `src/find.js` | find-a-person: stand, sweep, explore, approach, stop beside |
+| `src/nav.js` | picture point → floor point; follows the planner's heading to a destination |
+| `src/find.js` | the agent: person or place goal, options for the local model, approach |
+| `src/jev.js` | Jev questions, the decision table for driving, recognised rooms |
+| `src/brain.js`, `brain/brain.py` | the local model: commands and next-step picks |
 | `src/mapper.js` | client for the mapper |
-| `mapper/mapper.py` | depth model → floor map, routes, unexplored edges |
+| `mapper/mapper.py` | depth model → occupancy map, headings, unexplored edges |
+| `sim/sim_robot.py` | MuJoCo Beni in a room, behind the daemon's HTTP calls |
 | `mapper/calibrate.py` | field of view from the depth model's camera estimate |
 | `web/` | Activity front end (`npm run build` bundles `web/app.js`) |

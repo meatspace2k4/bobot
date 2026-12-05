@@ -24,6 +24,11 @@
       <button id="stop" class="danger">Stop</button>
     </section>
 
+    <form id="say" class="card">
+      <input id="cmd" type="text" maxlength="200" autocomplete="off" placeholder="Tell Beni what to do — “go to the kitchen”">
+      <button id="go" type="submit">Send</button>
+    </form>
+
     <section id="react">
       <button data-gesture="nod">Nod</button>
       <button data-gesture="shake_head">Shake head</button>
@@ -43,6 +48,11 @@
     <section class="card">
       <h2>Map <span id="mapnote" class="dim"></span></h2>
       <canvas id="map" width="720" height="540"></canvas>
+    </section>
+
+    <section class="card">
+      <h2>What Beni reads <span id="minds" class="dim"></span></h2>
+      <div id="reads"></div>
     </section>
 
     <section class="card">
