@@ -42,7 +42,8 @@ elif [ "$1" = bridge ]; then
   # The Pi joins Beni's Wi-Fi (root bridge, 8780) and runs this repo's bridge on 8781, opened sitting. When the
   # adapter goes away the bridges exit and the Pi goes back to the home Wi-Fi.
   PI="${PI:-jpark@192.168.10.218}"
-  scp -q -o BatchMode=yes "$REPO/tools/pi/beni_bridge.py" "$PI:/tmp/bb.py" || { echo "could not copy the bridge to the Pi"; exit 1; }
+  # (copied over ssh, not scp: PI may be an IPv6 address, which scp's host:path form cannot take)
+  ssh -o BatchMode=yes "$PI" 'cat > /tmp/bb.py' < "$REPO/tools/pi/beni_bridge.py" || { echo "could not copy the bridge to the Pi"; exit 1; }
   ssh -o BatchMode=yes "$PI" 'bash -s' < "$REPO/tools/pi/bb_start_user.sh" 2>&1 | sed 's/^/[pi] /'
   ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -N -L 18781:127.0.0.1:8781 -L 18780:127.0.0.1:8780 "$PI" &
   "$REPO/.venv-sim/bin/python" -u bridge/bridge_robot.py http://127.0.0.1:18781 --keep http://127.0.0.1:18780 --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[bridge] /' &

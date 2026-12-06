@@ -46,6 +46,17 @@ STAND = ((816, 4.0), (801, 3.0), (546, 0.0))   # ch5 and seconds held, as the ap
 SIT = ((554, 1.1), (562, 0.0))
 MIN_POINTS = 8        # floor points needed for a position (FlowYaw asks the same of its fit)
 REFUSED = {"tilt_curious": "body roll", "crouch_shy": "body height"}
+# Beni's balance controller does not move for a throttle or yaw stick under these fractions of full stick
+# (forward, turn), as measured on the robot for beni-daemon (core.rs map_move_stick): a drive or turn command
+# starts there and runs up to DRIVE.
+DEAD = (0.36, 0.30)
+
+
+def past(u, floor):
+    """A drive or turn command -1..1 -> the stick fraction for it: 0 for none, else from the floor up to DRIVE."""
+    if abs(u) < 0.02:
+        return 0.0
+    return math.copysign(floor + min(1.0, abs(u)) * (DRIVE - floor), u)
 
 
 class Eyes:
@@ -150,7 +161,7 @@ class Robot:
         live = time.monotonic() - it["t"] <= 0.2                     # the daemon's 200 ms deadman
         t = y = h = v = 0.0
         if live:
-            t, y, h, v = it["forward"] * DRIVE, it["turn"] * DRIVE, it["gimbal_yaw"] * HEAD, it["pitch"] * TILT
+            t, y, h, v = past(it["forward"], DEAD[0]), past(it["turn"], DEAD[1]), it["gimbal_yaw"] * HEAD, it["pitch"] * TILT
         elif g and (time.monotonic() - g["t"]) < g["dur"]:
             wave = math.sin((time.monotonic() - g["t"]) / g["dur"] * math.tau)
             if g["kind"] == "nod": v = wave * 12 / 31
