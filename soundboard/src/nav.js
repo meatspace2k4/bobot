@@ -139,7 +139,9 @@ export class Nav {
       }
     }
     if (!this.active) return;
-    if (!pose || !b.connected || !b.standing) return this.finish('idle');
+    if (!b.connected || !b.standing) return this.finish('idle');
+    // No pose for now (the camera lost the room for a picture or more): stand still and keep the goal.
+    if (!pose || !b.camPose) return b.drive(0, 0);
     // In the daemon's default drive mode the body steers under the camera heading, so steer by that.
     const yaw = b.camPose.yaw;
 

@@ -138,13 +138,18 @@ export class Beni {
           for (;;) {
             const head = buf.indexOf('\r\n\r\n');
             if (head < 0) break;
-            const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, head).toString('latin1'))?.[1]);
+            const part = buf.subarray(0, head).toString('latin1');
+            const len = Number(/Content-Length:\s*(\d+)/i.exec(part)?.[1]);
             if (!len) { buf = buf.subarray(head + 4); continue; }
             if (buf.length < head + 4 + len) break;
             const jpeg = buf.subarray(head + 4, head + 4 + len);
             buf = buf.subarray(head + 4 + len);
             this.frameSize = jpegSize(jpeg) ?? this.frameSize;
-            this.onJpeg?.(Buffer.from(jpeg));
+            // A link that works the pose out from the pictures (bridge/bridge_robot.py) sends each picture with the
+            // camera pose worked out for it, or null when there is none for it. Other links send no X-Pose.
+            const sent = /X-Pose:\s*(.*)/i.exec(part)?.[1];
+            const p = sent === undefined ? undefined : JSON.parse(sent);
+            this.onJpeg?.(Buffer.from(jpeg), p && { x: p.x, y: p.y, yaw: p.yaw + p.head, pitch: p.pitch, roll: p.roll });
           }
         }
       } catch { /* retry below */ }

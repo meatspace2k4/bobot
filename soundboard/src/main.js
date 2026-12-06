@@ -275,8 +275,8 @@ setInterval(() => {
 }, 1000);
 
 let seq = 0;
-beni.onJpeg = (jpeg) => {
-  const cp = beni.camPose;
+beni.onJpeg = (jpeg, sent) => {
+  const cp = sent === undefined ? beni.camPose : sent; // the pose that came with the picture, where the link sends one
   frame = { jpeg, seq: ++seq, pose: cp ? { ...cp, h: beni.lensHeight } : null };
   if (clients.size && beni.standing) jev.see(jpeg, beni.pose, cp); // Jev reads pictures while someone is here and Beni is up
   for (const ws of clients) if (ws.bufferedAmount < 1 << 20) ws.send(jpeg, { binary: true });

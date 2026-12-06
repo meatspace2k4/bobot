@@ -318,6 +318,7 @@ class Sim:
         self.last = np.zeros(7, np.float32)
         self.delay = [np.zeros(7, np.float32) for _ in range(DELAY_SUBSTEPS)]
         self.vx = self.wz = 0.
+        self.rest = None          # (x, y, heading) where Beni came to rest, held while the sticks are at rest
         self.jump_frame, self.jump_hold, self.jump_age = -1, None, 0
         self.update_rig()
         mujoco.mj_forward(m, d)
@@ -349,6 +350,20 @@ class Sim:
         d = self.d
         if self.jump_hold is not None:
             vx_cmd, wz_cmd = self.jump_hold, 0.
+        # With the sticks at rest the real Beni stays where it is and keeps its heading. The policy only follows
+        # speeds, and at zero speed it creeps (about 2 degrees and 1 cm a second): at rest it is given the
+        # speeds that bring it back to where it stopped.
+        w, x, y, z = d.qpos[3:7]
+        yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        if abs(vx_cmd) < 1e-3 and abs(wz_cmd) < 1e-3 and not self.sit and not self._unfold:
+            if self.rest is None:
+                self.rest = (float(d.qpos[0]), float(d.qpos[1]), yaw)
+            rx, ry, ryaw = self.rest
+            off = (rx - d.qpos[0]) * math.cos(yaw) + (ry - d.qpos[1]) * math.sin(yaw)
+            vx_cmd = max(-.2, min(.2, 1.5 * off))
+            wz_cmd = max(-.5, min(.5, 2. * math.atan2(math.sin(ryaw - yaw), math.cos(ryaw - yaw))))
+        else:
+            self.rest = None
         self.vx += max(-.03, min(.03, vx_cmd - self.vx))
         self.wz += max(-.06, min(.06, wz_cmd - self.wz))
         if self.sit:

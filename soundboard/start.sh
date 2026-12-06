@@ -50,7 +50,7 @@ elif [ "$1" = bridge ]; then
   ssh -o BatchMode=yes "$PI" 'cat > /tmp/bb.py' < "$REPO/tools/pi/beni_bridge.py" || { echo "could not copy the bridge to the Pi"; exit 1; }
   ssh -o BatchMode=yes "$PI" 'bash -s' < "$REPO/tools/pi/bb_start_user.sh" 2>&1 | sed 's/^/[pi] /'
   ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -N -L 18781:127.0.0.1:8781 -L 18780:127.0.0.1:8780 "$PI" &
-  # The twin window (Real Beni scene): a sim Beni mirrors the real one, with the picture and what the stack works out.
+  # The twin window (Real Beni scene): a sim Beni mirrors the real one, with the real camera's picture.
   "$REPO/tools/sim/launch.sh" twin 2>&1 | sed 's/^/[twin] /' &
   "$REPO/.venv-sim/bin/python" -u bridge/bridge_robot.py http://127.0.0.1:18781 --keep http://127.0.0.1:18780 --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[bridge] /' &
   DEV=1 node src/main.js

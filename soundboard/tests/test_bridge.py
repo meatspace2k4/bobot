@@ -9,65 +9,104 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "bridge"))
 sys.path.insert(0, str(HERE.parent.parent / "tools" / "sim"))
 import bridge_robot as br
+import sight
 
 H = 0.19
+W_PX, H_PX = 960, 720      # the camera's picture
+WD, HD = 504, 378          # the depth model's picture
 
 
-def picture(points, cam, yaw, pitch):
-    """World floor points (x, y; z = 0, x forward, y left) -> pixels in a pinhole camera of the adapter's size and field
-    of view at cam (x, y), lens H up, turned `yaw` (counter-clockwise) and tilted `pitch` up. Written from the
-    world, independently of the adapter's own frames."""
-    f = (br.GW / 2) / math.tan(math.radians(br.HFOV_DEG / 2))
+def axes(yaw, pitch, roll):
+    """The camera's right, down and forward in the world (x forward, y left, z up), written from the world:
+    forward turned `yaw` counter-clockwise and tilted `pitch` up, then rolled `roll` right side down about it."""
     fwd = np.array([math.cos(yaw) * math.cos(pitch), math.sin(yaw) * math.cos(pitch), math.sin(pitch)])
     right = np.array([math.sin(yaw), -math.cos(yaw), 0.0])
     down = np.cross(fwd, right)
-    v = np.column_stack([points[:, 0] - cam[0], points[:, 1] - cam[1], np.full(len(points), -H)])
-    z = v @ fwd
-    return np.column_stack([(v @ right) / z * f + (br.GW - 1) / 2, (v @ down) / z * f + (br.GH - 1) / 2]).astype(np.float32)
+    c, s = math.cos(roll), math.sin(roll)
+    return right * c + down * s, down * c - right * s, fwd
 
 
-class Plane(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.eyes = br.Eyes(H)
-        rng = np.random.default_rng(1)
-        cls.floor = np.column_stack([rng.uniform(0.4, 2.0, 120), rng.uniform(-0.8, 0.8, 120)])
+def depth_picture(cam, yaw, pitch, roll, scale=1.0):
+    """What the depth model would give of a room (a floor, a wall across x = 3 m) from this camera: the distance
+    along the camera's forward axis for every pixel, times `scale` (the model's own scale)."""
+    f = (WD / 2) / math.tan(math.radians(br.HFOV_DEG / 2))
+    right, down, fwd = axes(yaw, pitch, roll)
+    u, v = np.meshgrid(np.arange(WD), np.arange(HD))
+    ray = ((u - (WD - 1) / 2) / f)[..., None] * right + ((v - (HD - 1) / 2) / f)[..., None] * down + fwd
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_floor = np.where(ray[..., 2] < 0, -cam[2] / ray[..., 2], np.inf)
+        t_wall = np.where(ray[..., 0] > 0, (3.0 - cam[0]) / ray[..., 0], np.inf)
+    return (np.minimum(t_floor, t_wall) * scale).astype(np.float32)
 
-    def move(self, to, yaw, pitch0=0.0, pitch1=0.0):
-        a, b = picture(self.floor, (0, 0), 0.0, pitch0), picture(self.floor, to, yaw, pitch1)
-        return self.eyes.plane(a, b, pitch0, 0.0)
 
-    def test_forward(self):
-        fwd, right, turn, n = self.move((0.05, 0.0), 0.0)
-        self.assertAlmostEqual(fwd, 0.05, 3); self.assertAlmostEqual(right, 0.0, 3); self.assertAlmostEqual(turn, 0.0, 3)
+def points_of(fwd):
+    f = (WD / 2) / math.tan(math.radians(br.HFOV_DEG / 2))
+    u, v = np.meshgrid(np.arange(WD, dtype=np.float32), np.arange(HD, dtype=np.float32))
+    return np.stack([(u - (WD - 1) / 2) / f * fwd, (v - (HD - 1) / 2) / f * fwd, fwd], -1)
 
-    def test_right_is_minus_y(self):
-        fwd, right, turn, n = self.move((0.0, -0.03), 0.0)
-        self.assertAlmostEqual(fwd, 0.0, 3); self.assertAlmostEqual(right, 0.03, 3)
 
-    def test_turn_left_is_negative(self):
-        fwd, right, turn, n = self.move((0.0, 0.0), math.radians(4))
-        self.assertAlmostEqual(turn, -math.radians(4), 3); self.assertAlmostEqual(math.hypot(fwd, right), 0.0, 3)
+class Seeing(unittest.TestCase):
+    def test_placed_and_pose_of_agree(self):
+        T = sight.placed(0.4, -0.2, H, math.radians(35), math.radians(8), math.radians(-3))
+        x, y, yaw, pitch, roll = sight.pose_of(T)
+        for got, want in zip((x, y, yaw, pitch, roll), (0.4, -0.2, math.radians(35), math.radians(8), math.radians(-3))):
+            self.assertAlmostEqual(got, want, 6)
 
-    def test_move_and_turn_tilted_camera(self):
-        fwd, right, turn, n = self.move((0.04, 0.02), math.radians(-3), pitch0=math.radians(-12), pitch1=math.radians(-10))
-        self.assertAlmostEqual(fwd, 0.04, 3); self.assertAlmostEqual(right, -0.02, 3); self.assertAlmostEqual(turn, math.radians(3), 3)
+    def test_placed_is_the_camera_written_from_the_world(self):
+        T = sight.placed(0, 0, H, math.radians(20), math.radians(10), math.radians(4))
+        for col, axis in zip(T[:3, :3].T, axes(math.radians(20), math.radians(10), math.radians(4))):
+            np.testing.assert_allclose(col, axis, atol=1e-9)
+
+    def test_floor_gives_tilt_and_distance_whatever_the_models_scale(self):
+        pitch, roll = math.radians(9), math.radians(-4)
+        got = sight.floor_plane(points_of(depth_picture((0, 0, H), 0.0, pitch, roll, scale=1.4)), 0.0, 0.0)
+        self.assertIsNotNone(got)
+        p, r = sight.tilt_of(got[0])
+        self.assertAlmostEqual(p, pitch, 3); self.assertAlmostEqual(r, roll, 3); self.assertAlmostEqual(got[1], H * 1.4, 3)
+
+    def test_no_floor_in_view(self):
+        """Looking up at a wall, with the tilt known from the points followed: the wall is not taken for the floor."""
+        up = math.radians(60)
+        self.assertIsNone(sight.floor_plane(points_of(depth_picture((0, 0, H), 0.0, up, 0.0)), up, 0.0))
+
+    def test_pose_from_known_points(self):
+        s = sight.Sight(br.HFOV_DEG, H, W_PX, H_PX)
+        rng = np.random.default_rng(2)
+        Xw = np.column_stack([rng.uniform(1.0, 3.0, 80), rng.uniform(-1.5, 1.5, 80), rng.uniform(0.0, 1.2, 80)])
+        T = sight.placed(0.30, 0.10, H, math.radians(12), math.radians(6), math.radians(2))
+        G = np.linalg.inv(T)
+        Xc = Xw @ G[:3, :3].T + G[:3, 3]
+        uv = np.column_stack([Xc[:, 0] / Xc[:, 2] * s.f + (W_PX - 1) / 2, Xc[:, 1] / Xc[:, 2] * s.f + (H_PX - 1) / 2]).astype(np.float32)
+        got, _, n = s.solve(uv, Xw.astype(np.float32))
+        self.assertEqual(n, 80)
+        np.testing.assert_allclose(sight.pose_of(got), sight.pose_of(T), atol=2e-3)
 
     def test_too_few_points(self):
-        a = picture(self.floor[:5], (0, 0), 0.0, 0.0)
-        self.assertIsNone(self.eyes.plane(a, a, 0.0, 0.0))
+        s = sight.Sight(br.HFOV_DEG, H, W_PX, H_PX)
+        self.assertIsNone(s.solve(np.zeros((5, 2), np.float32), np.zeros((5, 3), np.float32))[0])
 
-    def test_pose_accumulates_in_the_start_frame(self):
-        """A quarter circle to the left in 30 steps ends a radius ahead and a radius to the left, facing left."""
-        e, r, n = br.Eyes(H), 0.5, 30
-        for k in range(n):
-            a0, a1 = math.pi / 2 * k / n, math.pi / 2 * (k + 1) / n
-            c0, c1 = (r * math.sin(a0), r * (1 - math.cos(a0))), (r * math.sin(a1), r * (1 - math.cos(a1)))
-            near = self.floor @ np.array([[math.cos(a0), math.sin(a0)], [-math.sin(a0), math.cos(a0)]]) + c0   # floor in view
-            fwd, right, turn, _ = e.plane(picture(near, c0, a0, 0.0), picture(near, c1, a1, 0.0), 0.0, 0.0)
-            c, s = math.cos(e.yaw), math.sin(e.yaw)
-            e.x += fwd * c + right * s; e.y += fwd * s - right * c; e.yaw -= turn
-        self.assertAlmostEqual(e.x, r, 2); self.assertAlmostEqual(e.y, r, 2); self.assertAlmostEqual(e.yaw, math.pi / 2, 2)
+    def test_first_measured_picture_starts_the_pose_on_the_floor(self):
+        """The first key picture: the pose is zero at the lens height with the floor's tilt, and its points lie
+        where the room is, at the true scale, though the model's own scale is off."""
+        s = sight.Sight(br.HFOV_DEG, H, W_PX, H_PX)
+        rgb = np.random.default_rng(3).integers(0, 255, (H_PX, W_PX, 3), np.uint8)
+        seq = s.see(rgb)
+        self.assertIsNone(s.pose()); self.assertTrue(s.wants_key())
+        self.assertTrue(s.keyframe(seq, depth_picture((0, 0, H), 0.0, math.radians(7), 0.0, scale=0.8)))
+        np.testing.assert_allclose(s.pose(), (0, 0, 0, math.radians(7), 0), atol=2e-3)
+        uv, Xw = s.pts
+        # every point is on the floor or on the wall 3 m ahead
+        off = np.minimum(np.abs(Xw[:, 2]), np.abs(Xw[:, 0] - 3.0))
+        self.assertLess(float(np.percentile(off, 95)), 0.03)
+        self.assertFalse(s.wants_key())
+
+    def test_a_picture_nothing_was_followed_into_has_no_pose(self):
+        s = sight.Sight(br.HFOV_DEG, H, W_PX, H_PX)
+        rng = np.random.default_rng(4)
+        seq = s.see(rng.integers(0, 255, (H_PX, W_PX, 3), np.uint8))
+        s.keyframe(seq, depth_picture((0, 0, H), 0.0, 0.0, 0.0))
+        s.see(np.zeros((H_PX, W_PX, 3), np.uint8))
+        self.assertIsNone(s.pose()); self.assertEqual(s.lost, 1); self.assertTrue(s.wants_key())
 
 
 class Sticks(unittest.TestCase):
@@ -103,6 +142,31 @@ class Sticks(unittest.TestCase):
         r = self.robot()
         r.gesture = dict(kind="shake_head", t=time.monotonic() - 0.35, dur=1.4)      # a quarter of the way: the wave's peak
         self.assertAlmostEqual(r.sticks(0.0)[2], 0.28, 2)
+
+
+class Twin(unittest.TestCase):
+    """What the twin window is told, in its frame (x forward, y right, yaw + right)."""
+
+    def told(self, ch5, pose, tilt, q=0.0):
+        r = br.Robot.__new__(br.Robot)
+        r.lock, r.status, r.ch5, r.head, r.pose, r.tilt = __import__("threading").Lock(), {"ch": [1200, 900, 1000, 31, 32]}, ch5, br.HeadModel(), pose, tilt
+        r.head.q = q
+        r.a = argparse.Namespace(cam_h=H)
+        got = []
+        r.twin = argparse.Namespace(state=lambda *a: got.append(a))
+        r.tell()
+        return got[0]
+
+    def test_sitting_until_the_stand_is_through(self):
+        for ch5, posture in ((562, "sit"), (816, "sit"), (801, "sit"), (546, "stand"), (554, "sit")):
+            ch, body, cam, hfov, got = self.told(ch5, None, None)
+            self.assertEqual(got, posture); self.assertEqual(ch[5], ch5); self.assertEqual(ch[:3], [1200, 900, 1000])
+
+    def test_pose_in_the_twins_frame(self):
+        # body 1 m ahead, 0.5 m to the left, turned 30 degrees left; head turned 10 degrees left of the body
+        ch, body, cam, hfov, _ = self.told(546, {"x": 1.0, "y": 0.5, "yaw": math.radians(30)}, (math.radians(5), 0.0), q=math.radians(10))
+        np.testing.assert_allclose(body, (1.0, -0.5, -math.radians(30)))
+        np.testing.assert_allclose(cam, (1.0, -0.5, H, -math.radians(40), math.radians(5), 0.0))
 
 
 class Room(unittest.TestCase):

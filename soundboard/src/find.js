@@ -148,6 +148,7 @@ export class Finder {
       const p = this.doing.point;
       if (!nav.active) {
         if (this.phase === 'exploring' && nav.phase === 'arrived') {
+          if (!b.camPose) return; // no pose for now: wait for it
           this.phase = 'facing';
           return nav.face(Math.atan2(this.doing.look.y - b.camPose.y, this.doing.look.x - b.camPose.x), 'agent');
         }
