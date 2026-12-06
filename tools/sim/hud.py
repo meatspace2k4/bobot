@@ -10,6 +10,7 @@ import threading
 
 import AppKit
 import Quartz
+import objc
 import numpy as np
 
 INK, DIM, FAINT = (232, 235, 240), (150, 157, 168), (104, 111, 123)
@@ -122,6 +123,34 @@ def table(title, sub, groups, dots):
 
 
 @kept
+def bus(title, sub, groups, lines, dots):
+    """The firmware's bus: groups of (heading, [(topic, rate, what it carries)]) and the firmware's last log lines."""
+    row, pad, w = 16, 12, 610
+    h = pad + 20 + sum(26 + row * max(1, len(rows)) for _, rows in groups) + (10 + 14 * len(lines) if lines else 0) + pad - 4
+    p = Panel(w, h, dots)
+    with p:
+        x = pad + p.text(pad, pad - 2, title, 13, bold=True)
+        p.text(x + 8, pad, sub, 11, DIM)
+        y = pad + 20
+        for head, rows in groups:
+            p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
+            p.text(pad, y + 9, head, 10, FAINT, bold=True)
+            y += 26
+            for topic, rate, what in rows or [("nothing yet", "", "")]:
+                p.text(pad, y + 1, topic, 10, DIM, mono=True)
+                p.text(pad + 290, y + 1, rate, 10, FAINT, mono=True, right=True)
+                p.text(w - pad, y + 1, what, 10, INK, mono=True, right=True)
+                y += row
+        if lines:
+            p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
+            y += 10
+            for s in lines:
+                p.text(pad, y, s, 9, FAINT, mono=True)
+                y += 14
+    return p
+
+
+@kept
 def note(s, dots):
     """One line: the scene's status."""
     p = Panel(width(s, 11) + 24, 24, dots)
@@ -206,7 +235,10 @@ class Glass:
             if self.queued:
                 return
             self.queued = True
-        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(self.put)
+        # The pool lets go of this thread's hold on the queued block now. Left in the thread's own pool, the last one
+        # is released as the thread exits, after Python has shut down: the viewer crashed (SIGSEGV) on closing.
+        with objc.autorelease_pool():
+            AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(self.put)
 
     def put(self):
         with self.lock:
@@ -240,4 +272,6 @@ class Glass:
                 layer.setContents_(panel.image)
             x, y = place(W, H, panel.w, panel.h)
             layer.setFrame_(((x, y), (panel.w, panel.h)))
+        for name, layer in self.layers.items():
+            layer.setHidden_(name not in items)
         Quartz.CATransaction.commit()

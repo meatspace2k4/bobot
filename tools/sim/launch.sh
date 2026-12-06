@@ -1,21 +1,27 @@
 #!/bin/sh
 # Sim launch configurations.
-#   viewer  normal view: HUD, head-camera inset, history chart, scene tabs, follow camera
+#   viewer  normal view: HUD, head-camera inset, history chart, scene tabs, follow camera; opens on Ego (Beni's
+#           own Ego mode from its firmware) in the furnished room with a seated person to look at
 #   dev     debugger view: MuJoCo's stock viewer and panels (for debugging)
 #   twin    normal view opened on the live scene: mirrors / drives the real Beni (tools/nav/run_teleop.py)
 #   bench   headless bench Beni on udp 127.0.0.1:19007 for beni_bridge.py / the beni SDK
 # Needs: third_party/open-beni (git clone https://github.com/Mondo-Robotics/open-beni),
-#        .venv-sim (python3 -m venv .venv-sim && .venv-sim/bin/pip install mujoco onnxruntime numpy),
+#        .venv-sim (python3 -m venv .venv-sim && .venv-sim/bin/pip install mujoco onnxruntime numpy MNN),
+#        ~/beni-firmware/fw/0300/mondo_fs (or BENI_FW): Beni's firmware, its /md partition extracted,
 #        captures/traces (tools/topic_trace.py output).
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VENV="$ROOT/.venv-sim/bin"
 OB="$ROOT/third_party/open-beni"
 TR="$ROOT/captures/traces"
+# Beni's own firmware, its /md partition extracted: its policies and joint, motor, head and jump figures
+FW="${BENI_FW:-$HOME/beni-firmware/fw/0300/mondo_fs}"
+# the furnished room with a seated person (soundboard/sim/sim_robot.py), for Ego to find and look at
+ROOM="--scene $ROOT/soundboard/sim/sim_robot.py --seated"
 case "${1:-viewer}" in
-  viewer) exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --traces "$TR" ;;
-  dev)    exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --traces "$TR" --dev ;;
-  twin)   exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --traces "$TR" --start live ;;
-  bench)  exec "$VENV/python" "$ROOT/tools/sim/beni_sim.py" --open-beni "$OB" ;;
+  viewer) exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --beni-firmware "$FW" --traces "$TR" $ROOM ;;
+  dev)    exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --beni-firmware "$FW" --traces "$TR" $ROOM --dev ;;
+  twin)   exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --beni-firmware "$FW" --traces "$TR" --start live ;;
+  bench)  exec "$VENV/python" "$ROOT/tools/sim/beni_sim.py" --open-beni "$OB" --beni-firmware "$FW" ;;
   *) echo "usage: $0 [viewer|dev|twin|bench]" >&2; exit 2 ;;
 esac

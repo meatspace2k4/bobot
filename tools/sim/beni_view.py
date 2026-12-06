@@ -6,6 +6,8 @@
 
 Each capture's stick timeline (topic_trace.py *.sticks.csv) is a collection; each burst of stick
 activity is a scene. "Box tour" drives to each box in clockwise order through the same stick channels.
+With --beni-firmware it opens on Ego (beni_motion.py): Beni's own Ego mode and motions; Cmd+K then a letter asks
+for a motion (the line at the top lists them).
 Keys: F6/F7 scene, F8/F9 collection, F10 camera: body follow / head follow / through the head camera,
 in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the real Beni through the sim); everything else is MuJoCo's viewer (Tab panels, Space pause, ...).
 
@@ -19,6 +21,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from beni_sim import Sim, DT, DECIMATION, use_scene
 from twin_view import TwinSource
+from beni_firmware import FirmwareSource
 import hud
 
 STEP = DT * DECIMATION
@@ -165,6 +168,35 @@ class KeyboardSource:
         return f"arrows  thr {self.thr:+.2f}  yaw {self.yaw:+.2f}" + ("" if self.front else "  (click the window)")
 
 
+class EgoSource:
+    """Beni's Ego mode from its firmware (beni_motion.Ego): at rest it gazes at a person it sees, searches when the
+    person is lost, plays an idle motion after 40 s and plays the firmware's motions asked for; the arrow keys drive
+    it as in manual (a stick moved stops Ego's motion). Motions are asked for with Cmd+K and a letter (KEYS)."""
+    name = "ego"
+    KEYS = {"n": 103, "h": 202, "j": 102, "u": 203, "d": 101, "p": 201, "c": 204, "z": 206, "m": 310,
+            "l": 105, "r": 104, "f": 306, "b": 307, "s": 301, "i": 0}
+
+    def __init__(self, sim, fw_root):
+        from beni_motion import Ego
+        self.kb, self.ego = KeyboardSource(), Ego(sim, fw_root)
+
+    def start(self, sim):
+        self.kb.start(sim)
+
+    def sticks(self, sim):
+        return self.kb.sticks(sim)
+
+    def speeds(self, ch, n, a):
+        return n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max
+
+    def done(self):
+        return False
+
+    def status(self):
+        keys = "Cmd+K  K knock over  N nod  H no  J jump  D dance  P happy  C curious  Z dizzy  M rhythm  F B L R flips  I idle  E Ego on/off"
+        return f"{self.ego.status()}    {keys}"
+
+
 class PostureSource:
     """Sim-only posture scene: Beni sits (motors fold the legs) or stands (policy), sticks neutral."""
 
@@ -303,6 +335,8 @@ class Overlay:
         if seen is None:            # a scene that does not render the head camera itself
             self.inset.update_scene(d, camera=sim.cam)
             seen = self.inset.render()
+        if hasattr(src, "camera"):  # the firmware gets the head camera's picture
+            src.camera(seen)
         if seen is not self.seen:   # (the bench renders the head camera once, for the video; that picture is shown)
             self.seen, self.cam = seen, hud.Picture(seen, self.INSET_W / 2, self.INSET_H / 2)
         act = self.last_action if self.last_action and now - self.last_action_t < 2 else ""
@@ -323,13 +357,18 @@ class Overlay:
         edge = 8
         low = edge + tabs.h + edge          # the chart and the camera picture sit above the tabs
         # state card top left, status top middle, tabs along the bottom, chart bottom left, head camera bottom right
-        self.glass.show({
+        items = {
             "card": (card, lambda W, H, w, h: (edge, H - h - edge)),
             "note": (note, lambda W, H, w, h: ((W - w) / 2, H - h - edge)),
             "tabs": (tabs, lambda W, H, w, h: (edge, edge)),
             "chart": (chart, lambda W, H, w, h: (edge, low)),
             "camera": (self.cam, lambda W, H, w, h: (W - w - edge, low)),
-        })
+        }
+        if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
+            progs, groups, lines = src.bus()
+            items["bus"] = (hud.bus("firmware bus", progs, groups, lines, k),
+                            lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
+        self.glass.show(items)
 
 
 class FollowCamera:
@@ -416,10 +455,14 @@ def run(a, ui):
     if a.hfov:
         m.cam_fovy[sim.cam] = math.degrees(2 * math.atan(math.tan(math.radians(a.hfov) / 2) * a.height / a.width))
     boxes, box_geoms = find_boxes(m)
-    cols = [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
+    ego = [("ego", [EgoSource(sim, a.beni_firmware)])] if a.beni_firmware else []
+    # "firmware": the robot's own firmware runs Beni (beni_firmware.py); every other collection is the sim's own
+    fw = [("firmware", [FirmwareSource(sim, KeyboardSource())])] if a.beni_firmware else []
+    cols = ego + fw + [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
                                                                                 ("live", twin_scenes(sim, a)),
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
-    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False)
+    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False,
+              ego_key=None, knock=False)
     overlay = Overlay(sim) if ui else None
 
     def posture():                       # sit / stand
@@ -434,12 +477,20 @@ def run(a, ui):
     # event queue before the viewer's window gets them, so the viewer acts only on a letter that completes a chord:
     #   Cmd+K          waits for a letter (the viewer never sees it)
     #   then Esc       stops waiting (the viewer never sees it)
-    #   then a letter  X sits / stands; any other letter goes to the viewer as that letter alone
+    #   then a letter  X sits / stands, K knocks Beni over; any other letter goes to the viewer as that letter alone
     #   a letter with no Cmd+K before it does nothing
-    chord = dict(armed=False, passed=set())
+    # At launch the window comes to the front while the user may be typing elsewhere. The keys are taken before the
+    # window exists; every key is dropped (quiet) until the user comes to the window: a click in it, or its
+    # application becoming active again after the keyboard was handed back to the application that had it.
+    chord = dict(armed=False, passed=set(), quiet=True)
 
     def chord_key(ev):
         import AppKit
+        if ev.type() == AppKit.NSEventTypeLeftMouseDown:
+            chord["quiet"] = False
+            return ev
+        if chord["quiet"]:
+            return None
         held = ev.modifierFlags() & (AppKit.NSEventModifierFlagCommand | AppKit.NSEventModifierFlagControl | AppKit.NSEventModifierFlagOption)
         c = (ev.charactersIgnoringModifiers() or "").lower()
         letter = len(c) == 1 and "a" <= c <= "z"
@@ -460,10 +511,28 @@ def run(a, ui):
         if not letter:
             return ev
         armed, chord["armed"] = chord["armed"], False
-        if not armed or held:
+        # The letter counts with Cmd still down from the Cmd+K (Cmd+K+E in one go) as well as with it let go:
+        # dropping it while Cmd was down made the chord work or not by how fast Cmd came up.
+        if not armed or held & ~AppKit.NSEventModifierFlagCommand:
             return None
         if c == "x":
             posture()
+            return None
+        if c == "k":                                     # Cmd+K K: knock Beni over
+            st["knock"] = True
+            return None
+        if isinstance(cols[st["col"]][1][st["cur"]], FirmwareSource):
+            if c == "e":
+                st["fw_ego"] = True      # the app's Ego switch, sent to the firmware in the sim loop
+            return None
+        in_ego = isinstance(cols[st["col"]][1][st["cur"]], EgoSource)
+        if c == "e" and not in_ego and "ego" in [x[0] for x in cols]:
+            # Cmd+K E from any other collection: Ego mode on (the ego collection, Ego switched on)
+            st["col"], st["cur"], st["pending"] = [x[0] for x in cols].index("ego"), 0, True
+            st["ego_key"] = "+"
+            return None
+        if in_ego and (c in EgoSource.KEYS or c == "e"):
+            st["ego_key"] = c        # taken in the sim loop: E switches Ego off and on, the others ask for a motion
             return None
         chord["passed"].add(ev.keyCode())            # the viewer gets this one press
         return ev
@@ -471,7 +540,27 @@ def run(a, ui):
     def take_keys():
         import AppKit
         st["monitor"] = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
-            AppKit.NSEventMaskKeyDown | AppKit.NSEventMaskKeyUp, chord_key)
+            AppKit.NSEventMaskKeyDown | AppKit.NSEventMaskKeyUp | AppKit.NSEventMaskLeftMouseDown, chord_key)
+
+    def hand_back():
+        """Give the keyboard back to the application that had it when the viewer was launched."""
+        import AppKit
+        prev = st.get("front")
+        me = AppKit.NSRunningApplication.currentApplication()
+        if prev is None or prev.processIdentifier() == me.processIdentifier():
+            chord["quiet"] = False
+            return
+
+        def left(_note):                # the keyboard is back where it was: from here a key means the user came here
+            chord["quiet"] = False
+        st["left"] = AppKit.NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+            AppKit.NSApplicationDidResignActiveNotification, None, AppKit.NSOperationQueue.mainQueue(), left)
+        app = AppKit.NSApplication.sharedApplication()
+        if hasattr(app, "yieldActivationToApplication_") and hasattr(prev, "activateFromApplication_options_"):
+            app.yieldActivationToApplication_(prev)
+            prev.activateFromApplication_options_(me, 0)
+        else:
+            prev.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
 
     def key(k):
         n = len(cols[st["col"]][1])
@@ -492,9 +581,16 @@ def run(a, ui):
             return
         st["pending"] = True
 
-    v = mjviewer.launch_passive(m, d, key_callback=key, show_left_ui=not ui, show_right_ui=not ui)
     import AppKit
-    AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(take_keys)     # event monitors belong to the main thread
+    import objc
+    st["front"] = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()   # who has the keyboard now
+    with objc.autorelease_pool():       # queued before the window exists: no key reaches the viewer untaken
+        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(take_keys)
+    v = mjviewer.launch_passive(m, d, key_callback=key, show_left_ui=not ui, show_right_ui=not ui)
+    # Event monitors belong to the main thread. The pool lets go of this thread's hold on the queued block now:
+    # left in the thread's own pool it is released as the thread exits, after Python has shut down (a crash on quit).
+    with objc.autorelease_pool():
+        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(hand_back)
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
     follow = FollowCamera(v, m, base, d, distance=1.2 if ui else 1.1, elevation=-20. if ui else -18.,
@@ -518,16 +614,27 @@ def run(a, ui):
                 with v.lock():
                     on = src.set_armed(not src.armed)
                 print("ARMED: arrow keys drive the real Beni" if on else "disarmed", flush=True)
+        if st["knock"]:
+            st["knock"] = False
+            with v.lock():
+                sim.knock()
+        if st.pop("fw_ego", False) and isinstance(src, FirmwareSource):
+            src.ego(not src.ego_switch)
+        if st["ego_key"] and isinstance(src, EgoSource):
+            c, st["ego_key"] = st["ego_key"], None
+            with v.lock():
+                if c in ("e", "+"):
+                    src.ego.switch(True if c == "+" else not src.ego.enabled)
+                    print(f"ego switch {'on' if src.ego.enabled else 'off'}", flush=True)
+                elif not src.ego.request(EgoSource.KEYS[c], "asked"):
+                    print(f"ego: {EgoSource.KEYS[c]} not played ({'Ego is not active' if not src.ego.active else 'a higher priority motion is playing'})", flush=True)
         acc += now - last  # real time, all of it: the sim keeps the real robot's clock
         last = now
         if st["pending"]:
             st["pending"] = False
             with v.lock():
                 new = cols[st["col"]][1][st["cur"]]
-                # sit <-> stand is a posture change of the same robot: no reset, the motors move it
-                if not (isinstance(src, PostureSource) and isinstance(new, PostureSource)):
-                    sim.reset()
-                    sim.sit = False
+                # a change of scene or collection is the same robot going on: nothing is reset
                 src = new
                 show_boxes(m, box_geoms, isinstance(src, BoxTour))
                 TwinSource.hide(m, d)
@@ -558,7 +665,13 @@ def run(a, ui):
                     sim.head.q = 0.0      # the real robot's posture command (sit 554 / stand 816) centres its head
                 last_ch5 = ch[5] if len(ch) > 5 else last_ch5
                 vx, wz = src.speeds(ch, n, a) if hasattr(src, "speeds") else (n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max)
-                sim.step(vx, wz, sim.head.step(-n(ch[2]), STEP))
+                head_rate = -n(ch[2])
+                if isinstance(src, EgoSource):    # Ego acts at rest and gives way to the sticks
+                    vx, wz, head_rate = src.ego.tick(vx, wz, head_rate, STEP)
+                if isinstance(src, FirmwareSource):   # the firmware's own controller moves the body
+                    src.drive(ch, STEP)
+                else:
+                    sim.step(vx, wz, sim.head.step(head_rate, STEP))
         if isinstance(src, TwinSource):
             src.draw(v, m, d)
         if overlay:
@@ -586,13 +699,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True)
     ap.add_argument("--policy")
+    ap.add_argument("--beni-firmware", help="Beni's own firmware, its /md partition extracted (fw/0300/mondo_fs): its policies and joint, motor, head and jump figures")
     ap.add_argument("--traces", required=True, help="directory of topic_trace.py *.sticks.csv")
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick")
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick")
     ap.add_argument("--pan-max", type=float, default=math.radians(168), help="head yaw rad at ch2 = 1 (left); measured by head-sweep flow")
     ap.add_argument("--tilt-max", type=float, default=math.radians(45))
     ap.add_argument("--dev", action="store_true", help="debugger view: MuJoCo's stock viewer and panels (default: normal view)")
-    ap.add_argument("--start", default="manual", help="collection to open on (manual, live, scripted, ...)")
+    ap.add_argument("--start", default="ego", help="collection to open on (ego, manual, live, scripted, ...; ego needs --beni-firmware)")
     ap.add_argument("--camera", help="open looking through this model camera (e.g. head_cam)")
     ap.add_argument("--bench", action="store_true", help="the live collection opens on Bench Beni: this sim's Beni is the robot behind UCP (bench_view.py)")
     ap.add_argument("--ucp-port", type=int, default=19007)

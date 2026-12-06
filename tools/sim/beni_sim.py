@@ -18,9 +18,12 @@ Channel -> sim mapping (scales are bench parameters, NOT measured robot units):
 usage: beni_sim.py --open-beni ~/src/open-beni [--port 19007] [--no-video] [--view]
        --room maps/real.json   the room is the real one (map made by soundboard/mapper/mapper.py --map)
        --hfov 87.3             head camera's horizontal field of view
-needs: pip install mujoco onnxruntime numpy; ffmpeg on PATH for video
+       --beni-firmware ~/beni-firmware/fw/0300/mondo_fs
+                               Beni's own firmware (its /md partition, extracted): its walking and standing policies
+                               and its joint, motor, head and jump figures in place of open-beni's (see firmware())
+needs: pip install mujoco onnxruntime numpy (and MNN for --beni-firmware); ffmpeg on PATH for video
 """
-import argparse, math, os, socket, struct, subprocess, sys, threading, time
+import argparse, json, math, os, socket, struct, subprocess, sys, threading, time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -54,6 +57,10 @@ MOTOR = {
 }
 DT, DECIMATION, DELAY_SUBSTEPS, KNEE_DAMPING = .002, 5, 2, 1.2
 JUMP_FRAMES, JUMP_HEIGHT = 41, .18
+FLIP_HEIGHT = .11   # stance a flip policy starts from in the sim (see Sim.flip)
+TYRE_FRICTION, TYRE_TIMECONST = 1.5, .04   # see build_xml
+KNOCK, KNOCK_TILT = 2., math.cos(math.radians(80))   # Nm and the tilt it lets go at, Sim.knock
+FALL_TILT, RECOVER_UP, RECOVER_HEIGHTS, RECOVER_RESET_S = math.cos(math.radians(45)), math.cos(math.radians(20)), (.11, .0), 1.   # see Sim.fell
 OFF_W, OFF_H = 1920, 1440
 KEEP_HEAD_ROLL = False
 ACTIONS = {1: "jump", 2: "flip_forward", 4: "flip_back", 6: "flip_left", 8: "flip_right"}
@@ -70,6 +77,77 @@ TWIN_W, TWIN_H, TWIN_MARKS = 320, 240, 16
 #   tau      core.rs: the robot's stick filter, alpha 0.025 at 50 Hz
 # Provisional until the stick-step recording on the robot replaces them.
 ROBOT_STICKS = dict(fwd_dead=0.24, fwd_gain=0.88, turn_dead=0.11, turn_gain=2.4, tau=0.8)
+HEAD_RANGE = None   # head yaw joint range (rad); None: the model's own
+
+
+def firmware(root):
+    """Figures from Beni's own firmware: `root` is its /md partition, extracted (fw/0300/mondo.img).
+    etc/md_control/pnc_config_p0.json   joint ranges and motor torque limits, head yaw range, the switch between the
+                                         walking and the standing policy
+    etc/motion_config.json              the jump height the robot asks for
+    etc/onnx/p0/<name>/policy.*         the policies (real_rl_loco is the walking actor md_control runs while its
+                                         real_rl section is enabled, as it is in this firmware)"""
+    etc = Path(root).expanduser() / "etc"
+    pnc = json.load(open(etc / "md_control/pnc_config_p0.json"))
+    jm = pnc["joint_motor_config"]
+    walk = "real_rl_loco" if pnc["real_rl"]["enabled"] else "rnn_flat"
+    pol = lambda n: next(p for p in (etc / "onnx/p0" / n / "policy.onnx", etc / "onnx/p0" / n / "policy.mnn") if p.exists())
+    return dict(
+        limits={j: (jm[f"joint_{j.lower()}"]["min_position"], jm[f"joint_{j.lower()}"]["max_position"]) for j in ("L1", "R1", "L2", "R2")},
+        torque={j: jm[f"joint_{j.lower()}"]["max_output_torque"] for j in ("L1", "R1", "L2", "R2", "LW", "RW")},
+        head=(jm["joint_gimy"]["min_position"], jm["joint_gimy"]["max_position"]),
+        switch=pnc["standing_mode_switch"],
+        jump_height=json.load(open(etc / "motion_config.json"))["jump_height_m"],
+        walk=pol(walk), standing=pol("rnn_standing"), root=Path(root).expanduser())
+
+
+def use_firmware(fw):
+    """Put the firmware's figures in place of the open-beni ones (before the model is built)."""
+    global JUMP_HEIGHT, HEAD_RANGE
+    POLICY_LIMITS.update(fw["limits"])
+    for j, t in fw["torque"].items():
+        MOTOR[j]["lim"] = t
+    # sitting: hips at their lower limit, knees at their upper one
+    SIT_Q.update({j: fw["limits"][j][0] + 0.01 for j in ("L1", "R1")})
+    SIT_Q.update({j: fw["limits"][j][1] - 0.005 for j in ("L2", "R2")})
+    JUMP_HEIGHT, HEAD_RANGE = fw["jump_height"], fw["head"]
+
+
+class Net:
+    """A Beni policy: obs (1, 40) and memory (1, 1, 512) -> 7 actions and the next memory. .onnx through
+    onnxruntime (open-beni's `actions`, or the firmware's real_rl actor, whose `action_mean` is its action);
+    .mnn, the robot's own format, through MNN."""
+
+    def __init__(self, path, ins=("obs", "h_in"), outs=("actions", "h_out")):
+        self.path = Path(path)
+        self.ins, self.mnn_outs = ins, outs
+        if self.path.suffix == ".mnn":
+            import MNN
+            self.M, self.it = MNN, MNN.Interpreter(str(self.path))
+            self.se = self.it.createSession()
+        else:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = so.inter_op_num_threads = 1   # a small net: worker threads only spin
+            self.s = ort.InferenceSession(str(self.path), so, providers=["CPUExecutionProvider"])
+            outs = [o.name for o in self.s.get_outputs()]
+            self.outs = ["action_mean" if "action_mean" in outs else "actions", "h_out"]
+
+    def __call__(self, obs, h):
+        if self.path.suffix != ".mnn":
+            a, h = self.s.run(self.outs, {"obs": obs, "h_in": h})
+            return a[0].astype(np.float32), h
+        M, it, se = self.M, self.it, self.se
+        for k, v in zip(self.ins, (obs, h)):
+            t = it.getSessionInput(se, k)
+            t.copyFrom(M.Tensor(t.getShape(), M.Halide_Type_Float, np.ascontiguousarray(v, np.float32), M.Tensor_DimensionType_Caffe))
+        it.runSession(se)
+        out = []
+        for k in self.mnn_outs:
+            t = it.getSessionOutput(se, k)
+            host = M.Tensor(t.getShape(), M.Halide_Type_Float, np.zeros(t.getShape(), np.float32), M.Tensor_DimensionType_Caffe)
+            t.copyToHostTensor(host)
+            out.append(np.array(host.getData(), np.float32).reshape(t.getShape()))
+        return out[0][0], out[1]
 
 
 def room_from_map(wb, plan):
@@ -110,6 +188,11 @@ def build_xml(root_dir: Path, room=None) -> str:
             if g.get("contype", "1") != "0" or g.get("conaffinity", "1") != "0":
                 g.set("name", n + "_collision")
                 g.set("priority", "1")
+                # Rubber tyres: more grip than the model's hard wheel (friction 1) and a softer, springier contact
+                # (time constant 0.04 s for 0.02). With the hard wheel the tyres slip as Beni gets up off the
+                # floor and it stays on its back: 7 retries over 12 knocks, the worst 10 s; with these none, 1.6 s.
+                g.set("friction", f"{TYRE_FRICTION} 0.005 0.0001")
+                g.set("solref", f"{TYRE_TIMECONST} 1")
     vis = root.find("visual")
     if vis is None:
         vis = ET.SubElement(root, "visual")
@@ -144,6 +227,8 @@ def build_xml(root_dir: Path, room=None) -> str:
     # The real head has no roll freedom; the model's ±0.05 rad roll joint rocks it loose.
     if not KEEP_HEAD_ROLL:
         head.remove(head.find('joint[@name="head_roll_joint"]'))
+    if HEAD_RANGE:
+        root.find('.//joint[@name="head_yaw_joint"]').set("range", f"{HEAD_RANGE[0]} {HEAD_RANGE[1]}")
     # fovy 64.4 = 80 deg horizontal at 4:3, the real camera (measured 2026-11-13)
     ET.SubElement(head, "camera", name="head_cam", pos="0.06 0 0.05", xyaxes="0 -1 0 0 0 1", fovy="64.4")
     # Chase camera rig: a mocap body that Sim moves to Beni's position and heading every step
@@ -278,6 +363,9 @@ class Channels:
 class Sim:
     def __init__(self, a):
         self.a = a
+        self.fw = firmware(a.beni_firmware) if getattr(a, "beni_firmware", None) else None
+        if self.fw:
+            use_firmware(self.fw)
         self.m = mujoco.MjModel.from_xml_string(build_xml(Path(a.open_beni).expanduser(), getattr(a, "room", None)))
         self.d = mujoco.MjData(self.m)
         self.jq, self.jv, self.ja = {}, {}, {}
@@ -290,16 +378,32 @@ class Sim:
         self.cam = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
         self.chase_cam = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_CAMERA, "chase")
         self.rig = self.m.body_mocapid[mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "chase_rig")]
-        pol = Path(a.policy).expanduser() if a.policy else Path(a.open_beni).expanduser() / "assets/models/policy.onnx"
+        if a.policy:
+            pol = Path(a.policy).expanduser()
+        elif self.fw:
+            pol = self.fw["walk"]
+        else:
+            pol = Path(a.open_beni).expanduser() / "assets/models/policy.onnx"
         self.head_override = True
         self.sit = False          # True: Beni's sitting / disabled state (no policy, legs folded)
         self._sat = False
         self._unfold = False
         self.head = HeadModel()   # ch2 -> head yaw target (rate)
         self.lean = {}            # joint -> radians its standing pose is moved by (a body pose held by the legs)
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = so.inter_op_num_threads = 1   # a small net: worker threads only spin
-        self.pol = ort.InferenceSession(str(pol), so, providers=["CPUExecutionProvider"])
+        self.walk = Net(pol)
+        # the policy's standing height command, 0.11 m: the firmware's own stand_height_m and the height_m of its
+        # QA stand, moves and flips (md_function_v2_game_config.json, qa_config.json), and open-beni's training.
+        # (0.16 m, used here before, is nearly the legs' full reach of 0.183 m.)
+        self.stand_height = .11
+        # The firmware's standing policy takes over at rest, as md_control switches (standing_mode_switch)
+        self.stand = Net(self.fw["standing"]) if self.fw and self.fw["switch"]["enabled"] else None
+        self.base_body = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+        self.recover_net = Net(self.fw["root"] / "etc/onnx/p0/rnn_recover/policy.mnn") if self.fw else None
+        # md_control's gate between the walking and the recover policy (etc/onnx/p0/moe): see Sim.gate_step
+        moe = self.fw["root"] / "etc/onnx/p0/moe" if self.fw else None
+        self.gate_net = Net(moe / "gate.mnn", ("obs", "h_gate_in"), ("gate_weights", "h_gate_out")) if moe and (moe / "gate.mnn").exists() else None
+        self.gate_cfg = json.load(open(moe / "policy_property.json")) if self.gate_net else None
+        self.wheel_geoms = {mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n + "_collision") for n in ("LW", "RW")}
         self.reset()
 
     def reset(self, sitting=False):
@@ -315,11 +419,21 @@ class Sim:
         self._unfold = False
         self.head.q = 0.0
         self.h = np.zeros((1, 1, 512), np.float32)
+        self.pose = (0., 0., self.stand_height)
         self.last = np.zeros(7, np.float32)
         self.delay = [np.zeros(7, np.float32) for _ in range(DELAY_SUBSTEPS)]
         self.vx = self.wz = 0.
+        self.net, self.still = self.walk, 0.   # policy in use; seconds the sticks have been at rest
         self.rest = None          # (x, y, heading) where Beni came to rest, held while the sticks are at rest
         self.jump_frame, self.jump_hold, self.jump_age = -1, None, 0
+        self.jump_h = JUMP_HEIGHT
+        self.pose_goal = None     # a motion's body pose (pitch, roll, height); None: standing
+        self.flip_state = None    # (net, phase frames, height, frame, memory) while a flip policy runs
+        self.flip_cool = 0        # frames left of the flip cooldown, in which a fall is not detected
+        self.recover = None       # Recovery state while the recover policy runs
+        self.shove = None         # [frames left, torque] of a knock
+        self.tilted = 0           # frames the body has been over FALL_TILT
+        self.gate = dict(h=np.zeros((1, 1, 512), np.float32), ema=0., raw=0., n=0, thr=None)   # see gate_step
         self.update_rig()
         mujoco.mj_forward(m, d)
 
@@ -335,21 +449,178 @@ class Sim:
                 o[9 + i] = d.qpos[self.jq[n]] - DEFAULT_Q[n]
             o[14 + i] = d.qvel[self.jv[n]]
         o[21:28] = self.last
-        o[28:31] = (0., 0., .11)
+        o[28:31] = self.pose   # the policy's body pose command: pitch, roll (rad), height (m)
         o[31:33] = (gimbal_yaw, 1.)
         o[33:36] = s[self.sens["head_imu_gyro"]:self.sens["head_imu_gyro"] + 3]
         if self.jump_frame >= 0:
-            o[36:40] = (1., self.jump_frame / 40, JUMP_HEIGHT, 0.)
+            o[36:40] = (1., self.jump_frame / 40, self.jump_h, 0.)
         return o
 
-    def jump(self):
+    def jump(self, height=None):
         self.jump_frame, self.jump_age = 0, 0
+        self.jump_h = height or JUMP_HEIGHT
         self.jump_hold = self.vx
+
+    # The firmware's flip policies (etc/onnx/p0/jump_*): same inputs as the walking one; obs[36:40] is
+    # (1, frame / phase, height, 0) for `phase` frames. Phase and height from their policy_property.json where it
+    # has them (left 104 / 0.45 m, right 133 / 0.35 m); front and back have none and take the left one's.
+    # Each starts from a cleared memory; in the sim all four turn a full turn and land upright.
+    # In the sim they turn over and land from a 0.11 m stance with 0.11 m as their pose input, and fail from the
+    # flip motions' 8 cm crouch: a flip motion's wind-up is held at FLIP_HEIGHT or above (beni_motion.Player).
+    FLIPS = {1: "jump_front", 2: "jump_back", 3: "jump_left", 4: "jump_right_big_wheel"}
+
+    def flip(self, kind):
+        if not self.fw or kind not in self.FLIPS or self.flip_state or self.sit:
+            return False
+        d = self.fw["root"] / "etc/onnx/p0" / self.FLIPS[kind]
+        prop = d / "policy_property.json"
+        p = json.loads(prop.read_text()) if prop.exists() else {}
+        if not hasattr(self, "_flip_nets"):
+            self._flip_nets = {}
+        if kind not in self._flip_nets:
+            self._flip_nets[kind] = Net(d / "policy.mnn")
+        self.flip_state = [self._flip_nets[kind], p.get("jump_phase", 104), p.get("jump_height", .45), 0,
+                           np.zeros((1, 1, 512), np.float32)]
+        print(f"flip {self.FLIPS[kind]}", flush=True)
+        return True
+
+    def flipping(self):
+        return self.flip_state is not None
+
+    def recovering(self):
+        return self.recover is not None
+
+    def knock(self, direction=None):
+        """Tip Beni over as a hand would: a KNOCK Nm twist on the body about a level axis, backwards, forwards or
+        to a side of where it faces (random when not given), let go once the body is KNOCK_TILT over or after 1 s.
+        Beni goes down where it stands: body under 1.5 m/s, no higher than standing, within 0.3 m. (A 25 Nm twist
+        for 0.06 s, the first version, spun the 1.7 kg robot to 140-300 rad/s and threw it up to 2.7 m.)"""
+        import random
+        k = (direction if direction is not None else random.randrange(4)) % 4
+        self.shove = [int(1. / DT), (math.pi / 2, -math.pi / 2, math.pi, 0.)[k]]
+        print(f"knocked over ({('backwards', 'forwards', 'to the right', 'to the left')[k]})", flush=True)
+
+    # md_control's recovery: its recover detector calls a sustained tilt a fall ("Fallen detected: pitch roll"),
+    # unless a flip is under way or just over ("Recovery suppressed (flip cooldown)"); its FSM then runs the
+    # rnn_recover policy, retries after a stall or a timeout ("stall during overtilt recovery, entering retry",
+    # "timeout, entering retry"), and hands back to locomotion once the body is upright ("success! switching to
+    # Locomotion"). The policy takes the walking policy's inputs without the head's (gimbal and head gyro): 35.
+    # The switch to the recover policy and back is md_control's gate (gate_step); the detector below is what is left
+    # for a firmware without the gate. Its figures are inside md_control, not in its config; the ones here
+    # were set in this sim: a fall is 45 degrees of tilt for half a second; a try is given 4 s and is a stall
+    # after 1.5 s without getting more upright; upright for half a second is success. Tries alternate the pose
+    # height input between 0.16 and 0 m: on its back the sim's Beni gets up with one or the other. A retry starts
+    # with the leg motors driven to the standing pose for RECOVER_RESET_S (md_control resets the motors before a
+    # recovery): a failed try can leave the thighs swung back under the body, where the policy stays stuck.
+    def support(self):
+        """Force (N) the floor carries through the two wheels."""
+        d, f, tot = self.d, np.zeros(6), 0.
+        for i in range(d.ncon):
+            c = d.contact[i]
+            if c.geom1 in self.wheel_geoms or c.geom2 in self.wheel_geoms:
+                mujoco.mj_contactForce(self.m, d, i, f)
+                tot += f[0]
+        return tot
+
+    def gate_step(self, o):
+        """md_control's gate (etc/onnx/p0/moe/gate.mnn, figures in its policy_property.json), every policy step:
+        from the walking policy's inputs it gives the weight of the recover policy, 0 standing, 1 fallen (about
+        0.5 already at 20 degrees of tilt). The weight is smoothed (alpha between ema_alpha_min and ema_alpha_max,
+        larger the surer the gate is). The recover policy takes over once the smoothed weight has stayed over
+        enter_recover_threshold for 20 frames, down to 5 as it nears enter_switch_full_confidence_threshold; while
+        the body is within pitch_error_deg / roll_error_deg of its commanded pose and the wheels carry more than
+        low_support_force_n, the threshold is pose_threshold for enter_confirm_frames instead. The walking policy
+        takes over again after exit_switch_debounce_frames under the threshold. Returns True on a switch."""
+        g, c = self.gate, self.gate_cfg
+        w, g["h"] = self.gate_net(o[None], g["h"])
+        g["raw"] = raw = float(min(1., max(0., w[1])))
+        g["ema"] += (c["ema_alpha_min"] + (c["ema_alpha_max"] - c["ema_alpha_min"]) * abs(2 * raw - 1)) * (raw - g["ema"])
+        thr, need = c["enter_recover_threshold"], None
+        st = c["moe_state_threshold"]
+        if st["enabled"] and not self.recover:
+            qw, qx, qy, qz = self.d.qpos[3:7]
+            pitch = math.asin(max(-1., min(1., 2 * (qw * qy - qz * qx))))
+            roll = math.atan2(2 * (qw * qx + qy * qz), 1 - 2 * (qx * qx + qy * qy))
+            if (abs(math.degrees(pitch - self.pose[0])) <= st["pitch_error_deg"] and abs(math.degrees(roll - self.pose[1])) <= st["roll_error_deg"]
+                    and self.support() > st["low_support_force_n"]):
+                thr, need = st["pose_threshold"], st["enter_confirm_frames"]
+        if thr != g["thr"]:
+            g["thr"], g["n"] = thr, 0
+        if self.recover:
+            g["n"] = g["n"] + 1 if g["ema"] < thr else 0
+            return g["n"] >= c["exit_switch_debounce_frames"]
+        if need is None:
+            k = min(1., max(0., (g["ema"] - thr) / (c["enter_switch_full_confidence_threshold"] - thr)))
+            need = c["enter_switch_debounce_frames"] + k * (c["enter_switch_debounce_min_frames"] - c["enter_switch_debounce_frames"])
+        g["n"] = g["n"] + 1 if g["ema"] > thr else 0
+        return g["n"] >= need
+
+    def recovered(self):
+        self.recover = None
+        self.h = np.zeros((1, 1, 512), np.float32)
+        self.net, self.still, self.rest = self.walk, 0., None
+        self.pose = (0., 0., self.stand_height)
+
+    def fell(self):
+        self.recover = dict(net=self.recover_net, h=np.zeros((1, 1, 512), np.float32), tries=0, frame=0, best=-1., still=0, upright=0, reset=0)
+        self.h = np.zeros((1, 1, 512), np.float32)
+        self.flip_state = None
+        self.jump_frame, self.jump_hold = -1, None
+        print("fallen: recover", flush=True)
+
+    def recover_step(self, gimbal_yaw):
+        r = self.recover
+        up = 1 - 2 * (self.d.qpos[4] ** 2 + self.d.qpos[5] ** 2)
+        if r["reset"]:
+            r["reset"] -= 1
+            if self.gate_net:
+                self.gate_step(self.obs(gimbal_yaw))
+            return None                      # the leg motors are driven to the standing pose (see step)
+        o = self.obs(gimbal_yaw)
+        o0 = o.copy()
+        o[6:9] = 0.
+        o[28:31] = (0., 0., RECOVER_HEIGHTS[r["tries"] % len(RECOVER_HEIGHTS)])
+        act, r["h"] = r["net"](np.concatenate([o[0:31], o[36:40]])[None], r["h"])
+        r["frame"] += 1
+        if up > r["best"] + .02:
+            r["best"], r["still"] = up, 0
+        else:
+            r["still"] += 1
+        r["upright"] = r["upright"] + 1 if up > RECOVER_UP else 0
+        if self.gate_net:
+            if self.gate_step(o0):
+                print(f"gate: walking again after {r['tries'] + 1} tries (w {self.gate['ema']:.2f})", flush=True)
+                self.gate["n"] = 0
+                self.recovered()
+                return act
+        elif r["upright"] >= 50:
+            print(f"recovered after {r['tries'] + 1} tries", flush=True)
+            self.recovered()
+            return act
+        if r["still"] >= 150 or r["frame"] >= 400:
+            r.update(h=np.zeros((1, 1, 512), np.float32), tries=r["tries"] + 1, frame=0, best=-1., still=0, reset=int(RECOVER_RESET_S / (DT * DECIMATION)))
+            print(f"recover: retry {r['tries']}", flush=True)
+        return act
 
     def step(self, vx_cmd, wz_cmd, gimbal_yaw):
         d = self.d
         if self.jump_hold is not None:
             vx_cmd, wz_cmd = self.jump_hold, 0.
+        if self.flip_state or self.recover:
+            vx_cmd, wz_cmd = 0., 0.
+        if self.flip_cool:
+            self.flip_cool -= 1
+        if not (self.sit or self._unfold or self.flip_state or self.flip_cool or self.recover) and self.recover_net:
+            self.tilted = self.tilted + 1 if 1 - 2 * (d.qpos[4] ** 2 + d.qpos[5] ** 2) < FALL_TILT else 0
+            if self.gate_net and self.gate_step(self.obs(gimbal_yaw or 0.)):
+                print(f"gate: recover (w {self.gate['ema']:.2f})", flush=True)
+                self.gate["n"] = self.tilted = 0
+                self.fell()
+            elif self.tilted >= 50:
+                self.tilted = 0
+                self.fell()
+        if self.stand:
+            self.pick_net(abs(vx_cmd) < 1e-3 and abs(wz_cmd) < 1e-3)
         # With the sticks at rest the real Beni stays where it is and keeps its heading. The policy only follows
         # speeds, and at zero speed it creeps (about 2 degrees and 1 cm a second): at rest it is given the
         # speeds that bring it back to where it stopped.
@@ -375,12 +646,31 @@ class Sim:
         # the policy takes over once the knees are back at the standing pose
         if self._unfold and all(abs(d.qpos[self.jq[n]] - DEFAULT_Q[n]) < 0.40 for n in ("L2", "R2")):
             self._unfold = False
-        if self.sit or self._unfold:
+        # the body pose command follows a motion's pose (or comes back to standing) at a limited rate
+        goal = self.pose_goal or (0., 0., self.stand_height)
+        self.pose = tuple(p + max(-r, min(r, g - p)) for p, g, r in zip(self.pose, goal, (.03, .03, .004)))
+        reset_legs = False
+        if self.recover and not (self.sit or self._unfold):
+            act = self.recover_step(gimbal_yaw or 0.)
+            if act is None:
+                act, reset_legs = np.zeros(len(ACTION_JOINTS), np.float32), True
+        elif self.flip_state and not (self.sit or self._unfold):
+            net, phase, fh, f, fm = self.flip_state
+            o = self.obs(gimbal_yaw or 0.)
+            o[28:31] = (0., 0., FLIP_HEIGHT)
+            o[36:40] = (1., f / phase, fh, 0.) if f < phase else 0.
+            act, self.flip_state[4] = net(o[None], fm)
+            self.flip_state[3] += 1
+            if self.flip_state[3] >= phase + 100:     # a second after the flip the walking policy takes over again
+                self.flip_state = None
+                self.flip_cool = 100
+                self.h = np.zeros((1, 1, 512), np.float32)
+                self.net = self.walk
+        elif self.sit or self._unfold:
             # sitting is Beni's disabled state: no policy (the legs are driven to the pose below)
             act = np.zeros(len(ACTION_JOINTS), np.float32)
         else:
-            act, self.h = self.pol.run(None, {"obs": self.obs(gimbal_yaw or 0.)[None], "h_in": self.h})
-            act = act[0].astype(np.float32)
+            act, self.h = self.net(self.obs(gimbal_yaw or 0.)[None], self.h)
         # The public policy has no reward on its gimbal input; head yaw follows ch2 directly.
         # gimbal_yaw None: the real head's position is unknown, so the sim head is not driven anywhere.
         head_free = gimbal_yaw is None
@@ -391,8 +681,8 @@ class Sim:
             a = self.delay.pop(0)
             for i, n in enumerate(ACTION_JOINTS):
                 # sit, stand-up and walking all drive the same motors (open-beni actuator model)
-                if (self.sit or self._unfold) and n in SIT_Q:
-                    # sit / stand-up: the leg motors are driven in rotation, turning at LEG_SPEED toward the pose
+                if (self.sit or self._unfold or reset_legs) and n in SIT_Q:
+                    # sit / stand-up / recovery reset: the leg motors are driven in rotation, turning at LEG_SPEED toward the pose
                     goal = SIT_Q[n] if self.sit else DEFAULT_Q[n]
                     w = max(-LEG_SPEED, min(LEG_SPEED, 10. * (goal - d.qpos[self.jq[n]])))
                     lim = MOTOR[n].get("sim_lim", MOTOR[n]["lim"])
@@ -406,6 +696,14 @@ class Sim:
             if "head_roll_joint" in self.ja:
                 hr = "head_roll_joint"
                 d.ctrl[self.ja[hr]] = torque(hr, d.qpos[self.jq[hr]], d.qvel[self.jv[hr]], 0.)
+            if self.shove:
+                R = d.xmat[self.base_body].reshape(3, 3)
+                ang = math.atan2(R[1, 0], R[0, 0]) + self.shove[1]
+                d.xfrc_applied[self.base_body, 3:6] = (KNOCK * math.cos(ang), KNOCK * math.sin(ang), 0.)
+                self.shove[0] -= 1
+                if self.shove[0] <= 0 or 1 - 2 * (d.qpos[4] ** 2 + d.qpos[5] ** 2) < KNOCK_TILT:
+                    self.shove = None
+                    d.xfrc_applied[self.base_body] = 0.
             mujoco.mj_step(self.m, d)
         self.last = act
         self.update_rig()
@@ -418,9 +716,27 @@ class Sim:
             self.jump_age += 1
             if self.jump_age >= 120:
                 self.jump_hold = None
-        if not np.all(np.isfinite(d.qpos)) or d.qpos[2] < -1:
-            print("sim diverged; reset", flush=True)
+        if not np.all(np.isfinite(d.qpos)) or d.qpos[2] < -1 or d.warning.number.any():
+            # MuJoCo's own warnings (QACC not finite or huge, contact overflow) are a blow-up under way: reset
+            # before it shows as flying parts
+            print("sim diverged (" + ", ".join(mujoco.mjtWarning(i).name for i in np.flatnonzero(d.warning.number)) + "); reset", flush=True)
+            d.warning.number[:] = 0
             self.reset()
+
+    def pick_net(self, at_rest):
+        """Walking or standing policy, as md_control picks (standing_mode_switch): the standing one once the sticks
+        are at rest and the body has slowed under vel_enter_threshold for enter_delay_s, or, still moving under
+        force_vel_gate, after a delay between force_delay_min_s and force_delay_max_s that grows with the speed;
+        the walking one as soon as a stick moves. The memory is carried across."""
+        sw = self.fw["switch"]
+        if not at_rest:
+            self.net, self.still = self.walk, 0.
+            return
+        self.still += self.m.opt.timestep * DECIMATION
+        v = float(np.hypot(self.d.qvel[0], self.d.qvel[1]))
+        force = sw["force_delay_min_s"] + (sw["force_delay_max_s"] - sw["force_delay_min_s"]) * min(1., v / sw["force_vel_gate"])
+        if (v < sw["vel_enter_threshold"] and self.still >= sw["enter_delay_s"]) or (v < sw["force_vel_gate"] and self.still >= force):
+            self.net = self.stand
 
     def leave_sit(self):
         """Hand back to the policy where Beni is: it stands up from the folded pose with its own motors
@@ -520,7 +836,8 @@ class Video:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True, help="path to an open-beni checkout")
-    ap.add_argument("--policy", help="override policy .onnx")
+    ap.add_argument("--policy", help="policy file (.onnx, or the robot's .mnn) in place of open-beni's or the firmware's walking one")
+    ap.add_argument("--beni-firmware", help="Beni's own firmware, its /md partition extracted (fw/0300/mondo_fs): its policies and joint, motor, head and jump figures")
     ap.add_argument("--port", type=int, default=19007)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick")
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick")
