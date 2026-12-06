@@ -34,8 +34,9 @@ sys.path.insert(0, str(HERE.parent.parent / "tools" / "nav"))
 import cv2
 import numpy as np
 import websockets
-from rgbnav import Perception
+from rgbnav import Perception, DW, DH
 from beni_head import HeadModel
+from twin import TwinPublisher
 
 HFOV_DEG = json.loads((HERE.parent / "mapper" / "camera.json").read_text())["hfov_deg"]
 W, H = 960, 720
@@ -46,10 +47,10 @@ STAND = ((816, 4.0), (801, 3.0), (546, 0.0))   # ch5 and seconds held, as the ap
 SIT = ((554, 1.1), (562, 0.0))
 MIN_POINTS = 8        # floor points needed for a position (FlowYaw asks the same of its fit)
 REFUSED = {"tilt_curious": "body roll", "crouch_shy": "body height"}
-# Beni's balance controller does not move for a throttle or yaw stick under these fractions of full stick
-# (forward, turn), as measured on the robot for beni-daemon (core.rs map_move_stick): a drive or turn command
-# starts there and runs up to DRIVE.
-DEAD = (0.36, 0.30)
+# Beni does not move for a throttle or yaw stick under these fractions of full stick (forward, turn); above them
+# its speed rises with the stick. A drive or turn command starts at that edge and runs up to DRIVE, so a small
+# command is a slow move. The figures are tools/sim/beni_sim.py ROBOT_STICKS (where they come from is noted there).
+DEAD = (0.24, 0.11)
 
 
 def past(u, floor):
@@ -67,13 +68,14 @@ class Eyes:
         self.h = cam_h
         self.x = self.y = self.yaw = 0.0
         self.prev = None       # (gray, floor mask, pitch, roll) of the picture before
+        self.P = None          # the depth model's reading of the latest picture (rgbnav.Perception)
         self.points = 0        # floor points followed into the latest picture
         self.lost = 0          # pictures with too few: no position from them
         self.tilt = None       # (pitch + up, roll + right side down), rad
 
     def see(self, rgb):
         """One picture. Updates the pose; -> True when the camera's tilt is known for it."""
-        P = self.per(rgb)
+        P = self.P = self.per(rgb)
         if P["obst"] is None:
             self.prev, self.tilt = None, None
             return False
@@ -152,6 +154,7 @@ class Robot:
         self.jpeg, self.jpeg_seq = None, 0
         self.jpeg_cv = threading.Condition()
         self.pose = None          # the camera pose that goes with the latest served picture
+        self.twin = TwinPublisher()   # to the twin window, when it is open
 
     # ---- sticks ----
     def sticks(self, dt):
@@ -254,7 +257,7 @@ class Robot:
             if moving:
                 tilted = self.eyes.see(rgb)
             else:                                   # sitting: Beni is disabled and does not move
-                self.eyes.per(rgb)
+                self.eyes.P = self.eyes.per(rgb)
                 self.eyes.prev = None
                 tilted = self.eyes.per.floor.k is not None
                 self.eyes.tilt = (self.eyes.per.pitch, self.eyes.per.roll) if tilted else None
@@ -267,10 +270,33 @@ class Robot:
             with self.jpeg_cv:
                 self.jpeg, self.jpeg_seq = jpeg.tobytes(), self.jpeg_seq + 1
                 self.jpeg_cv.notify_all()
+            self.show(rgb, known, q)
             self.frame_t = time.monotonic()
             n += 1
             if self.frame_t - t0 >= 1.0:
                 self.fps, n, t0 = n / (self.frame_t - t0), 0, self.frame_t
+
+    def show(self, rgb, known, q):
+        """The twin window (tools/sim/launch.sh twin): the picture, the sticks, the pose worked out from the camera
+        and what the depth model sees, in the twin link's frame (x forward, y right, yaw + right)."""
+        e, st = self.eyes, self.status.get("ch") or [1000, 1000, 1000, 31, 32]
+        pitch, roll = e.tilt or (0.0, 0.0)
+        up = self.standing and not self.changing
+        cam = (e.x, -e.y, self.a.cam_h, -e.yaw, pitch, roll) if known else (0.0, 0.0, self.a.cam_h, 0.0, pitch, roll)
+        tilt = max(0, min(62, round(31 + pitch / math.radians(45) * 31)))      # the measured pitch, as beni_view mirrors it
+        self.twin.state([st[0], st[1], st[2], 1984 | tilt, 32, self.ch5], (cam[0], cam[1], cam[3] + (q or 0.0)), cam, HFOV_DEG, "stand" if up else "sit")
+        self.twin.frame(rgb)
+        P = e.P
+        if known and P is not None and P["rho"] is not None:
+            # the depth model's points, put on the floor plan (as tools/nav/run_real.py map_points)
+            us, vs = np.meshgrid(np.linspace(4, DW - 5, 24), np.linspace(DH * 0.3, DH - 5, 18))
+            us, vs = us.ravel().astype(int), vs.ravel().astype(int)
+            rho = P["rho"][vs, us]
+            ok = rho > 1 / 3.0
+            Z = 1 / rho[ok]
+            X, Y = (us[ok] - DW / 2) / e.per.f * Z, (vs[ok] - DH / 2) / e.per.f * Z
+            xyz = np.stack([cam[0] + Z * math.cos(cam[3]) - X * math.sin(cam[3]), cam[1] + Z * math.sin(cam[3]) + X * math.cos(cam[3]), cam[2] - Y], 1)
+            self.twin.points(xyz, cv2.resize(rgb, (DW, DH))[vs[ok], us[ok]])
 
     # ---- what the server reads ----
     def state(self):

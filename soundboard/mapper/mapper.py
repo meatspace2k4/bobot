@@ -53,10 +53,11 @@ class Depth:
     def __init__(self):
         self.dev = "mps" if torch.backends.mps.is_available() else "cpu"
         self.model = DepthAnything3.from_pretrained("depth-anything/DA3METRIC-LARGE").to(self.dev).eval()
+        self.lock = threading.Lock()   # one picture through the model at a time (the map's, or one asked for on /depth)
 
     def points(self, img):
         """PIL image -> (right, down, fwd) camera-frame arrays in metres, shape (h, w)."""
-        with torch.no_grad():
+        with self.lock, torch.no_grad():
             pred = self.model.inference([np.asarray(img.convert("RGB"))], process_res=504)
         d = np.asarray(pred.depth[0], dtype=np.float32)
         h, w = d.shape
@@ -389,6 +390,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers()
         self.wfile.write(b)
 
+    def do_POST(self):
+        """/depth: a JPEG in, the depth model's distance along the camera's forward axis for every pixel out
+        (float16 metres, row by row; X-Shape: rows, columns). bridge/sight.py works the camera's pose out from it."""
+        if urlparse(self.path).path != "/depth" or DEPTH is None: return self.send_error(404)
+        jpeg = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        fwd = DEPTH.points(Image.open(io.BytesIO(jpeg)))[2].astype(np.float16)
+        b = fwd.tobytes()
+        self.send_response(200); self.send_header("Content-Type", "application/octet-stream"); self.send_header("X-Shape", f"{fwd.shape[0]},{fwd.shape[1]}")
+        self.send_header("Content-Length", str(len(b))); self.end_headers()
+        self.wfile.write(b)
+
+
+DEPTH = None
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -399,7 +414,8 @@ def main():
     ap.add_argument("--height", type=float, default=0.25, help="lens height for --image, metres")
     ap.add_argument("--pitch", type=float, default=0.0, help="camera pitch for --image, degrees, + = looking up")
     a = ap.parse_args()
-    depth = Depth()
+    global DEPTH
+    depth = DEPTH = Depth()
 
     if a.image:
         t = time.time()

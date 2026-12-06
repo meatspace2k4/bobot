@@ -61,6 +61,16 @@ ACTIONS = {1: "jump", 2: "flip_forward", 4: "flip_back", 6: "flip_left", 8: "fli
 
 TWIN_W, TWIN_H, TWIN_MARKS = 320, 240, 16
 
+# --robot-sticks: the real Beni's answer to the throttle and yaw sticks, in place of the linear bench scales.
+# Under `dead` (fraction of full stick) it does not move; above, the speed rises by `gain` per unit of stick, and
+# the robot's own filter brings the speed in with time constant `tau`.
+#   forward  beni-daemon core.rs (measured on the robot for it): about 1 cm/s at 0.25 stick, about 20 cm/s at 0.465
+#   turn     the real run of 2026-12-05, by the camera's own pose: 0.06 stick none, 0.18 stick 0.16 rad/s,
+#            0.315 stick 0.48 rad/s
+#   tau      core.rs: the robot's stick filter, alpha 0.025 at 50 Hz
+# Provisional until the stick-step recording on the robot replaces them.
+ROBOT_STICKS = dict(fwd_dead=0.24, fwd_gain=0.88, turn_dead=0.11, turn_gain=2.4, tau=0.8)
+
 
 def room_from_map(wb, plan):
     """A room from a map file (soundboard/mapper/mapper.py --map, made by the real Beni's camera): one box per run
@@ -172,6 +182,72 @@ def build_xml(root_dir: Path, room=None) -> str:
     from viewer_ui import dress_scene
     dress_scene(root)
     return ET.tostring(root, encoding="unicode")
+
+
+def use_scene(a):
+    """--scene FILE: Beni is put in the scene that file's room(xml, plan, seated, clutter) builds."""
+    if not getattr(a, "scene", None):
+        return
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("scene", a.scene)
+    scene = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scene)
+    plain = build_xml
+    globals()["build_xml"] = lambda root_dir, plan=None: scene.room(plain(root_dir), plan, seated=a.seated, clutter=a.clutter)
+
+
+class RobotSticks:
+    """Throttle and yaw sticks (-1..1) -> the speeds the real Beni takes for them (ROBOT_STICKS)."""
+
+    def __init__(self):
+        self.vx = self.wz = 0.
+
+    def step(self, throttle, yaw, period):
+        R = ROBOT_STICKS
+        past = lambda s, dead, gain: math.copysign(max(0., abs(s) - dead) * gain, s)
+        self.vx += (past(throttle, R["fwd_dead"], R["fwd_gain"]) - self.vx) * period / R["tau"]
+        self.wz += (-past(yaw, R["turn_dead"], R["turn_gain"]) - self.wz) * period / R["tau"]
+        return self.vx, self.wz
+
+
+class Truth:
+    """The sim's true state as JSON on a port, for tests: where Beni and its camera are, and what it touches."""
+
+    def __init__(self, sim, port):
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.sim, self.state, self.touched = sim, {}, set()
+        self.base = sim.m.body_rootid[mujoco.mj_name2id(sim.m, mujoco.mjtObj.mjOBJ_BODY, "head")]
+        truth = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *x): pass
+
+            def do_GET(self):
+                b = json.dumps(truth.state).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+        threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever, daemon=True).start()
+
+    def update(self, ch):
+        sim, m, d, base, touching = self.sim, self.sim.m, self.sim.d, self.base, set()
+        for i in range(d.ncon):
+            g1, g2 = d.contact[i].geom1, d.contact[i].geom2
+            r1, r2 = m.body_rootid[m.geom_bodyid[g1]], m.body_rootid[m.geom_bodyid[g2]]
+            if (r1 == base) != (r2 == base):
+                other = g2 if r1 == base else g1
+                name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, other) or mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[other])
+                if name != "floor": touching.add(name)
+        self.touched |= touching
+        w, x, y, z = d.qpos[3:7]
+        R = d.cam_xmat[sim.cam].reshape(3, 3)
+        self.state = dict(body=[float(d.qpos[0]), float(d.qpos[1])], yaw=math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)),
+                          head=float(d.qpos[sim.jq["head_yaw_joint"]]), cam=[float(v) for v in d.cam_xpos[sim.cam]],
+                          cam_yaw=math.atan2(-R[1, 2], -R[0, 2]), cam_pitch=math.asin(max(-1., min(1., -R[2, 2]))),
+                          ch=list(ch), sitting=bool(sim.sit), touching=sorted(touching), touched=sorted(self.touched))
 
 
 def spring(theta):
@@ -443,9 +519,18 @@ def main():
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=25)
     ap.add_argument("--view", action="store_true", help="open the MuJoCo passive viewer (run with mjpython on macOS)")
+    ap.add_argument("--scene", help="python file with room(xml, plan, seated, clutter) -> xml: the scene Beni is put in "
+                    "(soundboard/sim/sim_robot.py: a furnished room with a person)")
+    ap.add_argument("--seated", action="store_true", help="--scene: the person sits on a chair")
+    ap.add_argument("--clutter", action="store_true", help="--scene: things standing and lying about the floor")
+    ap.add_argument("--robot-sticks", action="store_true", help="throttle and yaw sticks act as on the real Beni (ROBOT_STICKS): a dead zone, then a slow run-in")
+    ap.add_argument("--truth-port", type=int, help="serve the sim's true state as JSON on this port (for tests)")
     a = ap.parse_args()
 
+    use_scene(a)
     sim = Sim(a)
+    truth = Truth(sim, a.truth_port) if a.truth_port else None
+    robot = RobotSticks() if a.robot_sticks else None
     if a.hfov:
         sim.m.cam_fovy[sim.cam] = math.degrees(2 * math.atan(math.tan(math.radians(a.hfov) / 2) * a.height / a.width))
     chs = Channels()
@@ -470,6 +555,8 @@ def main():
             ch = [1000, 1000, 1000, 2015, 32, ch[5]]
         n = lambda v: max(-1., min(1., (v - 1000) / 999))
         vx, wz, yaw = n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max, sim.head.step(-n(ch[2]), period)
+        if robot:
+            vx, wz = robot.step(n(ch[0]), n(ch[1]), period)
         code = (ch[4] >> 6) if ch[4] & 32 else 0
         if ch[4] != last_ch4 and code:
             name = ACTIONS.get(code, f"code{code}")
@@ -499,6 +586,8 @@ def main():
             continue
         sim.step(vx, wz, yaw)
         zmax = max(zmax, float(sim.d.qpos[2]))
+        if truth:
+            truth.update(ch)
         if renderer and k % render_every == 0:
             sim.set_tilt((((ch[3] & 0x3F) - 31) / 31) * a.tilt_max)
             renderer.update_scene(sim.d, camera=sim.cam)

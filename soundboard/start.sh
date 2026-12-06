@@ -34,7 +34,11 @@ elif [ "$1" = bench ]; then
   # The bridge path with no robot: the original bench simulator (tools/sim/beni_sim.py) stands in for Beni on UCP,
   # this repo's bridge talks to it as it talks to Beni, and the adapter and server run as in `bridge`.
   HFOV=$(sed -n 's/.*"hfov_deg": *\([0-9.]*\).*/\1/p' mapper/camera.json)
-  "$REPO/.venv-sim/bin/python" -u "$REPO/tools/sim/beni_sim.py" --open-beni "$REPO/third_party/open-beni" --hfov "$HFOV" ${2:+--room "$2"} 2>&1 | sed -l 's/^/[bench] /' &
+  # One simulation, in the twin window (tools/sim/beni_view.py, Bench Beni scene): its Beni stands in for the real
+  # one on this link (the robot's stick dead zone and slow run-in, the furnished room with clutter and a seated
+  # person), and what the stack works out from the camera is drawn over it. Its true state is on :19008 for tests.
+  "$REPO/.venv-sim/bin/mjpython" -u "$REPO/tools/sim/beni_view.py" --open-beni "$REPO/third_party/open-beni" --traces "$REPO/captures/traces" \
+    --start live --bench --hfov "$HFOV" ${2:+--room "$2"} --scene sim/sim_robot.py --seated --clutter --robot-sticks --truth-port 19008 2>&1 | sed -l 's/^/[bench] /' &
   python3 -I -u "$REPO/tools/pi/beni_bridge.py" --robot 127.0.0.1:19007 --port 18781 --ch5 562 2>&1 | sed 's/^/[pi-bridge] /' &
   "$REPO/.venv-sim/bin/python" -u bridge/bridge_robot.py http://127.0.0.1:18781 --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[bridge] /' &
   DEV=1 node src/main.js
@@ -46,6 +50,8 @@ elif [ "$1" = bridge ]; then
   ssh -o BatchMode=yes "$PI" 'cat > /tmp/bb.py' < "$REPO/tools/pi/beni_bridge.py" || { echo "could not copy the bridge to the Pi"; exit 1; }
   ssh -o BatchMode=yes "$PI" 'bash -s' < "$REPO/tools/pi/bb_start_user.sh" 2>&1 | sed 's/^/[pi] /'
   ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -N -L 18781:127.0.0.1:8781 -L 18780:127.0.0.1:8780 "$PI" &
+  # The twin window (Real Beni scene): a sim Beni mirrors the real one, with the picture and what the stack works out.
+  "$REPO/tools/sim/launch.sh" twin 2>&1 | sed 's/^/[twin] /' &
   "$REPO/.venv-sim/bin/python" -u bridge/bridge_robot.py http://127.0.0.1:18781 --keep http://127.0.0.1:18780 --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[bridge] /' &
   DEV=1 node src/main.js
 elif [ "$1" = mock ]; then

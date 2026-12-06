@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Regression on the original bench simulator (./start.sh bench > LOG): stand Beni through the bridge adapter,
-drive it, and compare the pose the adapter works out from the camera with the simulator's true camera position
-(the bench sim's 1 Hz log line).
+"""Regression on the original bench simulator (./start.sh bench): stand Beni through the bridge adapter,
+drive it, and compare the pose the adapter works out from the camera with the simulator's true camera position.
 
-  python3 tests/bench_drive.py LOG      on a freshly started stack (Beni sitting)
+  python3 tests/bench_drive.py      on a freshly started stack (Beni sitting)
 Exit status 1 when, after a leg, the position is off by more than --base metres + --tol of the true path driven so
 far (odometry drifts with distance), or the heading by more than --tol-deg.
 """
-import argparse, json, math, re, sys, time, urllib.request
+import argparse, json, math, sys, time, urllib.request
 
 ap = argparse.ArgumentParser()
-ap.add_argument("log")
 ap.add_argument("--daemon", default="http://127.0.0.1:8767")
+ap.add_argument("--truth", default="http://127.0.0.1:19008", help="the bench simulator's true state")
 ap.add_argument("--base", type=float, default=0.05, help="position error allowed with nothing driven, metres")
 ap.add_argument("--tol", type=float, default=0.10, help="plus this fraction of the true path driven so far (measured on the bench "
                 "floor: 3 to 10 %% of the distance, reading short)")
@@ -29,11 +28,10 @@ def call(path, body=None):
 
 
 def truth():
-    """The simulator's own camera position, heading (body + head, degrees) and posture channel, from its last log line."""
-    line = [l for l in open(a.log, errors="replace").read().splitlines() if l.startswith("[bench] ch0=") and l.endswith(" rad")][-1]
-    cam = re.search(r"cam (\S+) (\S+) (\S+)", line)
-    hdg, head = float(re.search(r"hdg (\S+)", line).group(1)), float(re.search(r"head (\S+) rad", line).group(1))
-    return float(cam.group(1)), float(cam.group(2)), float(cam.group(3)), hdg + math.degrees(head), int(re.search(r"ch5=(\d+)", line).group(1))
+    """The simulator's own camera position, heading (degrees) and posture channel (its --truth-port)."""
+    with urllib.request.urlopen(a.truth, timeout=3) as r:
+        t = json.loads(r.read())
+    return t["cam"][0], t["cam"][1], t["cam"][2], math.degrees(t["cam_yaw"]), t["ch"][5]
 
 
 def odom():

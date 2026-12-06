@@ -50,10 +50,32 @@ AHEAD_OF = {"person": "person", "sofa": "seating", "table": "table", "shelf": "c
 ROOM_NAMES = ("kitchen", "living_room", "bedroom", "bathroom", "dining_room", "office", "hallway")   # src/jev.js ROOMS
 
 
-def room(xml, plan):
+def rug_png():
+    """A patterned rug as a picture file (MuJoCo's built-in textures are a checker, a gradient or flat)."""
+    import tempfile, cv2
+    rng = np.random.default_rng(7)
+    img = np.empty((512, 768, 3), np.uint8)
+    img[:] = (38, 44, 120)
+    for _ in range(260):                      # motifs: small diamonds and bars in a few colours
+        x, y = int(rng.integers(20, 748)), int(rng.integers(20, 492))
+        col = [(200, 190, 170), (30, 30, 60), (60, 110, 170), (40, 90, 60)][int(rng.integers(4))]
+        if rng.random() < 0.5:
+            s = int(rng.integers(5, 14))
+            cv2.fillConvexPoly(img, np.array([[x, y - s], [x + s, y], [x, y + s], [x - s, y]]), col)
+        else:
+            cv2.rectangle(img, (x, y), (x + int(rng.integers(8, 30)), y + 3), col, -1)
+    cv2.rectangle(img, (8, 8), (759, 503), (200, 190, 170), 4)
+    img = cv2.add(img, rng.integers(0, 18, img.shape, dtype=np.uint8))
+    path = os.path.join(tempfile.gettempdir(), "beni_sim_rug.png")
+    cv2.imwrite(path, img)
+    return path
+
+
+def room(xml, plan, seated=False, clutter=False):
     """The bench scene plus a room. With `plan` (a map file the mapper saved from the real Beni's camera): the real
     room, one box per run of occupied map cells, as tall as the map records things (its `top`). Without: an
-    invented room, with walls, a partition that hides the person from the start, furniture, a person."""
+    invented room, with walls, a partition that hides the person from the start, furniture, a person (standing,
+    or `seated` on a chair). `clutter`: a rug, and things standing and lying about the floor."""
     root = ET.fromstring(xml)
     wb = root.find("worldbody")
     root.find('.//material[@name="grid"]').set("reflectance", "0")   # a matt floor: no mirror image of the room in it
@@ -110,21 +132,56 @@ def room(xml, plan):
     box("kitchen_fridge_handle_top", "4.925 -0.85 1.45", ".012 .010 .18", dark)
     box("kitchen_bin", "4.75 -0.55 .30", ".16 .16 .30", ".20 .45 .30 1")
     box("kitchen_bin_lid", "4.75 -0.55 .61", ".17 .17 .012", dark)
+    if clutter:
+        asset = root.find("asset")
+        ET.SubElement(asset, "texture", name="rug", type="2d", file=rug_png())
+        ET.SubElement(asset, "material", name="rug", texture="rug")
+        ET.SubElement(wb, "geom", name="rug", type="box", pos="1.2 0.3 .002", size="1.2 .8 .002", material="rug", contype="0", conaffinity="0")
+        wood, black = ".72 .55 .34 1", ".08 .08 .09 1"
+        # a guitar on a stand
+        box("clutter_guitar_body", "1.7 1.25 .28", ".05 .17 .22", wood)
+        box("clutter_guitar_neck", "1.7 1.25 .82", ".015 .03 .33", ".35 .22 .12 1")
+        box("clutter_guitar_stand", "1.7 1.25 .03", ".16 .16 .03", black)
+        # a floor lamp, a spool used as a table, a cardboard box, shoes, a cable lying across the floor
+        box("clutter_lamp_base", "3.3 1.3 .015", ".14 .14 .015", black)
+        box("clutter_lamp_pole", "3.3 1.3 .75", ".012 .012 .75", black)
+        box("clutter_lamp_shade", "3.3 1.3 1.6", ".16 .16 .12", ".95 .90 .70 1")
+        ET.SubElement(wb, "geom", name="clutter_spool", type="cylinder", pos="3.7 -0.7 .33", size=".28 .33", rgba=".62 .50 .36 1")
+        box("clutter_box", "0.7 1.4 .16", ".20 .15 .16", ".70 .58 .40 1")
+        box("clutter_shoe0", "1.0 -0.9 .04", ".13 .05 .04", ".85 .85 .82 1")
+        box("clutter_shoe1", "1.12 -1.05 .04", ".13 .05 .04", ".85 .85 .82 1")
+        box("clutter_cable", "0.4 0.75 .008", ".5 .008 .008", black)
     p = ET.SubElement(wb, "body", name="person", pos=f"{PERSON[0]} {PERSON[1]} 0")
     part = lambda **kw: ET.SubElement(p, "geom", **kw)
-    for s in (-1, 1):
-        part(type="capsule", fromto=f"0 {s * .09} .08 0 {s * .09} .85", size=".07", rgba=".20 .24 .38 1")
-        part(type="capsule", fromto=f"0 {s * .22} .85 0 {s * .20} 1.38", size=".045", rgba=".75 .28 .25 1")
-        part(type="box", pos=f".04 {s * .09} .04", size=".12 .05 .04", rgba=".15 .15 .15 1")
-    part(type="capsule", fromto="0 0 .92 0 0 1.38", size=".15", rgba=".78 .30 .27 1")
-    part(type="sphere", pos="0 0 1.58", size=".11", rgba=".86 .68 .56 1")
+    if seated:
+        # on a chair, facing -x: thighs level, lower legs down in front, the body upright against the chair back
+        for s in (-1, 1):
+            part(type="capsule", fromto=f"-.38 {s * .09} .08 -.38 {s * .09} .46", size=".06", rgba=".20 .24 .38 1")
+            part(type="capsule", fromto=f"-.38 {s * .09} .50 .02 {s * .09} .50", size=".07", rgba=".20 .24 .38 1")
+            part(type="capsule", fromto=f"0 {s * .22} .62 -.22 {s * .20} .60", size=".045", rgba=".75 .28 .25 1")
+            part(type="box", pos=f"-.44 {s * .09} .04", size=".12 .05 .04", rgba=".15 .15 .15 1")
+        part(type="capsule", fromto="0 0 .62 0 0 1.00", size=".15", rgba=".78 .30 .27 1")
+        part(type="sphere", pos="0 0 1.21", size=".11", rgba=".86 .68 .56 1")
+        chair = ".30 .22 .16 1"
+        part(name="chair_seat", type="box", pos=".02 0 .40", size=".22 .22 .02", rgba=chair)
+        part(name="chair_back", type="box", pos=".22 0 .72", size=".02 .22 .32", rgba=chair)
+        for i, (dx, dy) in enumerate(((-.18, -.2), (-.18, .2), (.22, -.2), (.22, .2))):
+            part(name=f"chair_leg{i}", type="box", pos=f"{.02 + dx} {dy} .19", size=".02 .02 .19", rgba=chair)
+    else:
+        for s in (-1, 1):
+            part(type="capsule", fromto=f"0 {s * .09} .08 0 {s * .09} .85", size=".07", rgba=".20 .24 .38 1")
+            part(type="capsule", fromto=f"0 {s * .22} .85 0 {s * .20} 1.38", size=".045", rgba=".75 .28 .25 1")
+            part(type="box", pos=f".04 {s * .09} .04", size=".12 .05 .04", rgba=".15 .15 .15 1")
+        part(type="capsule", fromto="0 0 .92 0 0 1.38", size=".15", rgba=".78 .30 .27 1")
+        part(type="sphere", pos="0 0 1.58", size=".11", rgba=".86 .68 .56 1")
     return ET.tostring(root, encoding="unicode")
 
 
 class Robot:
     def __init__(self, a):
         build = beni_sim.build_xml
-        beni_sim.build_xml = lambda root_dir, plan=None: room(build(root_dir), a.room)
+        beni_sim.build_xml = lambda root_dir, plan=None: room(build(root_dir), a.room, seated=a.seated, clutter=a.clutter)
+        self.person_h = 1.33 if a.seated else PERSON_SIZE[2]   # the top of the person's head
         self.sim = Sim(a)
         self.a = a
         m = self.sim.m
@@ -203,10 +260,10 @@ class Robot:
             return None   # the real room's map has no person in it
         pos, right, up, fwd = self.camera()
         px, py = PERSON
-        seen = any(self.ray(pos, (px, py, z), self.head_body)[0] == self.person_body for z in (0.3, 1.0, 1.55))
+        seen = any(self.ray(pos, (px, py, z), self.head_body)[0] == self.person_body for z in (0.3, 0.6 * self.person_h, 0.92 * self.person_h))
         if not seen:
             return None
-        hw, hd, hh = PERSON_SIZE
+        hw, hd, hh = PERSON_SIZE[0], PERSON_SIZE[1], self.person_h
         f = 0.5 / math.tan(HFOV / 2)
         xs, ys = [], []
         for cx in (-hd, hd):
@@ -492,6 +549,8 @@ def main():
     ap.add_argument("--port", type=int, default=8767)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick (the bench sim's scale)")
     ap.add_argument("--wz-max", type=float, default=1.8, help="rad/s at full stick (the bench sim's scale)")
+    ap.add_argument("--seated", action="store_true", help="the person sits on a chair")
+    ap.add_argument("--clutter", action="store_true", help="a rug, and things standing and lying about the floor")
     a = ap.parse_args()
     robot = Robot(a)
     robot.start_video()

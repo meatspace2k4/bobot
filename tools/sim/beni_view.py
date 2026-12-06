@@ -17,7 +17,7 @@ import mujoco
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from beni_sim import Sim, DT, DECIMATION
+from beni_sim import Sim, DT, DECIMATION, use_scene
 from twin_view import TwinSource
 
 STEP = DT * DECIMATION
@@ -407,11 +407,16 @@ class FollowCamera:
         c.azimuth = self.set_az = self.h + self.offset
 
 
-def twin_scenes(m):
-    """Live collection: watch the real Beni, or drive it with the arrow keys (one link, one keyboard)."""
+def twin_scenes(sim, a):
+    """Live collection: watch the real Beni, or drive it with the arrow keys (one link, one keyboard). With
+    --bench, first: this sim's own Beni as the robot behind UCP, with the stack's estimate drawn over it."""
     from twin import TwinServer
-    srv, kb = TwinServer(), KeyboardSource()
-    return [TwinSource(m, STEP, kb, server=srv), TwinSource(m, STEP, kb, server=srv, drive=True)]
+    m, srv, kb = sim.m, TwinServer(), KeyboardSource()
+    bench = []
+    if a.bench:
+        from bench_view import BenchSource
+        bench = [BenchSource(sim, STEP, a, srv)]
+    return bench + [TwinSource(m, STEP, kb, server=srv), TwinSource(m, STEP, kb, server=srv, drive=True)]
 
 
 def run(a, ui):
@@ -419,11 +424,14 @@ def run(a, ui):
     ui=False: the debugger view, MuJoCo's stock viewer with its panels.
     Run under mjpython on macOS. F6 / F7 previous / next scene, F8 / F9 previous / next collection."""
     from mujoco import viewer as mjviewer
+    use_scene(a)
     sim = Sim(a)
     m, d = sim.m, sim.d
+    if a.hfov:
+        m.cam_fovy[sim.cam] = math.degrees(2 * math.atan(math.tan(math.radians(a.hfov) / 2) * a.height / a.width))
     boxes, box_geoms = find_boxes(m)
     cols = [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
-                                                                                ("live", twin_scenes(m)),
+                                                                                ("live", twin_scenes(sim, a)),
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
     st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False)
     overlay = Overlay(sim) if ui else None
@@ -519,7 +527,7 @@ def run(a, ui):
                 if len(ch) > 5 and ch[5] != last_ch5 and ch[5] in (554, 816):
                     sim.head.q = 0.0      # the real robot's posture command (sit 554 / stand 816) centres its head
                 last_ch5 = ch[5] if len(ch) > 5 else last_ch5
-                vx, wz = n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max
+                vx, wz = src.speeds(ch, n, a) if hasattr(src, "speeds") else (n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max)
                 sim.step(vx, wz, sim.head.step(-n(ch[2]), STEP))
         if isinstance(src, TwinSource):
             src.draw(v, m, d)
@@ -552,6 +560,19 @@ def main():
     ap.add_argument("--dev", action="store_true", help="debugger view: MuJoCo's stock viewer and panels (default: normal view)")
     ap.add_argument("--start", default="manual", help="collection to open on (manual, live, scripted, ...)")
     ap.add_argument("--camera", help="open looking through this model camera (e.g. head_cam)")
+    ap.add_argument("--bench", action="store_true", help="the live collection opens on Bench Beni: this sim's Beni is the robot behind UCP (bench_view.py)")
+    ap.add_argument("--ucp-port", type=int, default=19007)
+    ap.add_argument("--scene", help="python file with room(xml, plan, seated, clutter) -> xml: the scene Beni is put in")
+    ap.add_argument("--seated", action="store_true", help="--scene: the person sits on a chair")
+    ap.add_argument("--clutter", action="store_true", help="--scene: things standing and lying about the floor")
+    ap.add_argument("--room", help="map file from soundboard/mapper/mapper.py --map: the room is built from it")
+    ap.add_argument("--robot-sticks", action="store_true", help="--bench: throttle and yaw sticks act as on the real Beni (beni_sim.ROBOT_STICKS)")
+    ap.add_argument("--truth-port", type=int, help="--bench: serve the sim's true state as JSON on this port (for tests)")
+    ap.add_argument("--hfov", type=float, help="head camera's horizontal field of view, degrees (default: the model's 80)")
+    ap.add_argument("--encoder", choices=["vt", "x265"], default="vt")
+    ap.add_argument("--width", type=int, default=960)
+    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--fps", type=int, default=25)
     a = ap.parse_args()
     run(a, ui=not a.dev)
 
