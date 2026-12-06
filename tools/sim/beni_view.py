@@ -253,7 +253,7 @@ def show_boxes(m, geoms, on):
 
 
 # GLFW key codes; F1-F5 and most letters belong to MuJoCo's own viewer.
-KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12, KEY_X, KEY_K, KEY_ESC = 295, 296, 297, 298, 299, 301, 88, 75, 256
+KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 295, 296, 297, 298, 299, 301
 
 
 class Overlay:
@@ -419,43 +419,66 @@ def run(a, ui):
     cols = [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
                                                                                 ("live", twin_scenes(sim, a)),
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
-    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False, undo=[])
+    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False)
     overlay = Overlay(sim) if ui else None
 
-    # Letter shortcuts are chords, as in VS Code: Cmd+K, then the letter. A letter on its own does nothing: MuJoCo's
-    # viewer has already flipped its display flag for it by the time this is called, and it is flipped back.
-    import Quartz
-    cmd = lambda: any(Quartz.CGEventSourceKeyState(Quartz.kCGEventSourceStateCombinedSessionState, c) for c in (0x37, 0x36))
-    letters = {ord(s[2]): i for i, s in enumerate(mujoco.mjVISSTRING) if len(s[2]) == 1 and s[2].isalpha()}
-    chord = dict(armed=False)
+    def posture():                       # sit / stand
+        names = [c[0] for c in cols]
+        if cols[st["col"]][0] != "posture":
+            st["col"], st["cur"] = names.index("posture"), 0
+        else:
+            st["cur"] = 1 - st["cur"]
+        st["pending"] = True
+
+    # Letter shortcuts are chords, as in VS Code: Cmd+K, then the letter. The keys are taken from the application's
+    # event queue before the viewer's window gets them, so the viewer acts only on a letter that completes a chord:
+    #   Cmd+K          waits for a letter (the viewer never sees it)
+    #   then Esc       stops waiting (the viewer never sees it)
+    #   then a letter  X sits / stands; any other letter goes to the viewer as that letter alone
+    #   a letter with no Cmd+K before it does nothing
+    chord = dict(armed=False, passed=set())
+
+    def chord_key(ev):
+        import AppKit
+        held = ev.modifierFlags() & (AppKit.NSEventModifierFlagCommand | AppKit.NSEventModifierFlagControl | AppKit.NSEventModifierFlagOption)
+        c = (ev.charactersIgnoringModifiers() or "").lower()
+        letter = len(c) == 1 and "a" <= c <= "z"
+        if ev.type() == AppKit.NSEventTypeKeyUp:     # the viewer gets the release of a press it got, and no other letter's
+            if not letter:
+                return ev
+            passed = ev.keyCode() in chord["passed"]
+            chord["passed"].discard(ev.keyCode())
+            return ev if passed else None
+        if letter and ev.isARepeat():
+            return None
+        if letter and c == "k" and held == AppKit.NSEventModifierFlagCommand:
+            chord["armed"] = True
+            return None
+        if chord["armed"] and ev.keyCode() == 53:    # Esc
+            chord["armed"] = False
+            return None
+        if not letter:
+            return ev
+        armed, chord["armed"] = chord["armed"], False
+        if not armed or held:
+            return None
+        if c == "x":
+            posture()
+            return None
+        chord["passed"].add(ev.keyCode())            # the viewer gets this one press
+        return ev
+
+    def take_keys():
+        import AppKit
+        st["monitor"] = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+            AppKit.NSEventMaskKeyDown | AppKit.NSEventMaskKeyUp, chord_key)
 
     def key(k):
-        if k == KEY_K and cmd():
-            chord["armed"] = True
-            return
-        if k == KEY_ESC:                 # Esc: stop waiting for the letter
-            chord["armed"] = False
-            return
-        if 65 <= k <= 90:
-            armed, chord["armed"] = chord["armed"], False
-            if not armed:
-                if k in letters:
-                    st["undo"].append(letters[k])      # flipped back in the loop, where the viewer is at hand
-                return
         n = len(cols[st["col"]][1])
         if k == KEY_F6:
             st["cur"] = (st["cur"] - 1) % n
         elif k == KEY_F7:
             st["cur"] = (st["cur"] + 1) % n
-        elif k == KEY_X:                 # X: sit / stand (MuJoCo's own X, texture toggle, is cancelled here)
-            st["undo"].append(int(mujoco.mjtVisFlag.mjVIS_TEXTURE))
-            names = [c[0] for c in cols]
-            if cols[st["col"]][0] != "posture":
-                st["col"], st["cur"] = names.index("posture"), 0
-            else:
-                st["cur"] = 1 - st["cur"]
-            st["pending"] = True
-            return
         elif k == KEY_F10:
             st["toggle_head"] = True
             return
@@ -470,6 +493,8 @@ def run(a, ui):
         st["pending"] = True
 
     v = mjviewer.launch_passive(m, d, key_callback=key, show_left_ui=not ui, show_right_ui=not ui)
+    import AppKit
+    AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(take_keys)     # event monitors belong to the main thread
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
     follow = FollowCamera(v, m, base, d, distance=1.2 if ui else 1.1, elevation=-20. if ui else -18.,
@@ -482,10 +507,6 @@ def run(a, ui):
     acc, last, label_next = 0., time.monotonic(), 0.
     while v.is_running():
         now = time.monotonic()
-        while st["undo"]:
-            f = st["undo"].pop()
-            with v.lock():
-                v.opt.flags[f] = 1 - v.opt.flags[f]
         if st["toggle_head"]:
             st["toggle_head"] = False
             with v.lock():
