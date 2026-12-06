@@ -245,6 +245,12 @@ setInterval(() => {
     nav: nav.summary(),
     pose: beni.pose,
     camYaw: beni.camPose?.yaw ?? null,
+    // what the robot sees and is being told, for the page: sticks asked, head and camera angles, where the pose
+    // comes from and how well it holds, and the spot the search is going to and the space it means to look at
+    see: {
+      sticks: beni.sent, headDeg: beni.digest.gimbal_01deg != null ? beni.digest.gimbal_01deg / 10 : null, tilt: beni.camTilt,
+      lensM: beni.lensHeight, link: beni.snap?.bridge ?? null, spot: finder.doing?.point ?? null, look: finder.doing?.look ?? null,
+    },
     hfovDeg: CAMERA.hfovDeg,
     trail: nav.trail.filter((_, i, a) => i % 3 === 0 || i === a.length - 1),
     people: people(),

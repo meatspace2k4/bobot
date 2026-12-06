@@ -212,7 +212,8 @@ export class Jev {
     const r = this.fresh;
     return {
       status: this.status,
-      reads: r ? { path: r.path, left: r.left, right: r.right, thing: r.thing, person: r.person, what: r.what, whatP: r.whatP, room: r.room, roomP: r.roomP, roomFits: r.roomFits, ms: r.ms } : null,
+      reads: r ? { path: r.path, left: r.left, right: r.right, thing: r.thing, person: r.person, what: r.what, whatP: r.whatP, room: r.room, roomP: r.roomP, roomFits: r.roomFits, ms: r.ms,
+        personBox: r.personBox, roomBox: r.roomBox, goalBox: r.goalBox, goal: r.goal ?? null, atGoal: r.atGoal } : null,
       places: [...this.places].map(([name, p]) => ({ name, x: p.x, y: p.y })),
     };
   }

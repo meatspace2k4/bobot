@@ -90,6 +90,26 @@ function reads(s) {
   );
 }
 
+// What Beni is being told and where it believes it is: the sticks asked of it, the head and camera angles, the
+// pose, and (on the Pi bridge) how the camera-worked pose is holding.
+function sees(s) {
+  const v = s.see, deg = (r) => `${(r * 180 / Math.PI).toFixed(1)}°`, row = (k, t, warn) => [el('dt', null, k), el('dd', warn ? 'warn' : null, t)];
+  const st = v.sticks, l = v.link;
+  const rows = [
+    ...row('Sticks asked', st ? `forward ${st.forward.toFixed(2)} · turn ${st.turn.toFixed(2)} · head ${st.head.toFixed(2)} · tilt ${st.pitch.toFixed(2)}` : 'none yet'),
+    ...row('Head', v.headDeg != null ? `${v.headDeg.toFixed(1)}° ${v.headDeg > 0.5 ? 'right' : v.headDeg < -0.5 ? 'left' : 'centred'}` : 'not known until Beni stands', v.headDeg == null),
+    ...row('Camera', v.tilt ? `${deg(v.tilt.pitch)} ${v.tilt.pitch >= 0 ? 'up' : 'down'} · roll ${deg(v.tilt.roll)} · lens ${Math.round(v.lensM * 100)} cm up` : 'tilt not known', !v.tilt),
+    ...row('Position', s.pose ? `${s.pose.x.toFixed(2)} m ahead · ${s.pose.y.toFixed(2)} m left · facing ${deg(s.pose.yaw)}` : 'none', !s.pose),
+  ];
+  if (l) {
+    rows.push(...row('Pose from the camera', `${l.points} points followed · ${l.keys} depth pictures · ${l.lost} pictures with no pose`, !s.pose && s.robot.standing));
+    rows.push(...row('Pictures', `${l.fps} a second${l.depth_error ? ' · depth model: ' + l.depth_error : ''}`, !!l.depth_error));
+  }
+  if (v.spot) rows.push(...row('Search', `going to ${v.spot.x.toFixed(2)}, ${v.spot.y.toFixed(2)} to look at ${v.look.x.toFixed(2)}, ${v.look.y.toFixed(2)}`));
+  $('sees').replaceChildren(...rows);
+  $('posenote').textContent = l ? 'position from the camera' : 'position from wheels + IMU';
+}
+
 function render(s) {
   const r = s.robot;
   const bits = [r.connected ? (r.mock ? 'Mock robot' : 'Beni') : 'Beni offline'];
@@ -120,11 +140,25 @@ function render(s) {
   $('find').textContent = f.phase !== 'idle' && f.goal !== 'a person' ? 'Stop the errand' : FIND[f.phase] ?? f.phase;
   $('go').disabled = !r.connected || !s.brain;
   reads(s);
+  sees(s);
   $('live').classList.toggle('on', s.audioToRobot);
-  $('mapnote').textContent = s.mapper ? 'position from wheels + IMU, floor from depth' : 'position from wheels + IMU';
+  const from = s.see.link ? 'position from the camera' : 'position from wheels + IMU';
+  $('mapnote').textContent = s.mapper ? `${from}, floor from depth` : from;
 
   const ov = $('overlay');
   ov.replaceChildren();
+  // Jev's boxes on the picture it answered about: the person, what shows the room, the place being looked for
+  const jr = s.jev.reads;
+  const jbox = (b, cls, label) => {
+    if (!b) return;
+    ov.append(svg('rect', { x: b.left, y: b.top, width: b.right - b.left, height: b.bottom - b.top, rx: 0.01, class: cls }));
+    const t = svg('text', { x: b.left + 0.008, y: b.top + 0.035, class: cls }); t.textContent = label; ov.append(t);
+  };
+  if (jr) {
+    if (jr.person > 0.7) jbox(jr.personBox, 'jev person', `person ${Math.round(jr.person * 100)}%`);
+    if (jr.roomFits > 0.7) jbox(jr.roomBox, 'jev room', jr.room.replace('_', ' '));
+    if (jr.goal && jr.atGoal > 0.7) jbox(jr.goalBox, 'jev goal', jr.goal);
+  }
   for (const t of s.targets ?? []) {
     ov.append(svg('rect', { x: t.x - t.w / 2, y: t.y - t.h / 2, width: t.w, height: t.h, rx: 0.01, ...(t.tracked ? { class: 'tracked' } : {}) }));
   }
@@ -239,6 +273,12 @@ function drawMap(s) {
     g.stroke(); g.setLineDash([]);
     const [x, y] = px(s.nav.goal);
     g.fillStyle = '#37c98b'; g.beginPath(); g.arc(x, y, 8, 0, 7); g.fill();
+  }
+  if (s.see.spot) { // the search: the spot it is going to, and the space it means to look at from there
+    const [x, y] = px(s.see.spot), [lx, ly] = px(s.see.look);
+    g.strokeStyle = '#f2b53f'; g.lineWidth = 2; g.setLineDash([4, 5]); g.beginPath(); g.moveTo(x, y); g.lineTo(lx, ly); g.stroke(); g.setLineDash([]);
+    g.beginPath(); g.arc(x, y, 7, 0, 7); g.stroke();
+    g.beginPath(); g.moveTo(lx - 7, ly - 7); g.lineTo(lx + 7, ly + 7); g.moveTo(lx + 7, ly - 7); g.lineTo(lx - 7, ly + 7); g.stroke();
   }
   for (const p of s.jev?.places ?? []) { // rooms Jev has recognised, at the spot Beni saw them from
     const [x, y] = px(p);

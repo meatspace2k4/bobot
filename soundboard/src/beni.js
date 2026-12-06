@@ -24,6 +24,7 @@ export class Beni {
     this.sending = false;
     this.lastAudio = 0;
     this.driving = false;
+    this.sent = { forward: 0, turn: 0, head: 0, pitch: 0 };
     this.audioStats = { sent: 0, dropped: 0, failed: 0 };
   }
 
@@ -218,6 +219,7 @@ export class Beni {
   // pitch (+ = camera up): a held camera angle, -1..1; it returns to level when the intents stop.
   drive(forward, turn, head = 0, pitch = 0) {
     const moving = forward !== 0 || turn !== 0 || head !== 0 || pitch !== 0;
+    this.sent = { forward, turn, head, pitch }; // what was last asked of Beni, for the page
     if (!moving && !this.driving) return;
     this.driving = moving;
     if (!this.connected) return;

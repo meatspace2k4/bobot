@@ -41,9 +41,16 @@ button.danger { background: var(--danger); border-color: var(--danger); font-wei
 #say { display: flex; gap: 8px; padding: 8px; }
 #say input { flex: 1; min-width: 0; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
 #say input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-#reads { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
-#reads dt { color: var(--dim); }
-#reads .warn { color: var(--warn); }
+#reads, #sees { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; margin: 0; }
+#reads dt, #sees dt { color: var(--dim); }
+#sees dd { margin: 0; }
+#reads .warn, #sees .warn { color: var(--warn); }
+#overlay rect.jev { fill: none; stroke: #f2b53f; stroke-dasharray: 6 4; }
+#overlay rect.jev.room { stroke: #b48cf2; }
+#overlay rect.jev.goal { stroke: #37c98b; }
+#overlay text.jev { font-size: .032px; fill: #f2b53f; paint-order: stroke; stroke: rgba(0, 0, 0, .7); stroke-width: .006px; }
+#overlay text.jev.room { fill: #b48cf2; }
+#overlay text.jev.goal { fill: #37c98b; }
 #reads .off { grid-column: 1 / -1; color: var(--dim); }
 
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
