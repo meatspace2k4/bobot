@@ -33,6 +33,7 @@ class BenchSource(TwinSource):
         self.truth = Truth(sim, a.truth_port) if a.truth_port else None
         self.fovy = float(sim.m.cam_fovy[sim.cam])
         self.next_frame = 0.0
+        self.picture = None
 
     # ---- source interface
     def start(self, sim):
@@ -87,4 +88,5 @@ class BenchSource(TwinSource):
                 self.renderer.update_scene(d, camera=self.cam)
                 rgb = self.renderer.render()
         if rgb is not None:
+            self.picture = rgb.copy()     # the window's camera picture is this one: the camera is rendered once
             self.video.frame(rgb)

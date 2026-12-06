@@ -162,6 +162,15 @@ class Twin(unittest.TestCase):
             ch, body, cam, hfov, got = self.told(ch5, None, None)
             self.assertEqual(got, posture); self.assertEqual(ch[5], ch5); self.assertEqual(ch[:3], [1200, 900, 1000])
 
+    def test_the_bridges_first_status_has_two_channels(self):
+        r = br.Robot.__new__(br.Robot)
+        r.lock, r.status, r.ch5, r.head, r.pose, r.tilt = __import__("threading").Lock(), {"ch": [1000, 1000]}, 562, br.HeadModel(None), None, None
+        r.a = argparse.Namespace(cam_h=H)
+        got = []
+        r.twin = argparse.Namespace(state=lambda *a: got.append(a))
+        r.tell()
+        self.assertEqual(got[0][0], [1000, 1000, 1000, 1984 | 31, 32, 562])
+
     def test_pose_in_the_twins_frame(self):
         # body 1 m ahead, 0.5 m to the left, turned 30 degrees left; head turned 10 degrees left of the body
         ch, body, cam, hfov, _ = self.told(546, {"x": 1.0, "y": 0.5, "yaw": math.radians(30)}, (math.radians(5), 0.0), q=math.radians(10))

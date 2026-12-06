@@ -126,7 +126,7 @@ class Robot:
         """The twin window: the channels the bridge is sending, ch5, the posture and the camera's pose, in the twin
         link's frame (x forward, y right, yaw + right). Sent at stick rate, so the sim Beni gets what the real one
         gets when it gets it (the stand's 816 -> 801 -> 546 included)."""
-        st = self.status.get("ch") or [1000, 1000, 1000, 31, 32]
+        st = (list(self.status.get("ch") or []) + [1000, 1000, 1000])[:3]     # throttle, yaw, head; neutral where not yet reported
         with self.lock:
             ch5, q, pose, tilt = self.ch5, self.head.q, self.pose, self.tilt
         pitch, roll = tilt or (0.0, 0.0)

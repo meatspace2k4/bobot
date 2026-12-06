@@ -19,6 +19,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from beni_sim import Sim, DT, DECIMATION, use_scene
 from twin_view import TwinSource
+import hud
 
 STEP = DT * DECIMATION
 NEUTRAL = [1000, 1000, 1000, 2015, 32, 546]
@@ -252,7 +253,7 @@ def show_boxes(m, geoms, on):
 
 
 # GLFW key codes; F1-F5 and most letters belong to MuJoCo's own viewer.
-KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12, KEY_X = 295, 296, 297, 298, 299, 301, 88
+KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12, KEY_X, KEY_K, KEY_ESC = 295, 296, 297, 298, 299, 301, 88, 75, 256
 
 
 class Overlay:
@@ -268,21 +269,10 @@ class Overlay:
         self.yaw = collections.deque(maxlen=STRIP)
         self.next_ui = 0.
         self.last_action, self.last_action_t = None, -1e9
-        f = self.fig = mujoco.MjvFigure()
-        f.title = "history  (seconds ago, newest at right)"
-        f.flg_legend = 1
-        f.gridsize = [6, 5]
-        f.range[0] = [-10, 0]
-        f.range[1] = [-3, 3]
-        f.xformat = "%.0f"
-        f.linename[0] = "speed m/s"
-        f.linename[1] = "yaw rate rad/s"
-        f.linergb[0] = [.35, .85, .45]
-        f.linergb[1] = [.95, .65, .25]
-        f.linewidth = 2
-        f.figurergba = [.05, .06, .08, .85]
-        f.panergba = [.10, .12, .15, .85]
-        f.legendrgba = [.05, .06, .08, .6]
+        self.seen = self.cam = None
+        self.glass = hud.Glass()
+        import AppKit
+        self.dots = AppKit.NSScreen.mainScreen().backingScaleFactor()
 
     def reset(self):
         self.speed.clear(); self.yaw.clear()
@@ -309,41 +299,37 @@ class Overlay:
         self.yaw.append(d.qvel[5])
         if tilt_pitch is not None:  # the live twin sets the head camera itself (measured pitch and roll)
             sim.set_tilt(tilt_pitch)
-        self.inset.update_scene(d, camera=sim.cam)
-        img = self.inset.render().copy()
+        seen = getattr(src, "picture", None)
+        if seen is None:            # a scene that does not render the head camera itself
+            self.inset.update_scene(d, camera=sim.cam)
+            seen = self.inset.render()
+        if seen is not self.seen:   # (the bench renders the head camera once, for the video; that picture is shown)
+            self.seen, self.cam = seen, hud.Picture(seen, self.INSET_W / 2, self.INSET_H / 2)
         act = self.last_action if self.last_action and now - self.last_action_t < 2 else ""
-        left = "\n".join([f"{cols[col][0]}  /  {src.name}", "", "throttle  ch0", "yaw       ch1", "head pan  ch2",
-                          "head tilt ch3", "action    ch4", "mode      ch5", "", "cmd vx", "cmd wz", "", "speed",
-                          "yaw rate", "heading", "height", "head yaw"])
-        right = "\n".join(["", "", f"{ch[0]:4d}", f"{ch[1]:4d}", f"{ch[2]:4d}", f"{ch[3] & 0x3F:4d}",
-                           f"{ch[4]:4d}  {act}", f"{ch[5]:4d}", "", f"{vx:+.2f} m/s", f"{wz:+.2f} rad/s", "",
-                           f"{spd:+.2f} m/s", f"{d.qvel[5]:+.2f} rad/s", f"{math.degrees(hdg):+5.0f} deg",
-                           f"{d.qpos[2]:.3f} m",
-                           "unknown (waiting for centre)" if sim.head.q is None
-                           else f"{math.degrees(d.qpos[sim.jq['head_yaw_joint']]):+5.0f} deg"])
-        tabs_c = "   ".join(f"[{n}]" if i == col else n for i, (n, _) in enumerate(cols))
-        scenes = cols[col][1]
-        tabs_s = "   ".join(f"[{x.name}]" if i == cur else x.name for i, x in enumerate(scenes))
-        v.set_texts([
-            (mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT, left, right),
-            (mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_TOPRIGHT,
-             "F8/F9 collection\nF6/F7 scene", "Tab / Shift+Tab panels"),
-            (mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMLEFT,
-             f"collections   {tabs_c}\nscenes        {tabs_s}", ""),
-            # scene status on its own line, so a long status never widens the HUD table
-            (mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_TOP, src.status(), ""),
-        ])
-        vp = v.viewport
-        if vp is not None and vp.width > self.INSET_W + 24:
-            v.set_images([(mujoco.MjrRect(vp.left + vp.width - self.INSET_W - 12, vp.bottom + 60,
-                                          self.INSET_W, self.INSET_H), img)])
-            f = self.fig
-            for li, series in enumerate((self.speed, self.yaw)):
-                k = len(series)
-                f.linepnt[li] = k
-                f.linedata[li][0:2 * k:2] = (np.arange(k) - k + 1) / 30
-                f.linedata[li][1:2 * k:2] = np.asarray(series)
-            v.set_figures([(mujoco.MjrRect(vp.left + 12, vp.bottom + 60, vp.width // 3, vp.height // 4), f)])
+        k = self.dots
+        card = hud.table(src.name, cols[col][0], [
+            [("throttle", "ch0", f"{ch[0]}"), ("yaw", "ch1", f"{ch[1]}"), ("head pan", "ch2", f"{ch[2]}"),
+             ("head tilt", "ch3", f"{ch[3] & 0x3F}"), ("action", "ch4", f"{ch[4]}  {act}".strip()), ("mode", "ch5", f"{ch[5]}")],
+            [("cmd speed", "", f"{vx:+.2f} m/s"), ("cmd turn", "", f"{wz:+.2f} rad/s")],
+            [("speed", "", f"{spd:+.2f} m/s"), ("yaw rate", "", f"{d.qvel[5]:+.2f} rad/s"),
+             ("heading", "", f"{math.degrees(hdg):+.0f}°"), ("height", "", f"{d.qpos[2]:.3f} m"),
+             ("head yaw", "", "waiting for centre" if sim.head.q is None
+              else f"{math.degrees(d.qpos[sim.jq['head_yaw_joint']]):+.0f}°")]], k)
+        note = hud.note(src.status(), k)
+        tabs = hud.tabs([("F8 F9", "collection", [n for n, _ in cols], col),
+                         ("F6 F7", "scene", [x.name for x in cols[col][1]], cur)], k)
+        near = lambda xs: [round(x, 2) + 0. for x in xs]      # to less than a dot of the chart, so a still Beni draws once
+        chart = hud.chart([("speed", "m/s", near(self.speed), hud.GREEN), ("yaw rate", "rad/s", near(self.yaw), hud.AMBER)], STRIP / 30, 3., k)
+        edge = 8
+        low = edge + tabs.h + edge          # the chart and the camera picture sit above the tabs
+        # state card top left, status top middle, tabs along the bottom, chart bottom left, head camera bottom right
+        self.glass.show({
+            "card": (card, lambda W, H, w, h: (edge, H - h - edge)),
+            "note": (note, lambda W, H, w, h: ((W - w) / 2, H - h - edge)),
+            "tabs": (tabs, lambda W, H, w, h: (edge, edge)),
+            "chart": (chart, lambda W, H, w, h: (edge, low)),
+            "camera": (self.cam, lambda W, H, w, h: (W - w - edge, low)),
+        })
 
 
 class FollowCamera:
@@ -433,17 +419,36 @@ def run(a, ui):
     cols = [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
                                                                                 ("live", twin_scenes(sim, a)),
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
-    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False)
+    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False, undo=[])
     overlay = Overlay(sim) if ui else None
 
+    # Letter shortcuts are chords, as in VS Code: Cmd+K, then the letter. A letter on its own does nothing: MuJoCo's
+    # viewer has already flipped its display flag for it by the time this is called, and it is flipped back.
+    import Quartz
+    cmd = lambda: any(Quartz.CGEventSourceKeyState(Quartz.kCGEventSourceStateCombinedSessionState, c) for c in (0x37, 0x36))
+    letters = {ord(s[2]): i for i, s in enumerate(mujoco.mjVISSTRING) if len(s[2]) == 1 and s[2].isalpha()}
+    chord = dict(armed=False)
+
     def key(k):
+        if k == KEY_K and cmd():
+            chord["armed"] = True
+            return
+        if k == KEY_ESC:                 # Esc: stop waiting for the letter
+            chord["armed"] = False
+            return
+        if 65 <= k <= 90:
+            armed, chord["armed"] = chord["armed"], False
+            if not armed:
+                if k in letters:
+                    st["undo"].append(letters[k])      # flipped back in the loop, where the viewer is at hand
+                return
         n = len(cols[st["col"]][1])
         if k == KEY_F6:
             st["cur"] = (st["cur"] - 1) % n
         elif k == KEY_F7:
             st["cur"] = (st["cur"] + 1) % n
         elif k == KEY_X:                 # X: sit / stand (MuJoCo's own X, texture toggle, is cancelled here)
-            v.opt.flags[mujoco.mjtVisFlag.mjVIS_TEXTURE] = 1
+            st["undo"].append(int(mujoco.mjtVisFlag.mjVIS_TEXTURE))
             names = [c[0] for c in cols]
             if cols[st["col"]][0] != "posture":
                 st["col"], st["cur"] = names.index("posture"), 0
@@ -477,6 +482,10 @@ def run(a, ui):
     acc, last, label_next = 0., time.monotonic(), 0.
     while v.is_running():
         now = time.monotonic()
+        while st["undo"]:
+            f = st["undo"].pop()
+            with v.lock():
+                v.opt.flags[f] = 1 - v.opt.flags[f]
         if st["toggle_head"]:
             st["toggle_head"] = False
             with v.lock():
@@ -545,7 +554,11 @@ def run(a, ui):
                 v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
                              f"{cols[st['col']][0]}  /  {src.name}", src.status()))
         v.sync()  # one render per loop; the physics above catches up to wall time
-        time.sleep(0.001)
+        # One loop per 1/30 s, and the wait is spent holding the viewer's lock: its render loop takes that lock for
+        # every frame, so it draws one frame per loop here and no more. Left to itself it draws a frame for every
+        # refresh of the display (120 a second on this one), and drawing the frames is what the window costs.
+        with v.lock():
+            time.sleep(max(0.001, 1 / 30 - (time.monotonic() - now)))
 
 
 def main():

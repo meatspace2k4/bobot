@@ -38,7 +38,7 @@ elif [ "$1" = bench ]; then
   # one on this link (the robot's stick dead zone and slow run-in, the furnished room with clutter and a seated
   # person), and what the stack works out from the camera is drawn over it. Its true state is on :19008 for tests.
   "$REPO/.venv-sim/bin/mjpython" -u "$REPO/tools/sim/beni_view.py" --open-beni "$REPO/third_party/open-beni" --traces "$REPO/captures/traces" \
-    --start live --bench --hfov "$HFOV" ${2:+--room "$2"} --scene sim/sim_robot.py --seated --clutter --robot-sticks --truth-port 19008 2>&1 | sed -l 's/^/[bench] /' &
+    --start live --bench --fps 7 --hfov "$HFOV" ${2:+--room "$2"} --scene sim/sim_robot.py --seated --clutter --robot-sticks --truth-port 19008 2>&1 | sed -l 's/^/[bench] /' &
   python3 -I -u "$REPO/tools/pi/beni_bridge.py" --robot 127.0.0.1:19007 --port 18781 --ch5 562 2>&1 | sed 's/^/[pi-bridge] /' &
   "$REPO/.venv-sim/bin/python" -u bridge/bridge_robot.py http://127.0.0.1:18781 --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[bridge] /' &
   DEV=1 node src/main.js
