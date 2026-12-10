@@ -434,6 +434,7 @@ class BoardLink:
         threading.Thread(target=self._remote, daemon=True).start()
         self.eyes = None             # the latest 14 (r, g, b) from SPI5, when the board offers run/spi5.sock
         threading.Thread(target=self._eyes, args=(os.path.join(x5emu, "run/spi5.sock"),), daemon=True).start()
+        threading.Thread(target=self._speaker, args=(os.path.join(x5emu, "run/i2s0.sock"),), daemon=True).start()
 
     def _eyes(self, path):
         """The eye LED chain on SPI5 (eye_leds.md): one chip-select transaction is one frame. Board records:
@@ -473,6 +474,41 @@ class BoardLink:
                 pass
             c.close()
             self.note("[spi5] disconnected")
+
+    def _speaker(self, path):
+        """The board's I2S0 transmit line (x5emu X5_I2S_SOCK): md_audio's playback, 48 kHz stereo 32-bit slots, raw,
+        to the Mac's speaker through sox."""
+        import shutil, subprocess
+        play = shutil.which("play")
+        if not play:
+            self.note("[i2s0] no sox 'play': board audio not played")
+            return
+        while True:
+            try:
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)
+            except OSError:
+                time.sleep(2)
+                continue
+            self.note("[i2s0] connected: speaker")
+            p = subprocess.Popen([play, "-q", "-t", "raw", "-r", "48000", "-e", "signed", "-b", "32", "-c", "2", "-"],
+                                 stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                while True:
+                    b = c.recv(65536)
+                    if not b:
+                        break
+                    p.stdin.write(b)
+                    p.stdin.flush()
+            except (OSError, BrokenPipeError):
+                pass
+            c.close()
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+            p.terminate()
+            self.note("[i2s0] disconnected")
 
     def _remote(self):
         """The paired remote (RC dev 0) on ttyS7: a joystick report every 20 ms, as the real one streams."""
