@@ -412,8 +412,13 @@ def eye_colors(frame):
     0xC0 a 0 (threshold 0xE0). W is the LED's white die: added to all three channels."""
     out = []
     for i in range(14):
-        bits = [b >= 0xE0 for b in frame[32 * i:32 * i + 32]]
-        g, r, b, w = (sum(bit << (7 - k) for k, bit in enumerate(bits[8 * j:8 * j + 8])) for j in range(4))
+        v = [0, 0, 0, 0]
+        for j in range(4):
+            x = 0
+            for b in frame[32 * i + 8 * j:32 * i + 8 * j + 8]:
+                x = x << 1 | (b >= 0xE0)
+            v[j] = x
+        g, r, b, w = v
         out.append((min(255, r + w), min(255, g + w), min(255, b + w)))
     return out
 
@@ -475,26 +480,45 @@ class BoardLink:
                 c.sendall(bytes(ahead))
             except OSError:
                 pass
-            f = c.makefile("rb")
+            # Records are parsed from large reads: one recv per burst, not three tiny reads per record, so the
+            # reader takes the interpreter lock briefly and never falls behind the board while the scene renders.
+            buf = bytearray()
             frame = bytearray()
             try:
                 while True:
-                    op = f.read(1)
-                    if not op:
+                    d = c.recv(1 << 20)
+                    if not d:
                         break
-                    if op == b"E":
-                        if len(frame) >= EYE_FRAME:
-                            self.eyes = eye_colors(bytes(frame[-EYE_FRAME:]))
-                            if not said:
-                                said = True
-                                self.note(f"[spi5] first eye frame ({len(frame)} B): {self.eyes}")
-                        frame.clear()
-                        continue
-                    n = struct.unpack("<H", f.read(2))[0]
-                    if op in (b"X", b"T"):
-                        frame += f.read(n)
-                    if op in (b"X", b"R"):
-                        c.sendall(bytes(n))          # top the reserve back up
+                    buf += d
+                    i, owe, last = 0, 0, None
+                    while i < len(buf):
+                        op = buf[i]
+                        if op == 0x45:                   # 'E'
+                            if len(frame) >= EYE_FRAME:
+                                last = bytes(frame[-EYE_FRAME:])
+                            frame.clear()
+                            i += 1
+                            continue
+                        if i + 3 > len(buf):
+                            break
+                        n = buf[i + 1] | buf[i + 2] << 8
+                        if op in (0x58, 0x54):           # 'X', 'T'
+                            if i + 3 + n > len(buf):
+                                break
+                            frame += buf[i + 3:i + 3 + n]
+                            i += 3 + n
+                        else:                            # 'R'
+                            i += 3
+                        if op in (0x58, 0x52):
+                            owe += n
+                    del buf[:i]
+                    if owe:
+                        c.sendall(bytes(owe))            # top the reserve back up
+                    if last is not None:
+                        self.eyes = eye_colors(last)
+                        if not said:
+                            said = True
+                            self.note(f"[spi5] first eye frame ({len(last)} B): {self.eyes}")
             except OSError:
                 pass
             c.close()
