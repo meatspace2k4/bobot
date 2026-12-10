@@ -329,13 +329,22 @@ class Line:
                 if not d:
                     break
                 buf += d
-                out = []
+                out, last03 = [], None
                 while True:
                     kind, f, used = v1core.demux(buf)
                     if used == 0:
                         break
                     del buf[:used]
                     r = self.v1.handle(f) if kind == "v1" else self.short(f) if kind == "short" else None
+                    if kind == "short" and f[3] == 0x03:
+                        # Two commands in one read: this thread was late for the first. Its ESCs' answer window
+                        # (one control period) is over, and on the bus no answer to it exists any more. Sent
+                        # anyway, two periods' states reached md_control at once: "Queue accumulation > 104
+                        # (will drain all frames)", both thrown away, and enough of those in a row is
+                        # pnc_motor_offline. The command itself is applied above; only the newest is answered.
+                        if last03 is not None:
+                            out[last03] = b""
+                        last03 = len(out) if r else None
                     if r:
                         out.append(r)
                 if out:
@@ -541,6 +550,10 @@ class LocalLink:
         by_port = {int(pnc["serial_ports"][k].rsplit("ttyS", 1)[1]): j for k, j in LINES.items()}
         self.lines = [Line(p, by_port.get(p, ()), self.b, x5emu, v1core, pkg, battery if p == 6 else None)
                       for p in (2, 3, 4, 6, 7)]
+        # The lines share this interpreter with the publisher, the eye and speaker streams and the pipe to the
+        # viewer. CPython lets a running thread keep the interpreter for 5 ms before a waiting one may take it: four
+        # control periods (1.25 ms) during which a line could not answer. 100 us bounds that wait under a period.
+        sys.setswitchinterval(1e-4)
         for ln in self.lines:
             ln.dt, ln.clock = dt, ln.port == clock
             ln.v1.log = lambda s, p=ln.port: self.note(f"[ttyS{p}] {s}")
