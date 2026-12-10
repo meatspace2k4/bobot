@@ -461,8 +461,9 @@ class BoardLink:
 
     def _eyes(self, path):
         """The eye LED chain on SPI5 (eye_leds.md): one chip-select transaction is one frame. Board records:
-        'X'/'T' u16 n + n bytes (MOSI), 'R' u16 n, 'E' = chip select released. 'X' and 'R' are answered with n zero
-        bytes: the chain has no MISO."""
+        'X'/'T' u16 n + n bytes (MOSI), 'R' u16 n, 'E' = chip select released. The chain has no MISO: the board
+        reads 0 itself and never asks this end, so nothing is ever sent back (a send here would block once the socket
+        buffer fills, stop this reader, and the board drops the link as not keeping up)."""
         import socket
         said = False
         while True:
@@ -473,13 +474,6 @@ class BoardLink:
                 time.sleep(2)
                 continue
             self.note("[spi5] connected: eye LEDs")
-            # The chain has no MISO: everything clocked in is 0. Those zeros are sent ahead, a reserve kept topped up,
-            # so a board that waits for its answer (X/R) finds it already there and never waits on this process.
-            ahead = 1 << 16
-            try:
-                c.sendall(bytes(ahead))
-            except OSError:
-                pass
             # Records are parsed from large reads: one recv per burst, not three tiny reads per record, so the
             # reader takes the interpreter lock briefly and never falls behind the board while the scene renders.
             buf = bytearray()
@@ -490,7 +484,7 @@ class BoardLink:
                     if not d:
                         break
                     buf += d
-                    i, owe, last = 0, 0, None
+                    i, last = 0, None
                     while i < len(buf):
                         op = buf[i]
                         if op == 0x45:                   # 'E'
@@ -509,11 +503,7 @@ class BoardLink:
                             i += 3 + n
                         else:                            # 'R'
                             i += 3
-                        if op in (0x58, 0x52):
-                            owe += n
                     del buf[:i]
-                    if owe:
-                        c.sendall(bytes(owe))            # top the reserve back up
                     if last is not None:
                         self.eyes = eye_colors(last)
                         if not said:
