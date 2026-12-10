@@ -483,10 +483,6 @@ class BoardLink:
                     if not op:
                         break
                     if op == b"E":
-                        if os.environ.get("BENI_EYE_TIMING"):
-                            now = time.monotonic()
-                            with open(os.environ["BENI_EYE_TIMING"], "a") as tf:
-                                tf.write(f"{now:.4f} {len(frame)}\n")
                         if len(frame) >= EYE_FRAME:
                             self.eyes = eye_colors(bytes(frame[-EYE_FRAME:]))
                             if not said:
