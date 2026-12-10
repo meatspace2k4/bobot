@@ -1,0 +1,520 @@
+"""Beni's body for the x5emu QEMU board: this process is the physical robot at the far end of the board's serial
+lines, the way the real motor drivers, PMU and remote are. The board runs its stock firmware and does not know.
+
+The board (x5emu, boot with LAB_UARTS=1) exposes its UARTs as run/uartN.sock. This process connects to:
+  ttyS2 right leg ESC bus (hip node 0, knee node 1, wheel node 2), ttyS3 left leg bus, ttyS4 gimbal ESC (0x3F)
+  ttyS6 PMU 0x0500, ttyS7 remote control (UWB / MCU)
+Every line carries two framings (x5emu lab/v1core.py demux): the ESCs' short frames from md_control's motor loop,
+answered here from the MuJoCo body, and V1 frames (version, DFU, PMU I2C/battery, ESC set-2), answered by the x5emu
+peripheral models in lab/v1core.py. This replaces lab/v1dev.py on those sockets; ports 6/7 behave exactly as it does.
+
+Short frames, from the ESC firmware (x5emu esc_firmware.md) and md_control:
+  0x03 in, 11 B: three i16 currents for nodes 0, 1, 2 -> joint torque = current * ratio / kt (pnc_config
+       joint_motor_config). Node 0 answers with its 0x12 state; each next node hears the previous node's 0x12 on the
+       shared bus as its poll and answers in turn (handler 0x8ab2), so one 0x03 gets the line's states in node order.
+  0x12 in: a poll; node ([0] & 0x3F) + 1 answers.     0x02 in: control-mode targets; not modelled (logged).
+  0x12 out, 29 B: [4] node | 0x40, [5..8] position (65536 counts a motor turn, from reset_pos), [9..10] speed
+       (100 counts a motor turn a second), [11..12] current, [13..25] zero (ESC status bytes and ADC measurements,
+       not yet named), [26..27] fault flags, [28] CRC-8 (the V1 table, seed 0x99; md_control's table is the same).
+  ESC watchdog (FUN_7ff4): 500 control-loop ticks with no 0x03 -> mode 9 (hold) and fault bit 0; the next 0x03
+  restores the mode and clears the bit. Loop rate not pinned: 1 kHz taken, i.e. 0.5 s. LAB assumption: hold = no
+  torque. A reply always follows a 0x03, which clears the bit first, so the bit is never seen set in a reply.
+
+Not over these lines, so not provided (the board sees them absent): the two BMI270 IMUs (spi6 head, spi0 body), the
+cameras, the battery's analogue side. Physics: lockstep with md_control. Each 0x03 on the clock line (left leg)
+advances the body by one control period (--dt, 1 kHz assumed), so the body moves in md_control's time however slowly
+the emulated board runs; the ESC watchdog counts those ticks. Replies never wait on the viewer.
+
+  .venv-sim/bin/mjpython tools/sim/board_robot.py --x5emu ~/Developer/beni-re/x5emu --pnc <pnc_config_p0.json>
+  (--headless: no window, for tests)"""
+import argparse, math, os, socket, struct, sys, threading, time
+from pathlib import Path
+
+import mujoco
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+COUNTS, SPEED = 65536 / (2 * math.pi), 100 / (2 * math.pi)
+LINES = {"right_serial": ("R1", "R2", "RW"), "left_serial": ("L1", "L2", "LW"), "gimbal_serial": ("head_yaw_joint",)}
+CONFIG = {"L1": "joint_l1", "L2": "joint_l2", "LW": "joint_lw", "R1": "joint_r1", "R2": "joint_r2", "RW": "joint_rw",
+          "head_yaw_joint": "joint_gimy"}
+JOINTS = ("L1", "L2", "LW", "R1", "R2", "RW", "head_yaw_joint")
+WATCHDOG = 0.5            # ESC: 500 loop ticks without a 0x03, at an assumed 1 kHz
+
+
+def i16(v):
+    return max(-32768, min(32767, int(round(v))))
+
+
+def log(msg):
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+class Body:
+    """The MuJoCo robot: torques in, joint states out."""
+
+    def __init__(self, sim, motor, pnc):
+        import beni_sim
+        self.m, self.d = sim.m, sim.d
+        m = self.m
+        self.jq = {n: m.jnt_qposadr[m.joint(n).id] for n in JOINTS}
+        self.jv = {n: m.jnt_dofadr[m.joint(n).id] for n in JOINTS}
+        self.ja = {n: next(a for a in range(m.nu) if m.actuator_trnid[a, 0] == m.joint(n).id) for n in JOINTS}
+        self.lim = {n: beni_sim.MOTOR[n].get("sim_lim", beni_sim.MOTOR[n]["lim"]) for n in JOINTS}
+        self.spring = {n: beni_sim.MOTOR[n]["spring"] for n in JOINTS if beni_sim.MOTOR[n].get("spring")}
+        self.motor = motor
+        # the head turns against the friction the firmware's own head controller is tuned for
+        m.dof_frictionloss[self.jv["head_yaw_joint"]] = pnc["gimbal_pid"]["friction_coulomb"]
+        # md_control homes each knee against its hard stop at 1.15 rad (reset_pos): the real leg folds that far.
+        # The model's wheel and thigh shapes meet at 0.83 rad, so that pair does not collide here.
+        for g in range(m.ngeom):
+            name = m.body(m.geom_bodyid[g]).name
+            if m.geom_contype[g] or m.geom_conaffinity[g]:
+                if name in ("L1_Link", "R1_Link"):
+                    m.geom_contype[g], m.geom_conaffinity[g] = 2, 1
+                elif name in ("LW_Link", "RW_Link"):
+                    m.geom_contype[g], m.geom_conaffinity[g] = 4, 5
+        self.cmd = {n: 0. for n in JOINTS}          # torque asked of each joint, Nm
+        self.lock = threading.Lock()                # held by physics while stepping, and by the viewer's sync
+        self.snap = self.snapshot()
+        self.steps, self.ticks = 0, 0
+
+    def snapshot(self):
+        d = self.d
+        return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(d.ctrl[self.ja[n]])) for n in JOINTS}
+
+    def tick(self, dt):
+        """Lockstep: advance the body by one md_control control period (dt s)."""
+        m, d = self.m, self.d
+        with self.lock:
+            for _ in range(max(1, int(round(dt / m.opt.timestep)))):
+                for n in JOINTS:
+                    t = self.cmd[n]
+                    if n in self.spring:
+                        a = d.qpos[self.jq[n]] - 1.0
+                        t += self.spring[n] * (.22 * math.sin(a) + .15 * math.sin(2 * a))
+                    d.ctrl[self.ja[n]] = max(-self.lim[n], min(self.lim[n], t))
+                mujoco.mj_step(m, d)
+                self.steps += 1
+            self.snap = self.snapshot()
+            self.ticks += 1
+            self.imu_sample()
+
+    def imus(self, x5emu, log):
+        """The two BMI270s on the board's SPI buses, fed from the model's IMU sites (bmi270.py).
+        spi0 (INT1 -> ls_gpio1 pin 13) is the body IMU, spi6 (INT1 -> hs_gpio0 pin 5) the head camera's: the stock
+        kernel's md_cpu_layout names spi0.0 body_consumer and spi6.0 cam_consumer."""
+        import bmi270
+        def adr(n):
+            i = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SENSOR, n)
+            return self.m.sensor_adr[i]
+        self.imu = []
+        for name, bus, base, line, acc, gyr in (("bmi270 body", 0, 0x34130000, 13, "imu_acc", "imu_gyro"),
+                                                ("bmi270 head", 6, 0x35060000, 5, "head_imu_acc", "head_imu_gyro")):
+            dev = bmi270.SpiDevice(bmi270.Bmi270(name, log), x5emu, bus, base, line, log)
+            self.imu.append((dev, adr(acc), adr(gyr)))
+
+    def imu_sample(self):
+        s, t = self.d.sensordata, self.d.time
+        for dev, a, g in getattr(self, "imu", ()):
+            if dev.chip.sample(tuple(s[a:a + 3]), tuple(s[g:g + 3]), t):
+                dev.data_ready()
+
+    def run(self):
+        m, d = self.m, self.d
+        dt = m.opt.timestep
+        nxt = time.monotonic()
+        while True:
+            with self.lock:
+                for n in JOINTS:
+                    t = self.cmd[n]
+                    if n in self.spring:        # the knee's spring is part of the leg, not of the motor
+                        a = d.qpos[self.jq[n]] - 1.0
+                        t += self.spring[n] * (.22 * math.sin(a) + .15 * math.sin(2 * a))
+                    d.ctrl[self.ja[n]] = max(-self.lim[n], min(self.lim[n], t))
+                mujoco.mj_step(m, d)
+                self.snap = self.snapshot()     # replaced whole: readers never see a half-written one
+                self.steps += 1
+                self.imu_sample()
+            nxt += dt
+            wait = nxt - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -.05:
+                nxt = time.monotonic()
+
+    def state(self, n, ident, faults=0):
+        """Type 0x12 state frame for joint n (ESC FUN_4a8c; field scales from md_control)."""
+        import v1core
+        c = self.motor[n]
+        q, qd, tq = self.snap[n]
+        f = bytearray(24)
+        f[0] = ident | 1 << 6
+        struct.pack_into("<i", f, 1, int(round((q - c.get("reset_pos", 0.)) * c["ratio"] * COUNTS)))
+        struct.pack_into("<h", f, 5, i16(qd * c["ratio"] * SPEED))
+        struct.pack_into("<h", f, 7, i16(tq * c["kt"] / c["ratio"]))
+        struct.pack_into("<H", f, 22, faults)
+        return v1core.short_frame(0x12, bytes(f))
+
+
+class Line:
+    """One of the board's serial lines: its socket, its ESCs (if any) and its V1 modules."""
+
+    def __init__(self, port, joints, body, x5, v1, pkg, battery):
+        self.port, self.joints, self.body = port, joints, body
+        self.path = os.path.join(x5, "run", f"uart{port}.sock")
+        self.v1 = v1.V1Port(port, log=lambda m: log(f"[ttyS{port}] {m}"), pkg=pkg, battery=battery)
+        self.esc = {}                                # joint -> v1core.Esc (enable, faults)
+        for h, e in self.v1.esc.items():
+            self.esc[joints[0] if h == 0x023F else joints[h & 0xF]] = e
+        self.last03, self.n03, self.gap_max, self.held = None, 0, 0., False
+        self.tick03 = None                            # body tick of this line's last 0x03 (lockstep watchdog)
+        self.clock, self.dt = False, 0.001            # set in main: the line whose 0x03 advances the body
+        self.seen = set()
+        self.sock, self.wlock = None, threading.Lock()
+
+    def send(self, b):
+        s = self.sock
+        if s is not None:
+            try:
+                with self.wlock:
+                    s.sendall(b)
+            except OSError:
+                pass
+
+    def ident(self, k):
+        return 0x3F if self.joints[k] == "head_yaw_joint" else k
+
+    def chain(self, start):
+        return b"".join(self.body.state(j, self.ident(k), self.esc[j].faults if j in self.esc else 0)
+                        for k, j in enumerate(self.joints) if k >= start)
+
+    def short(self, fr):
+        t, pl = fr[3], fr[4:-1]
+        if not self.joints:
+            return self.note(fr, "short frame on a line with no motors")
+        if t == 0x03 and len(fr) == 11:
+            now = time.monotonic()
+            if self.last03 is not None:
+                self.gap_max = max(self.gap_max, now - self.last03)
+            self.last03, self.n03 = now, self.n03 + 1
+            if self.held:
+                self.held = False
+                log(f"[ttyS{self.port}] 0x03 again: ESCs leave hold (mode 9), fault bit 0 cleared")
+            for e in self.esc.values():
+                e.faults &= ~1
+            cur = struct.unpack_from("<3h", pl)
+            if self.n03 in (1, 10) or self.n03 % 200 == 0:
+                log(f"[ttyS{self.port}] 0x03 #{self.n03} currents {cur}")
+            for k, j in enumerate(self.joints):
+                on = self.esc[j].enabled if j in self.esc else True
+                c = self.body.motor[j]
+                self.body.cmd[j] = cur[k] * c["ratio"] / c["kt"] if on else 0.
+            if self.clock:
+                self.body.tick(self.dt)
+            self.tick03 = self.body.ticks
+            return self.chain(0)
+        if t == 0x12 and pl:
+            k = (pl[0] & 0x3F) + 1
+            return self.chain(k)[:29] if k < len(self.joints) else None
+        if t == 0x02 and len(pl) >= 20:
+            self.note(fr, "type 0x02 control-mode targets (ESC position/speed loops not modelled; currents kept)")
+            return self.chain(0)
+        return self.note(fr, "not handled")
+
+    def note(self, fr, why):
+        if (fr[3], why) not in self.seen:
+            self.seen.add((fr[3], why))
+            log(f"[ttyS{self.port}] short type 0x{fr[3]:02X} {why}: {fr.hex()}")
+        return None
+
+    def watchdog(self):
+        while True:
+            time.sleep(0.05)
+            if self.joints and self.tick03 is not None and not self.held and \
+                    (self.body.ticks - self.tick03) * self.dt > WATCHDOG:
+                self.held = True
+                for j in self.joints:
+                    self.body.cmd[j] = 0.
+                for e in self.esc.values():
+                    e.faults |= 1
+                log(f"[ttyS{self.port}] no 0x03 for {WATCHDOG / self.dt:.0f} control ticks: ESCs to hold (mode 9), fault bit 0, no torque")
+
+    def serve(self):
+        import v1core
+        if self.joints:
+            threading.Thread(target=self.watchdog, daemon=True).start()
+        while True:
+            try:
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(self.path)
+            except OSError:
+                time.sleep(1)
+                continue
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
+            self.sock = s
+            log(f"[ttyS{self.port}] connected: {', '.join(self.joints) or ', '.join(n for n, _ in self.v1.devs.values())}")
+            buf = bytearray()
+            while True:
+                try:
+                    d = s.recv(65536)
+                except OSError:
+                    d = b""
+                if not d:
+                    break
+                buf += d
+                out = []
+                while True:
+                    kind, f, used = v1core.demux(buf)
+                    if used == 0:
+                        break
+                    del buf[:used]
+                    r = self.v1.handle(f) if kind == "v1" else self.short(f) if kind == "short" else None
+                    if r:
+                        out.append(r)
+                if out:
+                    try:
+                        with self.wlock:
+                            s.sendall(b"".join(out))
+                    except OSError:
+                        break
+            self.sock = None
+            s.close()
+            log(f"[ttyS{self.port}] disconnected")
+            time.sleep(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--x5emu", default=str(Path.home() / "Developer/beni-re/x5emu"))
+    ap.add_argument("--pnc", required=True, help="the board's own /md/etc/md_control/pnc_config_p0.json")
+    ap.add_argument("--open-beni", default=str(HERE.parent.parent / "third_party/open-beni"))
+    ap.add_argument("--ports", default="2,3,4,6,7")
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--dt", type=float, default=0.001, help="md_control's control period, s (one body step per 0x03; 1 kHz assumed)")
+    ap.add_argument("--clock", type=int, default=3, help="the line whose 0x03 advances the body (left leg)")
+    a = ap.parse_args()
+    import json, beni_sim
+    sys.path.insert(0, os.path.join(a.x5emu, "lab"))
+    import v1core, v1dfu
+    pnc = json.load(open(a.pnc))
+    motor = {n: pnc["joint_motor_config"][CONFIG[n]] for n in JOINTS}
+    sim = beni_sim.Sim(argparse.Namespace(open_beni=a.open_beni, room=None, policy=None))
+    sim.reset(sitting=True)                 # the robot powers on folded, its body on the floor
+    mujoco.mj_forward(sim.m, sim.d)
+    body = Body(sim, motor, pnc)
+    pkg = v1dfu.index_package()
+    battery = v1dfu.BatteryOta(0x19, lambda m: log(f"[ttyS6] {m}"), pkg)
+    ports = {int(p) for p in a.ports.split(",")}
+    by_port = {int(path.rsplit("ttyS", 1)[1]): joints for name, joints in LINES.items()
+               for path in (pnc["serial_ports"][name],)}
+    lines = [Line(p, by_port.get(p, ()), body, a.x5emu, v1core, pkg, battery if p == 6 else None) for p in sorted(ports)]
+    for ln in lines:
+        ln.dt, ln.clock = a.dt, ln.port == a.clock
+    for ln in lines:
+        threading.Thread(target=ln.serve, daemon=True).start()
+    log(f"board robot up: lines {', '.join(f'ttyS{ln.port}' for ln in lines)}; {len(pkg)} package images")
+
+    def status():
+        while True:
+            time.sleep(5)
+            q = body.snap
+            parts = []
+            for ln in lines:
+                if ln.joints:
+                    parts.append(f"ttyS{ln.port} {ln.n03 / 5:.0f}/s gap<={ln.gap_max * 1000:.0f}ms{' HOLD' if ln.held else ''}")
+                    ln.n03, ln.gap_max = 0, 0.
+            log(f"ticks {body.ticks} (sim {body.ticks * a.dt:.1f} s)  z {body.d.qpos[2]:.3f} m  " + "  ".join(f"{n} {q[n][0]:+.2f}" for n in JOINTS) + "  | " + "  ".join(parts))
+    threading.Thread(target=status, daemon=True).start()
+
+    if a.headless:
+        while True:
+            time.sleep(3600)
+    from mujoco import viewer as mjviewer
+    with mjviewer.launch_passive(body.m, body.d) as v:
+        while v.is_running():
+            with body.lock:
+                v.sync()
+            time.sleep(1 / 30)
+
+
+if __name__ == "__main__":
+    main()
+
+
+# -- in the bobot viewer (beni_view.py, collection "board"): the same link shape as beni_firmware.FirmwareLink
+
+def board_pnc(x5emu):
+    """The board's own /md/etc/md_control/pnc_config_p0.json, read from its eMMC image (mondo_a), read-only."""
+    import json, subprocess
+    img = os.path.join(x5emu, "emmc.img")
+    with open(img, "rb") as f:
+        f.seek(512)
+        h = f.read(92)
+        lba, n, sz = struct.unpack_from("<QII", h, 72)
+        f.seek(lba * 512)
+        t = f.read(n * sz)
+    start = next(struct.unpack_from("<Q", t, i * sz + 32)[0] for i in range(n)
+                 if t[i * sz + 56:i * sz + 128].decode("utf-16le").rstrip("\0") == "mondo_a")
+    debugfs = next(p for p in ("/opt/homebrew/opt/e2fsprogs/sbin/debugfs", "/usr/local/opt/e2fsprogs/sbin/debugfs",
+                               "debugfs") if p == "debugfs" or os.path.exists(p))
+    out = subprocess.run([debugfs, "-c", "-R", "cat /etc/md_control/pnc_config_p0.json", f"{img}?offset={start * 512}"],
+                         capture_output=True, check=True, env=dict(os.environ, DEBUGFS_PAGER="__none__")).stdout
+    return json.loads(out)
+
+
+LOCK_UNTIL = 0.   # the remote's lock button held until this monotonic time (viewer F11)
+LOCK_HOLD = 3.    # s: a long press (uwb_rc_handler.c FUN_0049ea90 key 3 evt 3: "Lock long press -> stand/enable" / "stow")
+
+
+def press_lock():
+    global LOCK_UNTIL
+    LOCK_UNTIL = time.monotonic() + LOCK_HOLD
+    log(f"[ttyS7] remote: lock held {LOCK_HOLD:.0f} s (long press: stand/enable or stow)")
+
+
+def rc_frame(ch0, ch1, flags=0, dev=0):
+    """The remote's joystick report as md_sys reads it on ttyS7 (uwb_serial_handler.c, V0 cmd 0x33 -> uwb_rc_handler.c
+    FUN_0049ed60): [0x55][len][0x00][0x33] payload CRC-8 (the V1 table, seed 0x99) over everything before it.
+    payload[0] flags: jump bits 0-2, speed bits 3-4, lock bit 5, camera bit 6, game bit 7; [1] dev << 5 (| chg bit 1,
+    midk bit 2); [2] 0; [3] ch0, [4] ch1, signed percent (-100..100); [5..9] the remote's IMU (0 here); then the UWB
+    range fields, 0. md_sys needs more than 0x17 bytes after the header."""
+    import v1proto
+    pl = bytes([flags & 0xFF, (dev & 7) << 5, 0, ch0 & 0xFF, ch1 & 0xFF]) + bytes(0x18 - 5)
+    b = bytes([0x55, 4 + len(pl) + 1, 0x00, 0x33]) + pl
+    return b + bytes([v1proto.crc8(b)])
+
+
+EYE_FRAME = 14 * 32      # md_sys / test_led_ctrl on SPI5: 14 LEDs x 32 bits, one SPI byte per bit (x5emu eye_leds.md)
+
+
+def eye_colors(frame):
+    """One 448-byte SPI5 frame -> 14 (r, g, b) for the eyes. Per LED, bytes are G, R, B, W, MSB first; 0xFC is a 1 and
+    0xC0 a 0 (threshold 0xE0). W is the LED's white die: added to all three channels."""
+    out = []
+    for i in range(14):
+        bits = [b >= 0xE0 for b in frame[32 * i:32 * i + 32]]
+        g, r, b, w = (sum(bit << (7 - k) for k, bit in enumerate(bits[8 * j:8 * j + 8])) for j in range(4))
+        out.append((min(255, r + w), min(255, g + w), min(255, b + w)))
+    return out
+
+
+class BoardLink:
+    """The board's motor lines, PMU and remote, served from this process; body = the robot's state for the viewer."""
+
+    def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
+        import collections, beni_sim
+        x5emu = x5emu or os.environ.get("BENI_X5EMU", str(Path.home() / "Developer/beni-re/x5emu"))
+        sys.path.insert(0, os.path.join(x5emu, "lab"))
+        import v1core, v1dfu
+        pnc = board_pnc(x5emu)
+        motor = {n: pnc["joint_motor_config"][CONFIG[n]] for n in JOINTS}
+        m = mujoco.MjModel.from_binary_path(str(model))
+        d = mujoco.MjData(m)
+        d.qpos[:], d.qvel[:] = start["qpos"], start["qvel"]
+        mujoco.mj_forward(m, d)
+        self.b = Body(type("S", (), {"m": m, "d": d})(), motor, pnc)
+        self.b.imus(x5emu, log)
+        self.log = collections.deque(maxlen=5)
+        self.latest, self.seen, self.sent, self.sent_n, self.rate = {}, {}, {}, {}, {}
+        self.programs = ("x5emu board: md_control and the stock firmware",)
+        self.ready, self.down, self.busy, self.body = False, None, False, None
+        pkg = v1dfu.index_package()
+        battery = v1dfu.BatteryOta(0x19, lambda s: self.note(f"[ttyS6] {s}"), pkg)
+        by_port = {int(pnc["serial_ports"][k].rsplit("ttyS", 1)[1]): j for k, j in LINES.items()}
+        self.lines = [Line(p, by_port.get(p, ()), self.b, x5emu, v1core, pkg, battery if p == 6 else None)
+                      for p in (2, 3, 4, 6, 7)]
+        for ln in self.lines:
+            ln.dt, ln.clock = dt, ln.port == clock
+            ln.v1.log = lambda s, p=ln.port: self.note(f"[ttyS{p}] {s}")
+            threading.Thread(target=ln.serve, daemon=True).start()
+        threading.Thread(target=self._publish, daemon=True).start()
+        self.rc = (0, 0, 0)          # the remote's sticks (ch0, ch1 percent) and flags, from the viewer's keyboard
+        threading.Thread(target=self._remote, daemon=True).start()
+        self.eyes = None             # the latest 14 (r, g, b) from SPI5, when the board offers run/spi5.sock
+        threading.Thread(target=self._eyes, args=(os.path.join(x5emu, "run/spi5.sock"),), daemon=True).start()
+
+    def _eyes(self, path):
+        """The eye LED chain on SPI5 (eye_leds.md): one chip-select transaction is one frame. Board records:
+        'X'/'T' u16 n + n bytes (MOSI), 'R' u16 n, 'E' = chip select released. 'X' and 'R' are answered with n zero
+        bytes: the chain has no MISO."""
+        import socket
+        said = False
+        while True:
+            try:
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)
+            except OSError:
+                time.sleep(2)
+                continue
+            self.note("[spi5] connected: eye LEDs")
+            f = c.makefile("rb")
+            frame = bytearray()
+            try:
+                while True:
+                    op = f.read(1)
+                    if not op:
+                        break
+                    if op == b"E":
+                        if len(frame) >= EYE_FRAME:
+                            self.eyes = eye_colors(bytes(frame[-EYE_FRAME:]))
+                            if not said:
+                                said = True
+                                self.note(f"[spi5] first eye frame ({len(frame)} B): {self.eyes}")
+                        frame.clear()
+                        continue
+                    n = struct.unpack("<H", f.read(2))[0]
+                    if op in (b"X", b"T"):
+                        frame += f.read(n)
+                    if op in (b"X", b"R"):
+                        c.sendall(bytes(n))
+            except OSError:
+                pass
+            c.close()
+            self.note("[spi5] disconnected")
+
+    def _remote(self):
+        """The paired remote (RC dev 0) on ttyS7: a joystick report every 20 ms, as the real one streams."""
+        line = next(ln for ln in self.lines if ln.port == 7)
+        said = False
+        while True:
+            time.sleep(0.02)
+            if line.sock is None:
+                continue
+            ch0, ch1, flags = self.rc
+            if time.monotonic() < LOCK_UNTIL:
+                flags |= 0x20                    # lock bit
+            line.send(rc_frame(ch0, ch1, flags))
+            if not said:
+                said = True
+                self.note("[ttyS7] remote: joystick reports (V0 0x33) every 20 ms")
+
+    def note(self, s):
+        log(s)
+        self.log.append(s)
+
+    def _publish(self):
+        while True:
+            time.sleep(1 / 60)
+            if self.b.ticks:
+                self.ready = True
+            with self.b.lock:
+                self.body = {"q": self.b.d.qpos.tolist(), "v": self.b.d.qvel.tolist(),
+                             "tq": [round(self.b.cmd[n], 4) for n in JOINTS]}
+
+    # the bus is the board's own: the sim reaches it only through the hardware lines
+    def pub(self, topic, fields):
+        pass
+
+    def frame(self, w, h, nv12):
+        pass
+
+    def get(self, topic):
+        return None
+
+    def rates(self):
+        return {("in", f"ttyS{ln.port} 0x03"): ln.n03 for ln in self.lines if ln.joints}
+
+    def close(self):
+        pass

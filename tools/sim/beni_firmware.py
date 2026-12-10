@@ -12,6 +12,10 @@ import numpy as np
 
 VM = os.environ.get("BENI_FW_VM", "eden")
 FW_DIR = Path(__file__).resolve().parent / "fw"
+# the peripheral models (ESC V1 + set-2, PMU, battery, RC, DFU) and the vendor package's module images they read
+V1_LAB = Path(os.environ.get("BENI_V1_LAB", Path.home() / "Developer/beni-re/x5emu/lab"))
+V1_PKG = Path(os.environ.get("BENI_V1_PKG", Path.home() / "Developer/beni-re/beni-firmware/fw/x"))
+V1_MODULES = ("02", "05", "07")          # ESC, PMU, RC images (the 0x0800 image is 85 MB and not read by them)
 EGO_PARAM = "md_function.camera.ego_enabled"
 
 
@@ -21,6 +25,9 @@ class FirmwareLink:
     def __init__(self, model, start, programs=("md_sys", "md_hmsd", "md_control", "md_function_v2")):
         """model: the compiled MuJoCo model file. start: the body's state and motor figures (see fw/body.py)."""
         files = [(FW_DIR / f, f) for f in ("fwlink.py", "body.py", "layout.py", "setup.sh", "run.sh", "iio.sh", "teec.c")] + [(model, "model.mjb")]
+        files += [(V1_LAB / f, f) for f in ("v1proto.py", "v1dfu.py", "v1core.py")]
+        files += [(p, "pkg/" + p.name) for p in sorted(V1_PKG.glob("lz110_*_V*")) if p.name[6:8] in V1_MODULES]
+        subprocess.run(["limactl", "shell", VM, "--", "sudo", "mkdir", "-p", "/opt/beni/pkg"], check=True)
         for src, f in files:
             subprocess.run(["limactl", "shell", VM, "--", "sudo", "tee", f"/opt/beni/{f}"],
                            stdin=open(src, "rb"), stdout=subprocess.DEVNULL, check=True)
@@ -380,3 +387,56 @@ class FirmwareSource:
         return (f"FIRMWARE  task {s.get('data.current_mode')}/{s.get('data.sub_mode')}  "
                 f"standing {'no' if s.get('data.is_locked') else 'yes'}  ego_active {s.get('data.ego_active')}"
                 f"    Cmd+K E Ego switch")
+
+
+class BoardSource(FirmwareSource):
+    """Collection "board": the x5emu QEMU board's stock firmware runs Beni. The body is attached to the board's serial
+    lines (run/uartN.sock: leg and gimbal ESC buses, PMU, remote) by board_robot.BoardLink, in lockstep with
+    md_control's motor commands; this viewer shows it. The board's bus is its own: nothing is published to it."""
+    name = "board"
+
+    def start(self, sim):
+        self.kb.start(sim)
+        if self.link is None:
+            import beni_sim, board_robot
+            model = Path(os.environ.get("TMPDIR", "/tmp")) / "beni_board_model.mjb"
+            mujoco.mj_saveModel(sim.m, str(model), None)
+            sim.reset(sitting=True)                  # the robot powers on folded, its body on the floor
+            mujoco.mj_forward(sim.m, sim.d)
+            self.link = board_robot.BoardLink(model, {"qpos": sim.d.qpos.tolist(), "qvel": sim.d.qvel.tolist()})
+            self.down = None
+
+    def drive(self, ch, dt):
+        super().drive(ch, dt)
+        if self.link is not None:
+            pct = lambda v: max(-100, min(100, round((v - 1000) / 999 * 100)))
+            self.link.rc = (pct(ch[1]), pct(ch[0]), 0)     # ch0 = turn (yaw stick), ch1 = forward (throttle)
+        if self.link is not None and self.link.eyes is not None and self.link.eyes is not getattr(self, "_eyes", None):
+            self._eyes = self.link.eyes
+            self.sim.set_eyes(self._eyes)
+
+    def bus(self):
+        """The board's serial lines instead of bus topics: commands from md_control, states answered, holds."""
+        if self.link is None:
+            return "not running", [("", [(self.down or "", "", "")])], []
+        L = self.link
+        rows = []
+        for ln in L.lines:
+            if ln.joints:
+                what = f"{'HOLD (no 0x03 for 500 ticks)' if ln.held else 'driving'}  max gap {ln.gap_max * 1000:.0f} ms"
+                rows.append((f"ttyS{ln.port} {'+'.join(ln.joints)}", f"{ln.n03} cmds", what))
+            else:
+                rows.append((f"ttyS{ln.port} {', '.join(sorted({n.split('_')[0] for n, _ in ln.v1.devs.values()}))}",
+                             "", "V1 modules (x5emu v1core)"))
+        b = L.b
+        rows.append(("body ticks", f"{b.ticks}", f"{b.ticks * L.lines[0].dt:.1f} s of md_control time"))
+        return (" + ".join(L.programs) + ("" if L.ready else "  (waiting for md_control)"),
+                [("BOARD SERIAL LINES", rows)], list(L.log))
+
+    def status(self):
+        if self.link is None:
+            return "BOARD  not attached: " + (self.down or "")
+        if not self.link.ready:
+            return "BOARD  attached to run/uart2,3,4,6,7.sock, waiting for md_control's motor commands"
+        held = [f"ttyS{ln.port}" for ln in self.link.lines if ln.joints and ln.held]
+        return f"BOARD  md_control driving, {self.link.b.ticks} control ticks" + (f"  hold: {' '.join(held)}" if held else "")

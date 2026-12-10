@@ -21,7 +21,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from beni_sim import Sim, DT, DECIMATION, use_scene
 from twin_view import TwinSource
-from beni_firmware import FirmwareSource
+from beni_firmware import FirmwareSource, BoardSource
 import hud
 
 STEP = DT * DECIMATION
@@ -458,6 +458,8 @@ def run(a, ui):
     ego = [("ego", [EgoSource(sim, a.beni_firmware)])] if a.beni_firmware else []
     # "firmware": the robot's own firmware runs Beni (beni_firmware.py); every other collection is the sim's own
     fw = [("firmware", [FirmwareSource(sim, KeyboardSource())])] if a.beni_firmware else []
+    # "board": the x5emu QEMU board's own firmware runs Beni through its serial lines (board_robot.py)
+    fw += [("board", [BoardSource(sim, KeyboardSource())])]
     cols = ego + fw + [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
                                                                                 ("live", twin_scenes(sim, a)),
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
@@ -571,6 +573,10 @@ def run(a, ui):
         elif k == KEY_F10:
             st["toggle_head"] = True
             return
+        elif k == 300:                        # F11: the remote's lock button, long press (stand / stow)
+            import board_robot
+            board_robot.press_lock()
+            return
         elif k == KEY_F12:
             st["toggle_arm"] = True
             return
@@ -597,7 +603,7 @@ def run(a, ui):
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
         v.cam.type, v.cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, a.camera)
-    print("F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, live scene: F7 drive / F6 watch", flush=True)
+    print("F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, F11 remote lock long press (stand/stow), live scene: F7 drive / F6 watch", flush=True)
     n = lambda x: max(-1., min(1., (x - 1000) / 999))
     last_ch4, last_ch5, src, ch, vx, wz = 32, None, None, list(NEUTRAL), 0., 0.
     acc, last, label_next = 0., time.monotonic(), 0.

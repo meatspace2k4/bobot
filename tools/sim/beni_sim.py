@@ -164,6 +164,14 @@ def room_from_map(wb, plan):
                       size=f"{(b - a + 1) * res / 2} {res / 2} {top / 2}", rgba=".85 .82 .76 1")
 
 
+EYE_LEDS = 14
+
+
+def _srgb(lin):
+    """Linear light (0..1) -> sRGB-encoded value (IEC 61966-2-1)."""
+    return 12.92 * lin if lin <= 0.0031308 else 1.055 * lin ** (1 / 2.4) - 0.055
+
+
 def build_xml(root_dir: Path, room=None) -> str:
     src = root_dir / "assets/beni_base"
     root = ET.parse(src / "mjcf/beni.xml").getroot()
@@ -231,6 +239,26 @@ def build_xml(root_dir: Path, room=None) -> str:
         root.find('.//joint[@name="head_yaw_joint"]').set("range", f"{HEAD_RANGE[0]} {HEAD_RANGE[1]}")
     # fovy 64.4 = 80 deg horizontal at 4:3, the real camera (measured 2026-11-13)
     ET.SubElement(head, "camera", name="head_cam", pos="0.06 0 0.05", xyaxes="0 -1 0 0 0 1", fovy="64.4")
+    # Eyes: an RGB LED matrix behind a diffuser in each of the face's two round eye recesses (centres y +-0.0366,
+    # z 0.036, radius ~17 mm, floor at x 0.0464, face at 0.0517). Fourteen LEDs, the firmware's frame width
+    # (led_*.csv rows: 14 x RRGGBB): 0..6 in the left eye (+y), 7..13 in the right, in a 2-3-2 hex with LED 3 (10) at the centre. Each LED has its own emissive material (eye_led<i>), coloured at runtime by Sim.set_eyes.
+    asset = root.find("asset")
+    for i in range(EYE_LEDS):
+        ET.SubElement(asset, "material", name=f"eye_led{i}", rgba="0 0 0 1", emission="1", specular="0", shininess="0")
+    ET.SubElement(asset, "material", name="eye_diffuser", rgba="1 1 1 0.3", emission="0", specular="0.3", shininess="0.6")
+    for e, y in enumerate((0.0366, -0.0366)):
+        # 2-3-2 hex, row by row: 0 1 top, 2 3 4 middle (3 the centre), 5 6 bottom; within a row, left to right as
+        # seen from in front (robot -y increasing index). led_daily.csv keeps its brightest LED at 3 and 10.
+        hexpos = [(-.5, 1), (.5, 1), (-1, 0), (0, 0), (1, 0), (-.5, -1), (.5, -1)]
+        for k in range(7):
+            col, row = hexpos[k]
+            dy, dz = -0.0095 * col, 0.0082 * row
+            ET.SubElement(head, "geom", name=f"eye_led{e * 7 + k}", type="cylinder", size="0.0042 0.0004",
+                          pos=f"0.0472 {y + dy:.4f} {0.036 + dz:.4f}", zaxis="1 0 0", material=f"eye_led{e * 7 + k}",
+                          contype="0", conaffinity="0", group="1", density="0")
+        ET.SubElement(head, "geom", name=f"eye_diffuser{e}", type="cylinder", size="0.0172 0.0006",
+                      pos=f"0.0500 {y:.4f} 0.036", zaxis="1 0 0", material="eye_diffuser",
+                      contype="0", conaffinity="0", group="1", density="0")
     # Chase camera rig: a mocap body that Sim moves to Beni's position and heading every step
     # (yaw only, ground level), with a camera behind and above looking forward. Shows up in
     # MuJoCo's camera list as "chase", next to "head_cam".
@@ -405,6 +433,15 @@ class Sim:
         self.gate_cfg = json.load(open(moe / "policy_property.json")) if self.gate_net else None
         self.wheel_geoms = {mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n + "_collision") for n in ("LW", "RW")}
         self.reset()
+
+    def set_eyes(self, colors):
+        """The eyes' LEDs: colors is a list of up to EYE_LEDS (r, g, b) 0..255 (the firmware's frame order)."""
+        m = self.m
+        for i, c in enumerate(colors[:EYE_LEDS]):
+            mid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, f"eye_led{i}")
+            # The frame's values are LED drive (PWM duty): light output is linear in them. The renderer's colours are
+            # sRGB-encoded, so the drive level is encoded, as a camera sees the LED.
+            m.mat_rgba[mid, :3] = [_srgb(v / 255.) for v in c]
 
     def reset(self, sitting=False):
         """Start state. sitting=True starts Beni already sitting (legs folded, body on its base), for a real Beni
