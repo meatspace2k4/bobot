@@ -468,6 +468,13 @@ class BoardLink:
                 time.sleep(2)
                 continue
             self.note("[spi5] connected: eye LEDs")
+            # The chain has no MISO: everything clocked in is 0. Those zeros are sent ahead, a reserve kept topped up,
+            # so a board that waits for its answer (X/R) finds it already there and never waits on this process.
+            ahead = 1 << 16
+            try:
+                c.sendall(bytes(ahead))
+            except OSError:
+                pass
             f = c.makefile("rb")
             frame = bytearray()
             try:
@@ -476,6 +483,10 @@ class BoardLink:
                     if not op:
                         break
                     if op == b"E":
+                        if os.environ.get("BENI_EYE_TIMING"):
+                            now = time.monotonic()
+                            with open(os.environ["BENI_EYE_TIMING"], "a") as tf:
+                                tf.write(f"{now:.4f} {len(frame)}\n")
                         if len(frame) >= EYE_FRAME:
                             self.eyes = eye_colors(bytes(frame[-EYE_FRAME:]))
                             if not said:
@@ -487,7 +498,7 @@ class BoardLink:
                     if op in (b"X", b"T"):
                         frame += f.read(n)
                     if op in (b"X", b"R"):
-                        c.sendall(bytes(n))
+                        c.sendall(bytes(n))          # top the reserve back up
             except OSError:
                 pass
             c.close()
