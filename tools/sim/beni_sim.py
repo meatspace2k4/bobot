@@ -241,17 +241,19 @@ def build_xml(root_dir: Path, room=None) -> str:
     ET.SubElement(head, "camera", name="head_cam", pos="0.06 0 0.05", xyaxes="0 -1 0 0 0 1", fovy="64.4")
     # Eyes: an RGB LED matrix behind a diffuser in each of the face's two round eye recesses (centres y +-0.0366,
     # z 0.036, radius ~17 mm, floor at x 0.0464, face at 0.0517). Fourteen LEDs, the firmware's frame width
-    # (led_*.csv rows: 14 x RRGGBB): 0..6 in the left eye (+y), 7..13 in the right, in a 2-3-2 hex with LED 3 (10) at the centre. Each LED has its own emissive material (eye_led<i>), coloured at runtime by Sim.set_eyes.
+    # (led_*.csv rows: 14 x RRGGBB): 0..6 in the left eye (+y), 7..13 in the right, wired as stock test_led_ctrl maps them (see below). Each LED has its own emissive material (eye_led<i>), coloured at runtime by Sim.set_eyes.
     asset = root.find("asset")
     for i in range(EYE_LEDS):
         ET.SubElement(asset, "material", name=f"eye_led{i}", rgba="0 0 0 1", emission="1", specular="0", shininess="0")
     ET.SubElement(asset, "material", name="eye_diffuser", rgba="1 1 1 0.3", emission="0", specular="0.3", shininess="0.6")
     for e, y in enumerate((0.0366, -0.0366)):
-        # 2-3-2 hex, row by row: 0 1 top, 2 3 4 middle (3 the centre), 5 6 bottom; within a row, left to right as
-        # seen from in front (robot -y increasing index). led_daily.csv keeps its brightest LED at 3 and 10.
-        hexpos = [(-.5, 1), (.5, 1), (-1, 0), (0, 0), (1, 0), (-.5, -1), (.5, -1)]
+        # Wiring, from stock test_led_ctrl: its eye diagram is a 2-3-2 hex (0 1 / 2 3 4 / 5 6, 3 the centre; right eye
+        # 7..13 alike) and its table at 0x6d6c puts diagram LED i at chain position [0,6,5,2,3,4,1][i]. Frames (and
+        # the CSV effects) are in chain order, so chain position k is drawn at diagram slot SLOT[k].
+        SLOT = [0, 6, 3, 4, 5, 2, 1]
+        hexpos = [(-.5, 1), (.5, 1), (-1, 0), (0, 0), (1, 0), (-.5, -1), (.5, -1)]   # diagram slots, seen from in front
         for k in range(7):
-            col, row = hexpos[k]
+            col, row = hexpos[SLOT[k]]
             dy, dz = -0.0095 * col, 0.0082 * row
             ET.SubElement(head, "geom", name=f"eye_led{e * 7 + k}", type="cylinder", size="0.0042 0.0004",
                           pos=f"0.0472 {y + dy:.4f} {0.036 + dz:.4f}", zaxis="1 0 0", material=f"eye_led{e * 7 + k}",
