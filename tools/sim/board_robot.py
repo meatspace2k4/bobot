@@ -4,9 +4,9 @@ lines, the way the real motor drivers, PMU and remote are. The board runs its st
 The board (x5emu, boot with LAB_UARTS=1) exposes its UARTs as run/uartN.sock. This process connects to:
   ttyS2 right leg ESC bus (hip node 0, knee node 1, wheel node 2), ttyS3 left leg bus, ttyS4 gimbal ESC (0x3F)
   ttyS6 PMU 0x0500, ttyS7 remote control (UWB / MCU)
-Every line carries two framings (x5emu lab/v1core.py demux): the ESCs' short frames from md_control's motor loop,
+Every line carries two framings (v1core.py demux, the sim's own copy): the ESCs' short frames from md_control's motor loop,
 answered here from the MuJoCo body, and V1 frames (version, DFU, PMU I2C/battery, ESC set-2), answered by the x5emu
-peripheral models in lab/v1core.py. This replaces lab/v1dev.py on those sockets; ports 6/7 behave exactly as it does.
+peripheral models in v1core.py (here, not x5emu's lab: the sim does not run another tree's code). This replaces lab/v1dev.py on those sockets; ports 6/7 behave exactly as it does.
 
 Short frames, from the ESC firmware (x5emu esc_firmware.md) and md_control:
   0x03 in, 11 B: three i16 currents for nodes 0, 1, 2 -> joint torque = current * ratio / kt (pnc_config
@@ -351,7 +351,6 @@ def main():
     ap.add_argument("--clock", type=int, default=3, help="the line whose 0x03 advances the body (left leg)")
     a = ap.parse_args()
     import json, beni_sim
-    sys.path.insert(0, os.path.join(a.x5emu, "lab"))
     import v1core, v1dfu
     pnc = json.load(open(a.pnc))
     motor = {n: pnc["joint_motor_config"][CONFIG[n]] for n in JOINTS}
@@ -510,7 +509,6 @@ class BoardLink:
     def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
         import collections, beni_sim
         x5emu = x5emu or os.environ.get("BENI_X5EMU", str(Path.home() / "Developer/beni-re/x5emu"))
-        sys.path.insert(0, os.path.join(x5emu, "lab"))
         import v1core, v1dfu
         pnc = board_pnc(x5emu)
         motor = {n: pnc["joint_motor_config"][CONFIG[n]] for n in JOINTS}

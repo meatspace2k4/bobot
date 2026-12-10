@@ -13,7 +13,7 @@ import numpy as np
 VM = os.environ.get("BENI_FW_VM", "eden")
 FW_DIR = Path(__file__).resolve().parent / "fw"
 # the peripheral models (ESC V1 + set-2, PMU, battery, RC, DFU) and the vendor package's module images they read
-V1_LAB = Path(os.environ.get("BENI_V1_LAB", Path.home() / "Developer/beni-re/x5emu/lab"))
+V1_LAB = Path(__file__).resolve().parent             # the sim's own copies (not x5emu's lab)
 V1_PKG = Path(os.environ.get("BENI_V1_PKG", Path.home() / "Developer/beni-re/beni-firmware/fw/x"))
 V1_MODULES = ("02", "05", "07")          # ESC, PMU, RC images (the 0x0800 image is 85 MB and not read by them)
 EGO_PARAM = "md_function.camera.ego_enabled"
