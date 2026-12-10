@@ -248,9 +248,10 @@ def build_xml(root_dir: Path, room=None) -> str:
     ET.SubElement(asset, "material", name="eye_diffuser", rgba="1 1 1 0.3", emission="0", specular="0.3", shininess="0.6")
     for e, y in enumerate((0.0366, -0.0366)):
         # Wiring, from stock test_led_ctrl: its eye diagram is a 2-3-2 hex (0 1 / 2 3 4 / 5 6, 3 the centre; right eye
-        # 7..13 alike) and its table at 0x6d6c puts diagram LED i at chain position [0,6,5,2,3,4,1][i]. Frames (and
-        # the CSV effects) are in chain order, so chain position k is drawn at diagram slot SLOT[k].
-        SLOT = [0, 6, 3, 4, 5, 2, 1]
+        # 7..13 alike); its table at 0x406d70 puts diagram LED i at chain position [6,5,2,3,4,1,0][i] (individual
+        # mode, main @0x401c50). Its CSV sequence mode writes columns to chain positions unmapped, so frames are in chain
+        # order: chain position k is drawn at diagram slot SLOT[k] (the table is its own inverse).
+        SLOT = [6, 5, 2, 3, 4, 1, 0]
         hexpos = [(-.5, 1), (.5, 1), (-1, 0), (0, 0), (1, 0), (-.5, -1), (.5, -1)]   # diagram slots, seen from in front
         for k in range(7):
             col, row = hexpos[SLOT[k]]
