@@ -138,7 +138,7 @@ class Body:
                 s = socket.socket(socket.AF_UNIX)
                 s.connect(self.imu_path)
                 s.setblocking(False)
-                self.imu_sock = s
+                self.imu_sock, self.imu_out = s, b""
                 self.imu_log(f"[imu] streaming body motion to {self.imu_path}")
             except OSError:
                 return
@@ -165,13 +165,24 @@ class Body:
             if "battery" in t:                       # the pack's SBS Temperature, 0.1 K (read by md_sys over the PMU)
                 import v1core
                 v1core.BATTERY_REGS[0x08] = int(round((t["battery"] + 273.15) * 10)).to_bytes(2, "little")
+        # The board reads fixed 25-byte records. A non-blocking send can take part of what is offered: the rest is
+        # kept and goes first next time, so a record is never cut. (The return value was ignored: one partial send
+        # shifted every later record, the board dropped them all as unknown, and its IMUs froze on the last good
+        # sample while the robot moved: md_control balanced on a still IMU and threw the robot about.) If the board
+        # falls behind, whole old records are dropped, never part of one.
+        old = getattr(self, "imu_out", b"")
+        head = len(old) % 25                         # the tail of a record already part sent: it must go first
+        out = old + rec
+        if len(out) - head > 25 * 64:
+            out = out[:head] + out[len(out) - 25 * 64:]
         try:
-            s.send(rec)
+            n = s.send(out)
+            self.imu_out = out[n:]
         except BlockingIOError:
-            pass
+            self.imu_out = out
         except OSError:
             s.close()
-            self.imu_sock = None
+            self.imu_sock, self.imu_out = None, b""
             self.imu_log("[imu] board link closed")
 
     def run(self):
@@ -425,6 +436,8 @@ LOCK_HOLD = 3.    # s: a long press (uwb_rc_handler.c FUN_0049ea90 key 3 evt 3: 
 def press_lock():
     global LOCK_UNTIL
     LOCK_UNTIL = time.monotonic() + LOCK_HOLD
+    for link in _links:                       # the remote is served in the board link's own process
+        link.send(("lock",))
     log(f"[ttyS7] remote: lock held {LOCK_HOLD:.0f} s (long press: stand/enable or stow)")
 
 
@@ -503,8 +516,9 @@ def eye_colors(frame):
     return out
 
 
-class BoardLink:
-    """The board's motor lines, PMU and remote, served from this process; body = the robot's state for the viewer."""
+class LocalLink:
+    """The board's motor lines, PMU and remote, served from this process; body = the robot's state for the viewer.
+    Run in a process of its own by BoardLink."""
 
     def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
         import collections, beni_sim
@@ -676,3 +690,113 @@ class BoardLink:
 
     def close(self):
         pass
+
+
+_links = []
+
+
+def _serve(model, start, x5emu, clock, conn):
+    """The board link's own process: the motor lines, the body's physics and the IMU stream answer md_control here,
+    where nothing waits on the viewer. In the viewer's process the lines shared its interpreter lock with the
+    rendering and the HUD panels: replies were held up, md_control saw every motor go silent at once (MotorOffline,
+    100 ms with no answer) and the body was stepped in lumps."""
+    L = LocalLink(model, start, x5emu, clock=clock)
+    eyes = None
+    while True:
+        while conn.poll():
+            m = conn.recv()
+            if m[0] == "place":
+                L.b.place(m[1], m[2])
+            elif m[0] == "rc":
+                L.rc = m[1]
+            elif m[0] == "lock":
+                press_lock()
+            elif m[0] == "close":
+                return
+        time.sleep(1 / 60)
+        out = {"body": L.body, "ready": L.ready, "ticks": L.b.ticks, "log": list(L.log),
+               "lines": [(ln.port, tuple(ln.joints), ln.held, ln.n03, ln.gap_max, ln.dt,
+                          [n for n, _ in ln.v1.devs.values()]) for ln in L.lines]}
+        if L.eyes is not eyes:
+            eyes = out["eyes"] = L.eyes
+        try:
+            conn.send(out)
+        except (BrokenPipeError, EOFError, OSError):
+            return
+
+
+class BoardLink:
+    """The viewer's handle on the board link, which runs in a process of its own (_serve): the same attributes the
+    viewer reads (body, ready, lines, log, eyes, b.ticks), sticks, F5 and F11 sent to it."""
+
+    def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
+        import collections, multiprocessing as mp, types
+        ctx = mp.get_context("spawn")
+        ctx.set_executable(str(Path(sys.prefix) / "bin" / "python3"))    # the venv's python, not the mjpython app
+        self._conn, child = ctx.Pipe()
+        self.proc = ctx.Process(target=_serve, args=(str(model), start, x5emu, clock, child), daemon=True)
+        self.proc.start()
+        self.programs = ("x5emu board: md_control and the stock firmware",)
+        self.ready, self.down, self.busy, self.body, self.eyes = False, None, False, None, None
+        self.log, self.lines, self._rc, self._lock = collections.deque(maxlen=5), [], (0, 0, 0), threading.Lock()
+        link = self
+
+        class _Body:
+            ticks = 0
+
+            def place(self, qpos, qvel):
+                link.send(("place", list(map(float, qpos)), list(map(float, qvel))))
+        self.b = _Body()
+        self._ns = ns = types.SimpleNamespace
+        self.lines = [ns(port=p, joints=(), held=False, n03=0, gap_max=0., dt=dt, v1=ns(devs={})) for p in (2, 3, 4, 6, 7)]
+        _links.append(self)
+        threading.Thread(target=self._pull, daemon=True).start()
+
+    def send(self, m):
+        try:
+            with self._lock:
+                self._conn.send(m)
+        except OSError:
+            pass
+
+    @property
+    def rc(self):
+        return self._rc
+
+    @rc.setter
+    def rc(self, v):
+        if v != self._rc:
+            self._rc = v
+            self.send(("rc", v))
+
+    def _pull(self):
+        ns = self._ns
+        while True:
+            try:
+                m = self._conn.recv()
+            except (EOFError, OSError):
+                self.down = "board link process ended"
+                return
+            self.body, self.ready, self.b.ticks = m["body"], m["ready"], m["ticks"]
+            self.log.clear()
+            self.log.extend(m["log"])
+            self.lines = [ns(port=p, joints=j, held=h, n03=n, gap_max=g, dt=dt,
+                             v1=ns(devs={i: (d, None) for i, d in enumerate(devs)}))
+                          for p, j, h, n, g, dt, devs in m["lines"]]
+            if "eyes" in m:
+                self.eyes = m["eyes"]
+
+    def pub(self, topic, fields):
+        pass
+
+    def frame(self, w, h, nv12):
+        pass
+
+    def get(self, topic):
+        return None
+
+    def rates(self):
+        return {("in", f"ttyS{ln.port} 0x03"): ln.n03 for ln in self.lines if ln.joints}
+
+    def close(self):
+        self.send(("close",))
