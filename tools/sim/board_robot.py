@@ -378,7 +378,7 @@ def main():
     for ln in lines:
         ln.dt, ln.clock = a.dt, ln.port == a.clock
     for ln in lines:
-        threading.Thread(target=ln.serve, daemon=True).start()
+        threading.Thread(target=_interactive(ln.serve), daemon=True).start()
     log(f"board robot up: lines {', '.join(f'ttyS{ln.port}' for ln in lines)}; {len(pkg)} package images")
 
     def status():
@@ -544,8 +544,8 @@ class LocalLink:
         for ln in self.lines:
             ln.dt, ln.clock = dt, ln.port == clock
             ln.v1.log = lambda s, p=ln.port: self.note(f"[ttyS{p}] {s}")
-            threading.Thread(target=ln.serve, daemon=True).start()
-        threading.Thread(target=self._publish, daemon=True).start()
+            threading.Thread(target=_interactive(ln.serve), daemon=True).start()
+        threading.Thread(target=_interactive(self._publish), daemon=True).start()
         self.rc = (0, 0, 0)          # the remote's sticks (ch0, ch1 percent) and flags, from the viewer's keyboard
         threading.Thread(target=self._remote, daemon=True).start()
         self.eyes = None             # the latest 14 (r, g, b) from SPI5, when the board offers run/spi5.sock
@@ -695,11 +695,25 @@ class LocalLink:
 _links = []
 
 
+def _interactive(fn):
+    """fn, run on a thread at macOS's user-interactive class (the class of QEMU's vCPUs). A motor line's reply is
+    due within md_control's control period (1.25 ms at 800 Hz); at the default class macOS parks the thread on an
+    efficiency core or behind other work, and the reply lands a period late (md_control: Queue accumulation, SLOW
+    read, and over 100 ms of that MotorOffline)."""
+    def run(*a):
+        if sys.platform == "darwin":
+            import ctypes
+            ctypes.CDLL("/usr/lib/libSystem.B.dylib").pthread_set_qos_class_self_np(0x21, 0)  # QOS_CLASS_USER_INTERACTIVE
+        return fn(*a)
+    return run
+
+
 def _serve(model, start, x5emu, clock, conn):
     """The board link's own process: the motor lines, the body's physics and the IMU stream answer md_control here,
     where nothing waits on the viewer. In the viewer's process the lines shared its interpreter lock with the
     rendering and the HUD panels: replies were held up, md_control saw every motor go silent at once (MotorOffline,
     100 ms with no answer) and the body was stepped in lumps."""
+    _interactive(lambda: None)()           # this loop steps nothing time-critical, but the body it reads is shared
     L = LocalLink(model, start, x5emu, clock=clock)
     eyes = None
     while True:
