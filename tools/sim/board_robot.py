@@ -716,7 +716,14 @@ def _interactive(fn):
     def run(*a):
         if sys.platform == "darwin":
             import ctypes
-            ctypes.CDLL("/usr/lib/libSystem.B.dylib").pthread_set_qos_class_self_np(0x21, 0)  # QOS_CLASS_USER_INTERACTIVE
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.pthread_set_qos_class_self_np(0x21, 0)  # QOS_CLASS_USER_INTERACTIVE
+            # The class is accepted and not applied in the link's process (not the foreground app): its threads ran
+            # at the default priority, 31. Set the priority the class would give (47) directly, as x5emu does.
+            class _Param(ctypes.Structure):
+                _fields_ = [("sched_priority", ctypes.c_int), ("opaque", ctypes.c_char * 4)]
+            lib.pthread_self.restype = ctypes.c_void_p
+            lib.pthread_setschedparam(ctypes.c_void_p(lib.pthread_self()), 1, ctypes.byref(_Param(47)))  # SCHED_OTHER
         return fn(*a)
     return run
 
