@@ -102,24 +102,42 @@ class Body:
             self.imu_sample()
 
     def imus(self, x5emu, log):
-        """The two BMI270s on the board's SPI buses, fed from the model's IMU sites (bmi270.py).
-        spi0 (INT1 -> ls_gpio1 pin 13) is the body IMU, spi6 (INT1 -> hs_gpio0 pin 5) the head camera's: the stock
-        kernel's md_cpu_layout names spi0.0 body_consumer and spi6.0 cam_consumer."""
-        import bmi270
+        """The board's two BMI270s are answered on the board (x5emu x5_lz110.c X5Bmi): the body only tells them how
+        it moves. run/imu.sock (X5_IMU_SOCK) takes records of u8 imu (0 = spi0, the body; 1 = spi6, the head camera)
+        and six f32 LE, specific force (m/s^2) and rate (rad/s), from the model's IMU sites; each is one sample (data
+        ready on INT1). Sent without waiting: a board that is not reading drops the link, which is taken up again."""
         def adr(n):
-            i = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SENSOR, n)
-            return self.m.sensor_adr[i]
-        self.imu = []
-        for name, bus, base, line, acc, gyr in (("bmi270 body", 0, 0x34130000, 13, "imu_acc", "imu_gyro"),
-                                                ("bmi270 head", 6, 0x35060000, 5, "head_imu_acc", "head_imu_gyro")):
-            dev = bmi270.SpiDevice(bmi270.Bmi270(name, log), x5emu, bus, base, line, log)
-            self.imu.append((dev, adr(acc), adr(gyr)))
+            return self.m.sensor_adr[mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SENSOR, n)]
+        self.imu = [(0, adr("imu_acc"), adr("imu_gyro")), (1, adr("head_imu_acc"), adr("head_imu_gyro"))]
+        self.imu_path, self.imu_sock, self.imu_next, self.imu_log = os.path.join(x5emu, "run/imu.sock"), None, 0., log
 
     def imu_sample(self):
-        s, t = self.d.sensordata, self.d.time
-        for dev, a, g in getattr(self, "imu", ()):
-            if dev.chip.sample(tuple(s[a:a + 3]), tuple(s[g:g + 3]), t):
-                dev.data_ready()
+        if not getattr(self, "imu", None):
+            return
+        s = self.imu_sock
+        if s is None:
+            now = time.monotonic()
+            if now < self.imu_next:
+                return
+            self.imu_next = now + 1.
+            try:
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(self.imu_path)
+                s.setblocking(False)
+                self.imu_sock = s
+                self.imu_log(f"[imu] streaming body motion to {self.imu_path}")
+            except OSError:
+                return
+        d = self.d.sensordata
+        rec = b"".join(struct.pack("<B6f", i, *d[a:a + 3], *d[g:g + 3]) for i, a, g in self.imu)
+        try:
+            s.send(rec)
+        except BlockingIOError:
+            pass
+        except OSError:
+            s.close()
+            self.imu_sock = None
+            self.imu_log("[imu] board link closed")
 
     def run(self):
         m, d = self.m, self.d
