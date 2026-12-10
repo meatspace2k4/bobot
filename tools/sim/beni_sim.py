@@ -255,7 +255,7 @@ def build_xml(root_dir: Path, room=None) -> str:
         hexpos = [(-.5, 1), (.5, 1), (-1, 0), (0, 0), (1, 0), (-.5, -1), (.5, -1)]   # diagram slots, seen from in front
         for k in range(7):
             col, row = hexpos[SLOT[k]]
-            dy, dz = -0.0095 * col, 0.0082 * row
+            dy, dz = 0.0095 * col, 0.0082 * row          # facing the robot, its left (+y) is the viewer's right
             ET.SubElement(head, "geom", name=f"eye_led{e * 7 + k}", type="cylinder", size="0.0042 0.0004",
                           pos=f"0.0472 {y + dy:.4f} {0.036 + dz:.4f}", zaxis="1 0 0", material=f"eye_led{e * 7 + k}",
                           contype="0", conaffinity="0", group="1", density="0")

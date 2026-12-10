@@ -293,6 +293,15 @@ class FirmwareSource:
             k[f"data.keypoints[{3 * n}]"], k[f"data.keypoints[{3 * n + 1}]"], k[f"data.keypoints[{3 * n + 2}]"] = x0 + u * w, y0 + v * h, .9
         L.pub("/data/target/person_keypoints", k)
 
+    def reset_scene(self, sim):
+        """F5: the firmware is started again with the robot powered on folded at the origin."""
+        if self.link is not None:
+            self.link.close()
+        self.link, self.unfold = None, None
+        sim.reset()
+        mujoco.mj_forward(sim.m, sim.d)
+        self.start(sim)
+
     def drive(self, ch, dt):
         """One viewer step: the sticks and the camera's detections go to the firmware; the body the firmware's
         controller is driving is shown."""
@@ -405,6 +414,14 @@ class BoardSource(FirmwareSource):
             mujoco.mj_forward(sim.m, sim.d)
             self.link = board_robot.BoardLink(model, {"qpos": sim.d.qpos.tolist(), "qvel": sim.d.qvel.tolist()})
             self.down = None
+
+    def reset_scene(self, sim):
+        """F5: the body is put back folded at the origin; the board keeps running (its firmware is not the scene)."""
+        self.kb.start(sim)
+        sim.reset(sitting=True)
+        mujoco.mj_forward(sim.m, sim.d)
+        if self.link is not None:
+            self.link.b.place(sim.d.qpos, sim.d.qvel)
 
     def drive(self, ch, dt):
         super().drive(ch, dt)

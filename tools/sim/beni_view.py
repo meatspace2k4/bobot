@@ -8,7 +8,7 @@ Each capture's stick timeline (topic_trace.py *.sticks.csv) is a collection; eac
 activity is a scene. "Box tour" drives to each box in clockwise order through the same stick channels.
 With --beni-firmware it opens on Ego (beni_motion.py): Beni's own Ego mode and motions; Cmd+K then a letter asks
 for a motion (the line at the top lists them).
-Keys: F6/F7 scene, F8/F9 collection, F10 camera: body follow / head follow / through the head camera,
+Keys: F5 reset the scene, F6/F7 scene, F8/F9 collection, F10 camera: body follow / head follow / through the head camera,
 in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the real Beni through the sim); everything else is MuJoCo's viewer (Tab panels, Space pause, ...).
 
 usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
@@ -285,7 +285,7 @@ def show_boxes(m, geoms, on):
 
 
 # GLFW key codes; F1-F5 and most letters belong to MuJoCo's own viewer.
-KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 295, 296, 297, 298, 299, 301
+KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 294, 295, 296, 297, 298, 299, 301
 
 
 class Overlay:
@@ -566,6 +566,9 @@ def run(a, ui):
 
     def key(k):
         n = len(cols[st["col"]][1])
+        if k == KEY_F5:                       # the scene from its start: the robot put back, the scene played again
+            st["reset"] = True
+            return
         if k == KEY_F6:
             st["cur"] = (st["cur"] - 1) % n
         elif k == KEY_F7:
@@ -603,102 +606,120 @@ def run(a, ui):
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
         v.cam.type, v.cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, a.camera)
-    print("F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, F11 remote lock long press (stand/stow), live scene: F7 drive / F6 watch", flush=True)
+    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, F11 remote lock long press (stand/stow), live scene: F7 drive / F6 watch", flush=True)
     n = lambda x: max(-1., min(1., (x - 1000) / 999))
     last_ch4, last_ch5, src, ch, vx, wz = 32, None, None, list(NEUTRAL), 0., 0.
     acc, last, label_next = 0., time.monotonic(), 0.
     while v.is_running():
-        now = time.monotonic()
-        if st["toggle_head"]:
-            st["toggle_head"] = False
-            with v.lock():
-                on = follow.toggle_head(d)
-            print(f"camera: {on}", flush=True)
-        if st["toggle_arm"]:
-            st["toggle_arm"] = False
-            if isinstance(src, TwinSource):
+        # Cocoa objects made on this thread (the panels' strings, colours, paths, images) are autoreleased; this
+        # thread has no run loop to drain them, so each loop drains its own (without it they piled up, ~200 MB/s).
+        with objc.autorelease_pool():
+            now = time.monotonic()
+            if st["toggle_head"]:
+                st["toggle_head"] = False
                 with v.lock():
-                    on = src.set_armed(not src.armed)
-                print("ARMED: arrow keys drive the real Beni" if on else "disarmed", flush=True)
-        if st["knock"]:
-            st["knock"] = False
-            with v.lock():
-                sim.knock()
-        if st.pop("fw_ego", False) and isinstance(src, FirmwareSource):
-            src.ego(not src.ego_switch)
-        if st["ego_key"] and isinstance(src, EgoSource):
-            c, st["ego_key"] = st["ego_key"], None
-            with v.lock():
-                if c in ("e", "+"):
-                    src.ego.switch(True if c == "+" else not src.ego.enabled)
-                    print(f"ego switch {'on' if src.ego.enabled else 'off'}", flush=True)
-                elif not src.ego.request(EgoSource.KEYS[c], "asked"):
-                    print(f"ego: {EgoSource.KEYS[c]} not played ({'Ego is not active' if not src.ego.active else 'a higher priority motion is playing'})", flush=True)
-        acc += now - last  # real time, all of it: the sim keeps the real robot's clock
-        last = now
-        if st["pending"]:
-            st["pending"] = False
-            with v.lock():
-                new = cols[st["col"]][1][st["cur"]]
-                # a change of scene or collection is the same robot going on: nothing is reset
-                src = new
-                show_boxes(m, box_geoms, isinstance(src, BoxTour))
-                TwinSource.hide(m, d)
-                v.user_scn.ngeom = 0
-                src.start(sim)
-            last_ch4, acc = 32, 0.
-            if overlay:
-                overlay.reset()   # the camera keeps the user's view
-            print(f"{cols[st['col']][0]} / {src.name}", flush=True)
-        with v.lock():
-            while acc >= STEP:
-                acc -= STEP
-                if src.done() and isinstance(src, CaptureSource) and st["cur"] + 1 < len(cols[st["col"]][1]):
-                    st["cur"] += 1  # scenes in a collection play through; the robot keeps its state
-                    src = cols[st["col"]][1][st["cur"]]
+                    on = follow.toggle_head(d)
+                print(f"camera: {on}", flush=True)
+            if st["toggle_arm"]:
+                st["toggle_arm"] = False
+                if isinstance(src, TwinSource):
+                    with v.lock():
+                        on = src.set_armed(not src.armed)
+                    print("ARMED: arrow keys drive the real Beni" if on else "disarmed", flush=True)
+            if st["knock"]:
+                st["knock"] = False
+                with v.lock():
+                    sim.knock()
+            if st.pop("fw_ego", False) and isinstance(src, FirmwareSource):
+                src.ego(not src.ego_switch)
+            if st["ego_key"] and isinstance(src, EgoSource):
+                c, st["ego_key"] = st["ego_key"], None
+                with v.lock():
+                    if c in ("e", "+"):
+                        src.ego.switch(True if c == "+" else not src.ego.enabled)
+                        print(f"ego switch {'on' if src.ego.enabled else 'off'}", flush=True)
+                    elif not src.ego.request(EgoSource.KEYS[c], "asked"):
+                        print(f"ego: {EgoSource.KEYS[c]} not played ({'Ego is not active' if not src.ego.active else 'a higher priority motion is playing'})", flush=True)
+            acc += now - last  # real time, all of it: the sim keeps the real robot's clock
+            last = now
+            if st.get("reset"):
+                st["reset"] = False
+                with v.lock():
+                    TwinSource.hide(m, d)
+                    v.user_scn.ngeom = 0
+                    if hasattr(src, "reset_scene"):
+                        src.reset_scene(sim)
+                    else:
+                        sim.reset()
+                        mujoco.mj_forward(m, d)
+                        src.start(sim)
+                last_ch4, acc = 32, 0.
+                if overlay:
+                    overlay.reset()
+                print(f"reset: {cols[st['col']][0]} / {src.name}", flush=True)
+            if st["pending"]:
+                st["pending"] = False
+                with v.lock():
+                    new = cols[st["col"]][1][st["cur"]]
+                    # a change of scene or collection is the same robot going on: nothing is reset
+                    src = new
+                    show_boxes(m, box_geoms, isinstance(src, BoxTour))
+                    TwinSource.hide(m, d)
+                    v.user_scn.ngeom = 0
                     src.start(sim)
-                    print(f"{cols[st['col']][0]} / {src.name}", flush=True)
-                ch = src.sticks(sim) if not src.done() else NEUTRAL
-                code = (ch[4] >> 6) if ch[4] & 32 else 0
-                if ch[4] != last_ch4 and code:
-                    print(f"  ch4 {ACTION_NAMES.get(code, code)}", flush=True)
-                    if overlay:
-                        overlay.action(code)
-                    if code == 1:
-                        sim.jump()
-                last_ch4 = ch[4]
-                if len(ch) > 5 and ch[5] != last_ch5 and ch[5] in (554, 816):
-                    sim.head.q = 0.0      # the real robot's posture command (sit 554 / stand 816) centres its head
-                last_ch5 = ch[5] if len(ch) > 5 else last_ch5
-                vx, wz = src.speeds(ch, n, a) if hasattr(src, "speeds") else (n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max)
-                head_rate = -n(ch[2])
-                if isinstance(src, EgoSource):    # Ego acts at rest and gives way to the sticks
-                    vx, wz, head_rate = src.ego.tick(vx, wz, head_rate, STEP)
-                if isinstance(src, FirmwareSource):   # the firmware's own controller moves the body
-                    src.drive(ch, STEP)
-                else:
-                    sim.step(vx, wz, sim.head.step(head_rate, STEP))
-        if isinstance(src, TwinSource):
-            src.draw(v, m, d)
-        if overlay:
+                last_ch4, acc = 32, 0.
+                if overlay:
+                    overlay.reset()   # the camera keeps the user's view
+                print(f"{cols[st['col']][0]} / {src.name}", flush=True)
             with v.lock():
-                follow.update(d)
-            overlay.draw(v, cols, st["col"], st["cur"], src, ch, vx, wz,
-                         None if isinstance(src, TwinSource) else (((ch[3] & 0x3F) - 31) / 31) * a.tilt_max)
-        else:
-            # Stock view: follow camera; corner label names collection, scene and time.
+                while acc >= STEP:
+                    acc -= STEP
+                    if src.done() and isinstance(src, CaptureSource) and st["cur"] + 1 < len(cols[st["col"]][1]):
+                        st["cur"] += 1  # scenes in a collection play through; the robot keeps its state
+                        src = cols[st["col"]][1][st["cur"]]
+                        src.start(sim)
+                        print(f"{cols[st['col']][0]} / {src.name}", flush=True)
+                    ch = src.sticks(sim) if not src.done() else NEUTRAL
+                    code = (ch[4] >> 6) if ch[4] & 32 else 0
+                    if ch[4] != last_ch4 and code:
+                        print(f"  ch4 {ACTION_NAMES.get(code, code)}", flush=True)
+                        if overlay:
+                            overlay.action(code)
+                        if code == 1:
+                            sim.jump()
+                    last_ch4 = ch[4]
+                    if len(ch) > 5 and ch[5] != last_ch5 and ch[5] in (554, 816):
+                        sim.head.q = 0.0      # the real robot's posture command (sit 554 / stand 816) centres its head
+                    last_ch5 = ch[5] if len(ch) > 5 else last_ch5
+                    vx, wz = src.speeds(ch, n, a) if hasattr(src, "speeds") else (n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max)
+                    head_rate = -n(ch[2])
+                    if isinstance(src, EgoSource):    # Ego acts at rest and gives way to the sticks
+                        vx, wz, head_rate = src.ego.tick(vx, wz, head_rate, STEP)
+                    if isinstance(src, FirmwareSource):   # the firmware's own controller moves the body
+                        src.drive(ch, STEP)
+                    else:
+                        sim.step(vx, wz, sim.head.step(head_rate, STEP))
+            if isinstance(src, TwinSource):
+                src.draw(v, m, d)
+            if overlay:
+                with v.lock():
+                    follow.update(d)
+                overlay.draw(v, cols, st["col"], st["cur"], src, ch, vx, wz,
+                             None if isinstance(src, TwinSource) else (((ch[3] & 0x3F) - 31) / 31) * a.tilt_max)
+            else:
+                # Stock view: follow camera; corner label names collection, scene and time.
+                with v.lock():
+                    follow.update(d)
+                if now >= label_next:
+                    label_next = now + 0.25
+                    v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
+                                 f"{cols[st['col']][0]}  /  {src.name}", src.status()))
+            v.sync()  # one render per loop; the physics above catches up to wall time
+            # One loop per 1/30 s, and the wait is spent holding the viewer's lock: its render loop takes that lock for
+            # every frame, so it draws one frame per loop here and no more. Left to itself it draws a frame for every
+            # refresh of the display (120 a second on this one), and drawing the frames is what the window costs.
             with v.lock():
-                follow.update(d)
-            if now >= label_next:
-                label_next = now + 0.25
-                v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
-                             f"{cols[st['col']][0]}  /  {src.name}", src.status()))
-        v.sync()  # one render per loop; the physics above catches up to wall time
-        # One loop per 1/30 s, and the wait is spent holding the viewer's lock: its render loop takes that lock for
-        # every frame, so it draws one frame per loop here and no more. Left to itself it draws a frame for every
-        # refresh of the display (120 a second on this one), and drawing the frames is what the window costs.
-        with v.lock():
-            time.sleep(max(0.001, 1 / 30 - (time.monotonic() - now)))
+                time.sleep(max(0.001, 1 / 30 - (time.monotonic() - now)))
 
 
 def main():

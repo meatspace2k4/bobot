@@ -80,15 +80,29 @@ class Body:
         self.snap = self.snapshot()
         self.steps, self.ticks = 0, 0
 
+    def place(self, qpos, qvel):
+        """Put the body in a state (the viewer's scene reset); the board's commands go on driving it from there."""
+        with self.lock:
+            self.d.qpos[:], self.d.qvel[:] = qpos, qvel
+            self.d.ctrl[:] = 0
+            mujoco.mj_forward(self.m, self.d)
+            self.snap = self.snapshot()
+
     def snapshot(self):
         d = self.d
         return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(d.ctrl[self.ja[n]])) for n in JOINTS}
 
     def tick(self, dt):
-        """Lockstep: advance the body by one md_control control period (dt s)."""
+        """Advance the body by dt s, the time since md_control's last command on the clock line: the body runs in
+        the board's time (the guest's clock is the host's), as the real robot's does in its controller's. Stepped
+        by a fixed period per command (1 ms) it ran at md_control's loop rate over 1 kHz: at the board's 530 Hz,
+        half speed, and the balance controller, tuned for the real plant, overdrove it and it fell on standing."""
         m, d = self.m, self.d
+        self.due = getattr(self, "due", 0.) + dt
+        steps = int(self.due / m.opt.timestep)
+        self.due -= steps * m.opt.timestep
         with self.lock:
-            for _ in range(max(1, int(round(dt / m.opt.timestep)))):
+            for _ in range(steps):
                 for n in JOINTS:
                     t = self.cmd[n]
                     if n in self.spring:
@@ -129,7 +143,28 @@ class Body:
             except OSError:
                 return
         d = self.d.sensordata
-        rec = b"".join(struct.pack("<B6f", i, *d[a:a + 3], *d[g:g + 3]) for i, a, g in self.imu)
+        def chip(i, v):
+            # the head camera's BMI270 sits rotated on the LZ110 P2 board: md_control maps its axes to the head's
+            # with an X/Y swap and a Z flip ("LZ110_P2 gimbal IMU transform applied"), so the chip reports the head's
+            # motion as (y, x, -z). Sent in the head's frame, the yaw rate reached md_control inverted and the gimbal's
+            # IMU loop drove the head along its own turn, stop to stop at full current.
+            # The body's BMI270 is mounted upside down about X: md_control's robot IMU matrix is diag(1, -1, -1).
+            # Sent unrotated, md_control saw gravity and the pitch rate inverted and the legs fought the fall the
+            # wrong way: it flailed and fell the moment it stood. (md_control main.cc, matrices at 0x5579a8 and
+            # 0x5579d0; device0 = spi6 head camera, device1 = spi0 body.)
+            if i == 1:
+                return (v[1], v[0], -v[2])
+            return (v[0], -v[1], -v[2])
+        rec = b"".join(struct.pack("<B6f", i, *chip(i, d[a:a + 3]), *chip(i, d[g:g + 3])) for i, a, g in self.imu)
+        now = time.monotonic()
+        if now >= getattr(self, "die_next", 0.):     # the robot's temperatures (this Mac's), once a second
+            self.die_next = now + 1.
+            t = mac_temps()
+            if "cpu" in t:
+                rec += struct.pack("<B6f", 0x80, t.get("soc", t["cpu"]), t.get("nand", t["cpu"]), t["cpu"], 0, 0, 0)
+            if "battery" in t:                       # the pack's SBS Temperature, 0.1 K (read by md_sys over the PMU)
+                import v1core
+                v1core.BATTERY_REGS[0x08] = int(round((t["battery"] + 273.15) * 10)).to_bytes(2, "little")
         try:
             s.send(rec)
         except BlockingIOError:
@@ -230,7 +265,8 @@ class Line:
                 c = self.body.motor[j]
                 self.body.cmd[j] = cur[k] * c["ratio"] / c["kt"] if on else 0.
             if self.clock:
-                self.body.tick(self.dt)
+                prev, self.clock_t = getattr(self, "clock_t", None), now
+                self.body.tick(min(now - prev, 0.1) if prev is not None else self.dt)
             self.tick03 = self.body.ticks
             return self.chain(0)
         if t == 0x12 and pl:
@@ -297,6 +333,7 @@ class Line:
                             s.sendall(b"".join(out))
                     except OSError:
                         break
+
             self.sock = None
             s.close()
             log(f"[ttyS{self.port}] disconnected")
@@ -404,6 +441,50 @@ def rc_frame(ch0, ch1, flags=0, dev=0):
     return b + bytes([v1proto.crc8(b)])
 
 
+_mac = {"t": {}}
+
+
+def mac_temps():
+    """This Mac's temperature sensors, degC, as the robot's (the board reads them as its own): mac/soc_temp (IOHID,
+    no root), built on first use. Grouped as the robot uses them:
+      cpu     hottest SoC CPU die ("PMU tdie*")       -> PVT TS channel 2, the thermal-cpu zone
+      soc     hottest SoC package/device ("PMU tdev*")  -> PVT TS channel 0, the thermal-ddr zone (no DRAM sensor on the Mac)
+      nand    the SSD controller ("NAND CH0 temp")     -> PVT TS channel 1 (no zone on the robot)
+      battery the gas gauge ("gas gauge battery")       -> the battery pack's SBS Temperature (0x08) on the PMU's I2C
+    Empty until the first reading."""
+    if "proc" not in _mac:
+        import subprocess
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac")
+        exe = os.path.join(here, "soc_temp")
+        if not os.path.exists(exe):
+            subprocess.run(["clang", "-O2", "-framework", "IOKit", "-framework", "CoreFoundation",
+                            os.path.join(here, "soc_temp.c"), "-o", exe], check=False, capture_output=True)
+        try:
+            _mac["proc"] = subprocess.Popen([exe], stdout=subprocess.PIPE, text=True)
+        except OSError:
+            _mac["proc"] = None
+        def read(p):
+            cur = {}
+            for line in p.stdout:
+                if not line.strip():
+                    g = {}
+                    for name, k in (("tdie", "cpu"), ("tdev", "soc"), ("NAND", "nand"), ("gas gauge battery", "battery")):
+                        v = [t for n, t in cur.items() if name in n]
+                        if v:
+                            g[k] = max(v)
+                    _mac["t"], cur = g, {}
+                    continue
+                n, _, t = line.rstrip("\n").rpartition("\t")
+                try:
+                    cur[n] = max(cur.get(n, -1e9), float(t))
+                except ValueError:
+                    pass
+        if _mac["proc"]:
+            threading.Thread(target=read, args=(_mac["proc"],), daemon=True).start()
+    return _mac["t"]
+
+
+
 EYE_FRAME = 14 * 32      # md_sys / test_led_ctrl on SPI5: 14 LEDs x 32 bits, one SPI byte per bit (x5emu eye_leds.md)
 
 
@@ -506,6 +587,10 @@ class BoardLink:
                     del buf[:i]
                     if last is not None:
                         self.eyes = eye_colors(last)
+                        self.eye_raw = last
+                        if os.environ.get("BENI_EYE_RAW"):
+                            with open(os.environ["BENI_EYE_RAW"], "a") as fr:
+                                fr.write(f"{time.time():.3f} {len(frame)} {last.hex()}\n")
                         if not said:
                             said = True
                             self.note(f"[spi5] first eye frame ({len(last)} B): {self.eyes}")
