@@ -384,6 +384,17 @@ def load_prefs():
         return {}
 
 
+def window_frame(f):
+    """A saved window frame [x, y, width, height] (screen points, AppKit's bottom-left origin) if it is one that can
+    be put back, else None: four finite numbers and a window big enough to get hold of."""
+    import math
+    if not isinstance(f, (list, tuple)) or len(f) != 4:
+        return None
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in f):
+        return None
+    return [float(x) for x in f] if f[2] >= 200 and f[3] >= 150 else None
+
+
 def save_prefs(p):
     import json
     os.makedirs(os.path.dirname(PREFS), exist_ok=True)
@@ -493,10 +504,38 @@ def run(a, ui):
     prefs = load_prefs()
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
-              cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={})
+              cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
+              window=window_frame(prefs.get("window")))
 
     def keep():
-        save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose")})
+        save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window")})
+
+    def keep_window():
+        """Main thread, once the viewer's window exists: put it where it was when the sim last ran, and from then on
+        keep its position and size whenever the user moves or resizes it."""
+        import AppKit
+        app = AppKit.NSApplication.sharedApplication()
+        wins = [w for w in app.windows() if w.isVisible() and w.canBecomeMainWindow()]
+        if not wins:
+            return
+        win = max(wins, key=lambda w: w.frame().size.width * w.frame().size.height)
+        if st["window"]:
+            x, y, w, h = st["window"]
+            fr = AppKit.NSMakeRect(x, y, w, h)
+            if any(AppKit.NSIntersectsRect(fr, sc.frame()) for sc in AppKit.NSScreen.screens()):   # that display is still there
+                win.setFrame_display_(fr, True)
+
+        def moved(note):
+            f = win.frame()
+            cur = [f.origin.x, f.origin.y, f.size.width, f.size.height]
+            if window_frame(cur) and cur != st["window"]:
+                st["window"] = cur
+                keep()
+        nc = AppKit.NSNotificationCenter.defaultCenter()
+        q = AppKit.NSOperationQueue.mainQueue()
+        st["window_obs"] = [nc.addObserverForName_object_queue_usingBlock_(n, win, q, moved) for n in
+                            (AppKit.NSWindowDidMoveNotification, AppKit.NSWindowDidEndLiveResizeNotification,
+                             AppKit.NSWindowDidResizeNotification)]
 
     def show_toggles():                  # main thread: the menu's check marks follow the toggles
         for k, it in st["items"].items():
@@ -677,6 +716,7 @@ def run(a, ui):
     with objc.autorelease_pool():
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(hand_back)
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(add_menu)   # after the window: its menu bar exists
+        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(keep_window)
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
     follow = FollowCamera(v, m, base, d, distance=1.2 if ui else 1.1, elevation=-20. if ui else -18.,
