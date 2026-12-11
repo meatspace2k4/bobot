@@ -594,7 +594,7 @@ def robot_commands(console, board_robot):
     sh.variable("speed", 0, "Remote: the speed gear, 0 to 3.", speed)
 
 
-TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6, "log": 7}
+TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6, "serial": 7}
 
 
 def viewer_commands(console, v):
@@ -786,11 +786,11 @@ def syslog_rows(line, wide=None):
     return rows[:1] + [More(r) for r in rows[1:]]
 
 
-ALL = object()        # the "all tags" row of the log tab's list
+ALL = object()        # the "all tags" row of the serial tab's list
 
 
 class SysLog(TextLog):
-    """The log tab: the robot's own programs' log (md_sys, md_control, md_function_v2 ... write to md_log_manager's
+    """The serial tab: the robot's own programs' log (md_sys, md_control, md_function_v2 ... write to md_log_manager's
     file on the board, not to the serial console), followed read-only from x5emu's run/syslog.log.
 
     It runs at a hundred lines a second and more, much of it one tag repeating, so the tags can be picked:
@@ -801,6 +801,8 @@ class SysLog(TextLog):
     SOURCE, WAITING = "syslog", "waiting for x5emu's run/syslog.log (the robot's program log)"
     FILE, ROWS = "syslog.log", staticmethod(syslog_rows)
     CAP = 20000                        # more than the other tabs: at this rate 4,000 lines are half a minute
+    FIRST = 8 << 20                    # the whole file at the start (it is kept under 8 MB): what was logged before the
+                                       # viewer came up is there to be found, as far back as CAP lines
     AT = (74, 88, 90, 176)             # time, level, (nothing), tag, text
     TAG_X = hud.PANEL_PAD + 176        # the text begins here: left of it a click is on the tag
 
@@ -1290,7 +1292,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults, 7 log (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults, 7 serial (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -1370,7 +1372,7 @@ class Overlay:
                 self.nets.pop(0, None)
             elif getattr(self.nets.get(0), "link", None) is not link:       # this scene's link: its log is tab 0's content
                 self.nets[0] = LinkLog(link)
-            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "log"]
+            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "serial"]
             names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
             if self.bus_tab == 0 or self.bus_tab not in self.nets:        # the firmware bus: its values, then its log
                 rows, status = [], ""
@@ -1386,7 +1388,7 @@ class Overlay:
                 if self.bus_tab == 5:        # blackbox: a time, the topic, the message
                     heads = ("COUNT" if net.listing else "TIME", "", "", "TOPIC \u25be", "SCHEMA" if net.listing else "MESSAGE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD))
-                elif self.bus_tab == 7:      # log: a time, the level, the tag, the line
+                elif self.bus_tab == 7:      # serial: a time, the level, the tag, the line
                     heads = ("COUNT" if net.listing else "TIME", "", "", "TAG \u25be", "" if net.listing else "LINE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, net.AT)
                 elif self.bus_tab >= 3:      # console, emulator, faults: a time, who or what kind, the line

@@ -624,6 +624,28 @@ class Syslog(unittest.TestCase):
         log.click(0, 100)
         self.assertIsNone(log.one)
 
+    def test_a_jump_is_found_among_the_queue_warnings(self):
+        """The lines a Space press left in the robot's log (as the board wrote them), two in three hundred."""
+        jump = ["01-01 08:32:33.080 I/UWB     ( 1022): [X5] [1970-01-01 08:32:33.080442] [1953080] |    uwb_rc_handler.c: 540]  [MOTION_JUMP] jump_mode 跳变: 0 -> 1",
+                "01-01 08:32:33.080 I/UWB     ( 1022): [X5] [1970-01-01 08:32:33.080470] [1953080] |    uwb_rc_handler.c: 549]  [MOTION_JUMP] 触发原地跳 (jump_cmd=1)"]
+        log = bv.SysLog(run="/nonexistent")
+        for i in range(300):
+            log.add(bv.syslog_rows(self.CTL.replace("36.909", f"3{i % 10}.{100 + i}")))
+            if i == 150:
+                for ln in jump:
+                    log.add(bv.syslog_rows(ln))
+        self.assertNotIn("UWB", [r[3] for r in log.view(16)[0]])             # drowned: not among the newest rows
+        log.click_head(100)
+        rows, _ = log.view(16)
+        self.assertEqual([(r[0], r[3]) for r in rows[1:]], [("300", "CTL"), ("2", "UWB")])       # the list shows it is there
+        log.click(1, 100)                                                    # hide CTL
+        log.click_head(100)
+        rows, status = log.view(16)
+        self.assertEqual([r[4] for r in rows], ["uwb_rc_handler.c:540 [MOTION_JUMP] jump_mode 跳变: 0 -> 1",
+                                                "uwb_rc_handler.c:549 [MOTION_JUMP] 触发原地跳 (jump_cmd=1)"])
+        self.assertEqual((rows[0][:4], rows[1][:4]), (("08:32:33.080", "I", "", "UWB"), ("", "", "", "")))   # one label for the two
+        self.assertEqual(len(log.last(50, has="motion_jump")), 2)            # and the console's grep finds them
+
     def test_scrolling_is_within_what_is_shown(self):
         log = self.feed()
         log.click_head(100); log.view(16); log.click(1, 100); log.click_head(100)      # CTL hidden: 4 lines shown
@@ -646,7 +668,7 @@ class Syslog(unittest.TestCase):
 
 class Panels(unittest.TestCase):
     """The bus panel's drawings are made (off screen) the way Overlay.draw asks for them."""
-    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "log"]
+    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "serial"]
 
     def test_the_packet_and_text_panels(self):
         import hud
