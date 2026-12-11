@@ -10,7 +10,7 @@ import socket, threading, time
 
 import mujoco
 
-from beni_sim import Channels, Video, ucp_rx, RobotSticks, Truth, sized_renderer
+from beni_sim import Channels, Video, ucp_rx, RobotSticks, Truth
 from twin_view import TwinSource
 
 
@@ -27,7 +27,7 @@ class BenchSource(TwinSource):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", a.ucp_port))
         threading.Thread(target=ucp_rx, args=(self.sock, self.chs, None), daemon=True).start()
-        self.renderer = sized_renderer(sim.m, a.height, a.width)   # created before the viewer (beni_view.Overlay says why)
+        self.renderer = mujoco.Renderer(sim.m, a.height, a.width)   # created before the viewer (beni_view.Overlay says why)
         self.video = Video(a, self.sock, self.chs)
         self.robot = RobotSticks() if a.robot_sticks else None
         self.truth = Truth(sim, a.truth_port) if a.truth_port else None

@@ -61,24 +61,7 @@ FLIP_HEIGHT = .11   # stance a flip policy starts from in the sim (see Sim.flip)
 TYRE_FRICTION, TYRE_TIMECONST = 1.5, .04   # see build_xml
 KNOCK, KNOCK_TILT = 2., math.cos(math.radians(80))   # Nm and the tilt it lets go at, Sim.knock
 FALL_TILT, RECOVER_UP, RECOVER_HEIGHTS, RECOVER_RESET_S = math.cos(math.radians(45)), math.cos(math.radians(20)), (.11, .0), 1.   # see Sim.fell
-# The offscreen picture every render context is given by the model, used by a Renderer made with plain
-# mujoco.Renderer (the scenes' own cameras: soundboard's is 960x720). Each context allocates it whole, four samples
-# a pixel, whatever size is then rendered: at 1920x1440 that was some 150 MB of graphics memory for each of the
-# window, the HUD's inset and the scene's camera. A Renderer of another size is made with sized_renderer() below.
-OFF_W, OFF_H = 960, 720
-
-
-def sized_renderer(m, height, width):
-    """A mujoco.Renderer whose context holds an offscreen picture of exactly the size it renders: the model's
-    offscreen size is set to it while the context is made, then put back. Smaller than the model's default saves
-    the memory; larger (a video at more than OFF_W x OFF_H) is allowed this way without raising it for everything."""
-    g = m.vis.global_
-    was = g.offwidth, g.offheight
-    g.offwidth, g.offheight = width, height
-    try:
-        return mujoco.Renderer(m, height, width)
-    finally:
-        g.offwidth, g.offheight = was
+OFF_W, OFF_H = 1920, 1440
 KEEP_HEAD_ROLL = False
 ACTIONS = {1: "jump", 2: "flip_forward", 4: "flip_back", 6: "flip_left", 8: "flip_right"}
 
@@ -927,7 +910,7 @@ def main():
     sock.bind(("127.0.0.1", a.port))
     threading.Thread(target=ucp_rx, args=(sock, chs, sim.reset), daemon=True).start()
     video = None if a.no_video else Video(a, sock, chs)
-    renderer = None if a.no_video else sized_renderer(sim.m, a.height, a.width)
+    renderer = None if a.no_video else mujoco.Renderer(sim.m, a.height, a.width)
     viewer = None
     if a.view:
         from viewer_ui import BeniViewer
