@@ -343,7 +343,7 @@ class PacketLog:
     as a heading of that tree stays at the top until its own rows have gone by and the next heading takes its place.
     A group is a packet with all its messages, or (JOIN) a run of lines with the same label; a line with no label
     of its own belongs to the label before it."""
-    CAP = 4000          # lines kept per tab; older ones are dropped
+    CAP = 2000          # lines kept per tab; older ones are dropped
     SOURCE, WAITING, UNIT = "packets", "waiting for packets", "packets"
     LABEL, JOIN = 3, False
 

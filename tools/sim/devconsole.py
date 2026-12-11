@@ -22,6 +22,7 @@ import hud
 
 TEXT, INPUT, WARN = hud.DIM, hud.INK, hud.AMBER      # what a command prints; the echoed line; a refusal or failure
 SHOWN = 10          # names listed under the line while typing
+KEPT = 2000         # lines of output kept; older ones are dropped
 BREAKS = "{}()':"   # CCommand's default break set: each is a token by itself
 MAX_ARGS, MAX_LENGTH = 64, 512      # CCommand::COMMAND_MAX_ARGC, COMMAND_MAX_LENGTH
 
@@ -230,6 +231,12 @@ class Window:
         for text, rgb in lines:
             store.appendAttributedString_(AppKit.NSAttributedString.alloc().initWithString_attributes_(
                 text + "\n", {AppKit.NSFontAttributeName: self.font, AppKit.NSForegroundColorAttributeName: hud.colour(rgb)}))
+        over = str(store.string()).count("\n") - KEPT       # the output keeps its newest lines, as the tabs do
+        if over > 0:
+            text, at = str(store.string()), 0
+            for _ in range(over):
+                at = text.index("\n", at) + 1
+            store.deleteCharactersInRange_((0, len(text[:at].encode("utf-16-le")) // 2))
         self.text.scrollRangeToVisible_((store.length(), 0))
 
     def clear(self):
