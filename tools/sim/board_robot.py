@@ -27,7 +27,7 @@ the emulated board runs; the ESC watchdog counts those ticks. Replies never wait
 
   .venv-sim/bin/mjpython tools/sim/board_robot.py --x5emu ~/Developer/beni-re/x5emu --pnc <pnc_config_p0.json>
   (--headless: no window, for tests)"""
-import argparse, math, os, socket, struct, sys, threading, time
+import argparse, math, os, re, socket, struct, sys, threading, time
 from pathlib import Path
 
 import mujoco
@@ -1006,6 +1006,60 @@ def _interactive(fn):
     return run
 
 
+_IN_USE = bytes(1 if b & 0x21 else 0 for b in range(256))
+_TOUCHED = re.compile(b"\x01+")
+
+
+def wire_memory():
+    """Wire (mlock) every page this process has touched; returns the bytes wired. macOS only (0 elsewhere).
+
+    The link's process answers md_control within 1.25 ms. On a Mac short of memory macOS compressed it like any
+    other process: 96 MB of its 107 MB were in the compressor (2026-12-11, 1.2 GB compressed and 0.9 GB
+    decompressed every 5 s across the Mac), a reply that touched such a page waited for it, md_control lost a
+    quarter of the replies and dropped every motor (MotorOffline), five times in four minutes. macOS has no
+    mlockall, so this walks the address space (mach_vm_region) and locks what is in core or paged out (mincore),
+    leaving untouched pages of sparse allocations alone: x5emu does the same for the emulator (x5_lz110.c,
+    x5_wire_thread). Called every 30 s by _wire, for memory touched since."""
+    if sys.platform != "darwin":
+        return 0
+    import ctypes, mmap
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
+    lib.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    lib.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    pg, CHUNK = mmap.PAGESIZE, 4096
+    vec = ctypes.create_string_buffer(CHUNK)
+    addr, size, done = ctypes.c_uint64(0), ctypes.c_uint64(0), 0
+    info, count, obj = (ctypes.c_int * 9)(), ctypes.c_uint(9), ctypes.c_uint(0)
+    while True:
+        count.value = 9                                              # VM_REGION_BASIC_INFO_COUNT_64
+        if lib.mach_vm_region(task, ctypes.byref(addr), ctypes.byref(size), 9, info, ctypes.byref(count), ctypes.byref(obj)):
+            break
+        a, sz = addr.value, size.value
+        if info[0] & 1:                                              # VM_PROT_READ (info[0]: the region's protection)
+            for off in range(0, sz, CHUNK * pg):
+                n = min(sz - off, CHUNK * pg)
+                if lib.mincore(a + off, n, vec) < 0:
+                    continue
+                # runs of pages in core or paged out (MINCORE_INCORE 0x01 | MINCORE_PAGED_OUT 0x20), found in C: the
+                # address space is hundreds of GB of reservations, almost all of it untouched
+                for r in _TOUCHED.finditer(vec.raw[:n // pg].translate(_IN_USE)):
+                    if lib.mlock(a + off + r.start() * pg, (r.end() - r.start()) * pg) == 0:
+                        done += (r.end() - r.start()) * pg
+        addr.value = a + sz
+    return done
+
+
+def _wire():
+    first = True
+    while True:
+        n = wire_memory()
+        if first:
+            print(f"board link: {n / 1e6:.0f} MB of this process wired (kept out of the compressor and swap)", flush=True)
+            first = False
+        time.sleep(30)       # a pass takes 0.7 s of this process's time (measured); what it touches later is little
+
+
 def _serve(model, start, x5emu, clock, conn):
     """The board link's own process: the motor lines, the body's physics and the IMU stream answer md_control here,
     where nothing waits on the viewer. In the viewer's process the lines shared its interpreter lock with the
@@ -1013,6 +1067,7 @@ def _serve(model, start, x5emu, clock, conn):
     100 ms with no answer) and the body was stepped in lumps."""
     _interactive(lambda: None)()           # this loop steps nothing time-critical, but the body it reads is shared
     L = LocalLink(model, start, x5emu, clock=clock)
+    threading.Thread(target=_wire, daemon=True).start()
     eyes = None
     pushed = Push(L.b.d)                   # a hand on the robot, from the viewer (Option + drag)
     while True:
