@@ -187,6 +187,7 @@ def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO",
             p.text(xx, y + 9, label, 10, FAINT, bold=True, right=right)
         y += 26
         p.body = (0, y, w, row * NET_ROWS)      # where a scroll moves through the packets
+        p.head = (0, y - 26, w, 26)             # the column headings (a tab may take clicks on them)
         if not rows:
             p.text(pad, y + 1, "no packets yet", 10, FAINT, mono=True)
         for t, d, length, summary, payload in rows:

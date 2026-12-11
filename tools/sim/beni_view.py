@@ -578,32 +578,48 @@ def message_line(msg):
 
 
 def message_lines(obj, wide):
-    """A decoded blackbox message in full, for the rows under a selected one: its schema, then every field on a line
-    of its own, nested ones indented, text fields as text; lines wrapped to the column."""
-    out = [f"schema {obj.get('schema', '?')}"] if "schema" in obj else []
+    """A decoded blackbox message in full, for the rows under an opened one: [(depth, text)]. Its schema, then every
+    field on a line of its own, text fields as text; a nested object or list of objects is a line for its key and its
+    fields one level deeper. Long lines are wrapped; the further pieces are a level below their line."""
+    out = [(1, f"schema {obj['schema']}")] if "schema" in obj else []
 
     def walk(v, name, depth):
-        pad = "  " * depth
         if isinstance(v, dict):
-            out.append(f"{pad}{name}:")
+            out.append((depth, f"{name}:"))
             for k, x in v.items():
                 walk(x, k, depth + 1)
         elif isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
-            out.append(f"{pad}{name}: {len(v)} items")
+            out.append((depth, f"{name}: {len(v)} items"))
             for i, x in enumerate(v):
                 walk(x, f"[{i}]", depth + 1)
         else:
             t = as_text(v)
-            out.append(f"{pad}{name}: {repr(t) if t is not None else json.dumps(v, ensure_ascii=False) if isinstance(v, (list, str)) else short(v)}")
+            out.append((depth, f"{name}: {repr(t) if t is not None else json.dumps(v, ensure_ascii=False) if isinstance(v, (list, str)) else short(v)}"))
     if "error" in obj:
-        out += [f"not decoded: {obj['error']}", f"hex: {obj.get('hex', '')}"]
+        out += [(1, f"not decoded: {obj['error']}"), (1, f"hex: {obj.get('hex', '')}")]
     body = obj.get("msg")
     if isinstance(body, dict):
         for k, x in body.items():
-            walk(x, k, 0)
+            walk(x, k, 1)
     elif body is not None:
-        walk(body, "msg", 0)
-    return [part for line in out for part in wrap(line, wide)]
+        walk(body, "msg", 1)
+    rows = []
+    for depth, line in out:
+        pad = "  " * (depth - 1)
+        parts = wrap(line, max(8, wide - len(pad)))
+        rows += [(depth, pad + parts[0])] + [(depth + 1, pad + "  " + part) for part in wrap("".join(parts[1:]), max(8, wide - len(pad) - 2)) if part]
+    return rows
+
+
+def parents(depths):
+    """For rows with these depths, each row's parent: the nearest row before it that is less deep (None at the top)."""
+    out, stack = [], []          # stack: indices of the rows that enclose the current one
+    for i, d in enumerate(depths):
+        while stack and depths[stack[-1]] >= d:
+            stack.pop()
+        out.append(stack[-1] if stack else None)
+        stack.append(i)
+    return out
 
 
 class BlackboxLog:
@@ -612,8 +628,13 @@ class BlackboxLog:
     msg, or error and hex). It is a finished recording of an earlier boot, not a live feed.
 
     A recording is tens of thousands of messages, most of them a handful of high-rate topics, so:
-      a click on a row's topic shows only that topic (again: all topics);
+      a click on the TOPIC heading lists the topics with their counts; a click on one shows only its messages;
+      a click on a row's topic does the same for that topic (again: all topics);
       a click on a row's message opens it: every field on rows of its own, under it (again: closed).
+    An opened message can be long. While its rows scroll, the top row carries the message's time and topic (as the
+    console tab's top row carries its group's time and source), and the keys that enclose the rows at the top stay
+    above them, one row a level, as the headings of the oracle project's tree do; a level leaves when the last of
+    its rows has gone by.
     Only each line's time, topic and place in the file are kept; a line is decoded when it is shown."""
     SOURCE, WAITING = "blackbox", "waiting for x5emu's run/blackbox/sortie_NNNN.ndjson (a decoded blackbox recording)"
     HEAD = re.compile(rb'^\{"t":\s*([-0-9.eE+]+),\s*"topic":\s*"([^"]*)"')
@@ -624,13 +645,14 @@ class BlackboxLog:
         self.lock = threading.Lock()
         self.path, self.stamp = None, None
         self.all, self.shown = [], []          # every message as (t, topic, offset, length); the ones the filter lets through
-        self.counts = collections.Counter()
-        self.topic, self.open, self.detail = None, None, []     # filter; the opened message (an index into shown) and its rows
-        self.top = 0                           # first row in view, counting an opened message's rows
-        self.on_rows = []                      # what each row in view is: an index into shown, or None for a detail row
+        self.counts, self.first = collections.Counter(), {}      # per topic: how many, and its first message
+        self.topic, self.listing = None, False                   # the topic shown alone; whether the list of topics is up
+        self.open, self.detail, self.up = None, [], []           # the opened message (an index into shown), its rows, their parents
+        self.top, self.kept = 0, 0             # first row in view (an opened message's rows count); the place the list was opened from
+        self.on_rows = []                      # what each row in view is: ("msg", index into shown), ("topic", name or None), or None
         self.cache = {}
 
-    rows = property(lambda self: range(len(self.shown) + len(self.detail)))      # as PacketLog.rows, for its length
+    rows = property(lambda self: range(self.total()))      # as PacketLog.rows, for its length
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -652,7 +674,7 @@ class BlackboxLog:
         st = os.stat(path)
         if (path, st.st_size, st.st_mtime) == self.stamp:
             return
-        index, counts, at = [], collections.Counter(), 0
+        index, counts, first, at = [], collections.Counter(), {}, 0
         with open(path, "rb") as f:
             for line in f:
                 m = self.HEAD.match(line)
@@ -660,11 +682,12 @@ class BlackboxLog:
                     topic = m.group(2).decode("utf-8", "replace")
                     index.append((float(m.group(1)), topic, at, len(line)))
                     counts[topic] += 1
+                    first.setdefault(topic, index[-1])
                 at += len(line)
         with self.lock:
-            self.path, self.stamp, self.all, self.counts = path, (path, st.st_size, st.st_mtime), index, counts
-            self.topic, self.open, self.detail, self.top = None, None, [], 0
-            self.shown = index
+            self.path, self.stamp, self.all, self.counts, self.first = path, (path, st.st_size, st.st_mtime), index, counts, first
+            self.topic, self.listing, self.open, self.detail, self.up, self.top = None, False, None, [], [], 0
+            self.shown, self.cache = index, {}
 
     def load(self, entry):
         """The message at an index entry, decoded. The last few hundred are kept: the view asks for the same rows
@@ -679,47 +702,96 @@ class BlackboxLog:
             self.cache[key] = obj
         return self.cache[key]
 
+    def topics(self):
+        return sorted(self.counts)
+
     def total(self):
-        return len(self.shown) + len(self.detail)
+        return 1 + len(self.counts) if self.listing else len(self.shown) + len(self.detail)
 
     def scroll(self, rows):
         """Positive towards earlier messages, as the other tabs."""
         with self.lock:
             self.top = max(0, min(self.total() - 1, self.top - rows))
 
+    def only(self, topic, t, row=0):
+        """Show `topic` alone (None: all topics), with the message at time t on the row-th row."""
+        self.topic, self.listing = topic, False
+        self.shown = [e for e in self.all if e[1] == topic] if topic else self.all
+        self.open, self.detail, self.up = None, [], []
+        self.top = max(0, bisect.bisect_left(self.shown, (t,)) - row)
+
+    def click_head(self, x):
+        """A click on the column headings: on TOPIC, the list of topics goes up (or away again)."""
+        with self.lock:
+            if not self.all or x >= self.TOPIC_X:
+                return
+            if self.listing:
+                self.listing, self.top = False, self.kept
+            else:
+                self.listing, self.kept, self.top = True, self.top, 0
+
     def click(self, row, x):
-        """A click on the row-th row in view, x points from the panel's left: on the topic -> only that topic (or all
-        again); on the message -> open it (or close it)."""
+        """A click on the row-th row in view, x points from the panel's left. In the list of topics: that topic alone.
+        On a message row: on its topic -> only that topic (or all again); on its message -> open it (or close it)."""
         with self.lock:
             if not 0 <= row < len(self.on_rows) or self.on_rows[row] is None:
                 return
-            i = self.on_rows[row]
+            kind, i = self.on_rows[row]
+            if kind == "topic":
+                at = self.shown[min(self.kept, len(self.shown) - 1)][0] if self.shown else 0.      # near where the list was opened from
+                self.only(i, at)
+                return
             t = self.shown[i][0]
             if x < self.TOPIC_X:
-                self.topic = None if self.topic else self.shown[i][1]
-                self.shown = [e for e in self.all if e[1] == self.topic] if self.topic else self.all
-                self.open, self.detail = None, []
-                self.top = max(0, bisect.bisect_left(self.shown, (t,)) - row)      # the clicked message stays under the pointer
+                self.only(None if self.topic else self.shown[i][1], t, row)      # the clicked message stays under the pointer
             elif self.open == i:
-                self.open, self.detail = None, []
+                self.open, self.detail, self.up, self.top = None, [], [], min(self.top, i)
             else:
                 before = len(self.detail) if self.open is not None and self.open < i else 0
                 try:
                     detail = message_lines(self.load(self.shown[i]), self.WIDE)
                 except (OSError, ValueError) as e:
-                    detail = [f"could not read this message: {e}"]
-                self.open, self.detail, self.top = i, detail, max(0, self.top - before)
+                    detail = [(1, f"could not read this message: {e}")]
+                self.open, self.detail, self.up = i, detail, parents([d for d, _ in detail])
+                self.top = max(0, self.top - before)
+
+    def held(self, v, slot):
+        """The row to draw on the slot-th row of the view where row v would be: v itself, or the key above it that
+        belongs on that slot (the outermost key that encloses it on the first row, the next one in on the second, ...).
+        Rows outside an opened message are never held."""
+        d = len(self.detail)
+        if self.open is None or not self.open < v <= self.open + d:
+            return v
+        k = v - self.open - 1                    # v as an index into the opened message's rows
+        chain = []
+        while k is not None:                     # the row and the keys that enclose it, innermost first
+            chain.append(k)
+            k = self.up[k]
+        chain.reverse()                          # outermost first: chain[j] has depth j + 1
+        return self.open + 1 + chain[slot] if slot < len(chain) - 1 else v
 
     def view(self, n):
         with self.lock:
             if not self.all:
                 return [], self.WAITING
+            name = os.path.basename(self.path).replace(".ndjson", "")
             self.top = max(0, min(self.top, max(0, self.total() - n)))
             rows, self.on_rows = [], []
-            for v in range(self.top, min(self.top + n, self.total())):
-                d = len(self.detail)
+            if self.listing:
+                listed = [(None, len(self.all), "all topics", "")] + [
+                    (t, self.counts[t], t, self.load(self.first[t]).get("schema", "")) for t in self.topics()]
+                for topic, count, label, schema in listed[self.top:self.top + n]:
+                    mark = "● " if topic == self.topic else "  "
+                    rows.append((str(count), "", "", mark + label, schema if len(schema) <= self.WIDE else "…" + schema[-(self.WIDE - 1):]))
+                    self.on_rows.append(("topic", topic))
+                return rows, f"{name}   {len(self.counts)} topics   click one for its messages"
+            d = len(self.detail)
+            for slot, v in enumerate(range(self.top, min(self.top + n, self.total()))):
+                v = self.held(v, slot)
                 if self.open is not None and self.open < v <= self.open + d:
-                    rows.append(("", "", "", "", self.detail[v - self.open - 1]))
+                    t, topic = self.shown[self.open][:2]         # the top row says whose rows these are
+                    label = (f"{t:.3f}", "", "", topic if len(topic) <= 40 else "…" + topic[-39:]) if slot == 0 else ("", "", "", "")
+                    rows.append(label + (self.detail[v - self.open - 1][1],))
                     self.on_rows.append(None)
                     continue
                 i = v - d if self.open is not None and v > self.open else v
@@ -731,8 +803,7 @@ class BlackboxLog:
                     text = f"could not read this message: {err}"
                 mark = "▾ " if i == self.open else ""
                 rows.append((f"{t:.3f}", "", "", topic if len(topic) <= 40 else "…" + topic[-39:], mark + (text if len(text) <= self.WIDE - 2 else text[:self.WIDE - 3] + "…")))
-                self.on_rows.append(i)
-            name = os.path.basename(self.path).replace(".ndjson", "")
+                self.on_rows.append(("msg", i))
             which = f"{self.topic} ({len(self.shown)})" if self.topic else f"{len(self.all)} messages, {len(self.counts)} topics"
             return rows, f"{name}   {which}"
 
@@ -877,8 +948,10 @@ class Overlay:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
                 net = self.nets[self.bus_tab]
                 if self.bus_tab == 5:        # blackbox: a time, the topic, the message; its rows take clicks
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("TIME", "", "", "TOPIC  (click: only this one)", "MESSAGE  (click: open)"), (66, 66, 66, net.TOPIC_X - 12), net.WIDE)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("COUNT" if net.listing else "TIME", "", "", "TOPIC  (click here: " + ("back" if net.listing else "list") + ")",
+                                         "SCHEMA" if net.listing else "MESSAGE  (click one: open)"), (66, 66, 66, net.TOPIC_X - 12), net.WIDE)
                     regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
+                    regions.append(("bus", panel.head, "point", lambda x, y, net=net: self.clicked(net, x, None)))
                 elif self.bus_tab >= 3:      # console, emulator: a time, who or what kind, the line
                     heads = ("TIME", "", "", "FROM" if self.bus_tab == 3 else "KIND", "LINE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82)
@@ -902,7 +975,10 @@ class Overlay:
 
     def clicked(self, net, x, y):
         """Main thread: a click on the rows of a tab that takes them (the blackbox)."""
-        net.click(int(y // 14), x)          # a row is 14 points
+        if y is None:                       # the column headings
+            net.click_head(x)
+        else:
+            net.click(int(y // 14), x)      # a row is 14 points
         self.next_ui = 0.
 
     def scroll(self, points):

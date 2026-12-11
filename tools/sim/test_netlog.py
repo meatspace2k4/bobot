@@ -464,14 +464,57 @@ class Blackbox(unittest.TestCase):
         self.assertEqual([r[4] for r in rows[1:8]], ["schema md.MotionPlayCmd", "data:", "  motion_id: 203", "  action: 1",
                                                      "  process_name: 'md_relay'", "  who:", "    pid: 7"])
         self.assertEqual([r[0] for r in rows[1:8]], [""] * 7)
-        self.box.scroll(-3)                                  # its rows scroll like any others
-        self.assertEqual(self.box.view(2)[0][0][4], "  motion_id: 203")
-        self.box.click(0, 400)                               # a click on one of its own rows does nothing
+        self.box.view(8)
+        self.box.click(3, 400)                               # a click on one of its own rows does nothing
         self.assertEqual(len(self.box.detail), 7)
-        self.box.scroll(3)
-        self.box.view(2)
         self.box.click(0, 400)
         self.assertEqual((self.box.open, self.box.view(2)[0][1][0]), (None, "21.100"))
+
+    def test_the_levels_above_the_top_row_stay_on_top(self):
+        """Scrolling down an opened message: the top row carries the message's time and topic, and the keys that
+        enclose the rows at the top keep the first rows, one a level; a level goes when its last row has gone by."""
+        self.box.scroll(-11)
+        self.box.view(8)
+        self.box.click(0, 400)
+        text = lambda n: [r[4] for r in self.box.view(n)[0]]
+        head = ("21.050", "", "", "/cmd/motion/play_cmd")
+        blank = ("", "", "", "")
+        self.box.scroll(-3)                                  # the top is the message's third row, inside data
+        rows, _ = self.box.view(3)
+        self.assertEqual([r[:4] for r in rows], [head, blank, blank])        # time and topic have not scrolled off
+        self.assertEqual(text(3), ["data:", "  action: 1", "  process_name: 'md_relay'"])
+        self.box.scroll(-3)                                  # two levels deep: data > who > pid
+        rows, _ = self.box.view(3)
+        self.assertEqual(rows[0][:4], head)
+        self.assertEqual(text(3)[:2], ["data:", "  who:"])
+        self.assertEqual(rows[2][0], "21.100")               # the next message follows the last field
+        self.box.scroll(-2)                                  # past the message: nothing of it is held any more
+        self.assertEqual([r[0] for r in self.box.view(3)[0]], ["21.100", "21.200", "21.300"])
+        self.assertEqual(bv.parents([1, 1, 2, 2, 3, 2, 1]), [None, None, 1, 1, 3, 1, None])
+
+    def test_the_list_of_topics(self):
+        self.box.scroll(-15)
+        at = self.box.view(4)[0][0][0]
+        self.box.click_head(400)                             # a click on the MESSAGE heading does nothing
+        self.assertFalse(self.box.listing)
+        self.box.click_head(100)
+        rows, status = self.box.view(8)
+        self.assertEqual(status, "sortie_0002   3 topics   click one for its messages")
+        self.assertEqual([(r[0], r[3], r[4]) for r in rows],
+                         [("32", "● all topics", ""), ("1", "  /bad", "x"), ("1", "  /cmd/motion/play_cmd", "md.MotionPlayCmd"),
+                          ("30", "  /status/control/status", "md.ControlStatus")])
+        self.box.click_head(100)                             # away again: back where it was
+        self.assertEqual(self.box.view(4)[0][0][0], at)
+        self.box.click_head(100)
+        self.box.view(8)
+        self.box.click(2, 100)                               # pick the play command
+        rows, status = self.box.view(8)
+        self.assertEqual((status, [r[0] for r in rows]), ("sortie_0002   /cmd/motion/play_cmd (1)", ["21.050"]))
+        self.box.click_head(100)
+        self.assertEqual(self.box.view(8)[0][2][3], "● /cmd/motion/play_cmd")       # the one showing is marked
+        self.assertEqual(self.box.view(8)[0][0][3], "  all topics")
+        self.box.click(0, 100)                               # all topics
+        self.assertEqual(self.box.view(1)[1], "sortie_0002   32 messages, 3 topics")
 
     def test_scrolling_stays_inside_the_recording_and_a_new_file_is_taken(self):
         self.box.scroll(1000)
