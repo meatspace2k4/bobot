@@ -428,8 +428,11 @@ class BoardSource(FirmwareSource):
     def drive(self, ch, dt):
         super().drive(ch, dt)
         if self.link is not None:
+            import board_robot
             pct = lambda v: max(-100, min(100, round((v - 1000) / 999 * 100)))
-            self.link.rc = (pct(ch[1]), pct(ch[0]), 0)     # ch0 = turn (yaw stick), ch1 = forward (throttle)
+            # ch0 = turn (yaw stick), ch1 = forward (throttle); the flags carry the remote's jump field while the viewer
+            # asks for an action (Space: a jump, for about ten of the remote's 20 ms reports, then 0 again)
+            self.link.rc = (pct(ch[1]), pct(ch[0]), board_robot.jump_field(ch[4]))
         if self.link is not None and self.link.eyes is not None and self.link.eyes is not getattr(self, "_eyes", None):
             self._eyes = self.link.eyes
             self.sim.set_eyes(self._eyes)

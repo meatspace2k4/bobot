@@ -503,6 +503,22 @@ def press_lock():
     log(f"[ttyS7] remote: lock held {LOCK_HOLD:.0f} s (long press: stand/enable or stow)")
 
 
+# The remote's jump field (the report's flags, bits 0-2), as md_sys reads it (uwb_rc_handler.c FUN_0049ed60, build
+# sha1 50bb3974): a code, not a button. 0 idle; 1 the in-place jump (jump_cmd = 1, log "[MOTION_JUMP] 触发原地跳");
+# 2..5 a flip, flip_cmd = code - 1 (1 front, 2 back, 3 left, 4 right: Beni-SDK docs/protocol-reference.md,
+# /cmd/rc/joystick bits 51-53); 6, 7 refused ("jump_mode 越界"). md_sys acts on the change from 0 to a code, in that
+# one report, and publishes it on /cmd/rc/joystick_uwb; holding the code does nothing more, and the field has to go
+# back to 0 before the next one. It checks nothing about the robot: whether it then jumps is md_function_v2's decision.
+# Keys: the viewer's action code (its ch4 >> 6: 1 jump, 2 flip forward, 4 back, 6 left, 8 right).
+JUMP_FIELD = {1: 1, 2: 2, 4: 3, 6: 4, 8: 5}
+
+
+def jump_field(ch4):
+    """The remote's jump field for the viewer's action channel (ch4: bit 5 set while an action is asked, its code
+    above it). 0 when there is none, or one the remote has no code for."""
+    return JUMP_FIELD.get(ch4 >> 6, 0) if ch4 & 32 else 0
+
+
 def rc_frame(ch0, ch1, flags=0, dev=0):
     """The remote's joystick report as md_sys reads it on ttyS7 (uwb_serial_handler.c, V0 cmd 0x33 -> uwb_rc_handler.c
     FUN_0049ed60): [0x55][len][0x00][0x33] payload CRC-8 (the V1 table, seed 0x99) over everything before it.
