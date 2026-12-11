@@ -42,7 +42,8 @@ class FirmwareLink:
         self.down, self.busy = None, False               # why the link stopped, once it has; refused: the VM has a link
         self.programs = programs
         self.sent, self.sent_n = {}, {}                  # what the sim last published, and how many
-        self.log = collections.deque(maxlen=5)           # the firmware's last log lines
+        # The firmware's log, for the viewer's bus panel: the last lines, and how many there have been in all.
+        self.journal, self.logged = collections.deque(maxlen=4000), 0
         self.rate, self._rate_t, self._rate_n = {}, time.monotonic(), {}
         self.log_want = ("Ego", "Motion]", "CameraMission", "Scheduler", "MoE", "ERROR", "E/", "/fsm]", "fault")
         threading.Thread(target=self._read, daemon=True).start()
@@ -64,7 +65,8 @@ class FirmwareLink:
             elif "log" in m:
                 if any(w in m["log"] for w in self.log_want):
                     print("fw: " + m["log"], flush=True)
-                    self.log.append(m["log"].split("]", 1)[-1].strip())
+                    self.journal.append(m["log"].split("]", 1)[-1].strip())
+                    self.logged += 1
             elif "ready" in m:
                 self.ready = True
                 print(f"firmware: {', '.join(m['ready'])} running in the VM", flush=True)
@@ -363,11 +365,11 @@ class FirmwareSource:
             "/status/scheduler/status": lambda f: f"task {f.get('data.current_mode')}/{f.get('data.sub_mode')}  locked {f.get('data.is_locked')}  ego_active {f.get('data.ego_active')}"}
 
     def bus(self):
-        """For the bus panel: (programs, [(heading, [(topic, rate, what)])], log lines)."""
+        """For the bus panel's values: (programs, [(heading, [(topic, rate, what)])]). Its log is self.link's journal."""
         if self.link is None:
-            return "not running", [("", [(self.down or "", "", "")])], []
+            return "not running", [("", [(self.down or "", "", "")])]
         if self.link.down:
-            return "firmware stopped", [("", [(self.link.down, "", "")])], list(self.link.log)
+            return "firmware stopped", [("", [(self.link.down, "", "")])]
         L, r = self.link, self.link.rates()
 
         def rows(way, msgs):
@@ -381,7 +383,7 @@ class FirmwareSource:
         with L.lock:
             got = dict(L.latest)
         return (" + ".join(L.programs) + ("" if L.ready else "  (starting)"),
-                [("SIM  ->  FIRMWARE", rows("out", dict(L.sent))), ("FIRMWARE  ->  SIM", rows("in", got))], list(L.log))
+                [("SIM  ->  FIRMWARE", rows("out", dict(L.sent))), ("FIRMWARE  ->  SIM", rows("in", got))])
 
     def status(self):
         if self.link is None:
@@ -435,7 +437,7 @@ class BoardSource(FirmwareSource):
     def bus(self):
         """The board's serial lines instead of bus topics: commands from md_control, states answered, holds."""
         if self.link is None:
-            return "not running", [("", [(self.down or "", "", "")])], []
+            return "not running", [("", [(self.down or "", "", "")])]
         L = self.link
         rows = []
         for ln in L.lines:
@@ -448,7 +450,7 @@ class BoardSource(FirmwareSource):
         b = L.b
         rows.append(("body ticks", f"{b.ticks}", f"{b.ticks * L.lines[0].dt:.1f} s of md_control time"))
         return (" + ".join(L.programs) + ("" if L.ready else "  (waiting for md_control)"),
-                [("BOARD SERIAL LINES", rows)], list(L.log))
+                [("BOARD SERIAL LINES", rows)])
 
     def status(self):
         if self.link is None:

@@ -1,6 +1,6 @@
 """The network-log tab: its packet decoding (netdecode) and its scrolling view.
   .venv-sim/bin/python -m unittest tools/sim/test_netlog.py -v"""
-import base64, json, os, shutil, socket, struct, sys, tempfile, threading, unittest
+import base64, collections, json, os, shutil, socket, struct, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beni_view as bv
 import netdecode as nd
@@ -573,10 +573,81 @@ class Panels(unittest.TestCase):
         net.scroll(-5)
         self.assertTrue(net.following)
 
-    def test_the_firmware_bus_panel_keeps_its_tabs(self):
+    def test_the_firmware_bus_tab_is_its_values_then_a_content_section(self):
+        """The same section the other tabs have (headings, rows, a place to scroll), under the values."""
         import hud
-        p = hud.bus(self.NAMES, 0, "sub", [("BOARD SERIAL LINES", [("ttyS2", "1 cmds", "driving")])], ["a log line"], 2)
-        self.assertEqual(len(p.tab_rects), 6)
+        groups = [("BOARD SERIAL LINES", [("ttyS2", "1 cmds", "driving"), ("ttyS3", "1 cmds", "driving")])]
+        rows = bv.link_rows("[ttyS7] remote: joystick reports (V0 0x33) every 20 ms")
+        p = hud.bus(self.NAMES, 0, "sub", groups, rows, "link log   1 lines   live", 2)
+        other = hud.netlog(self.NAMES, 1, "status", [], 2)
+        self.assertEqual((p.w, len(p.tab_rects), p.tab_rects), (610, 6, other.tab_rects))
+        self.assertEqual(p.body[3], 14 * hud.BUS_ROWS)
+        self.assertEqual(p.head[1] + p.head[3], p.body[1])            # the headings sit on the rows, as in the other tabs
+        self.assertEqual(other.head[1] + other.head[3], other.body[1])
+        self.assertEqual(p.head[1], 12 + 20 + 26 + 16 * 2)            # and the section starts where the values end
+        empty = hud.bus(self.NAMES, 0, "sub", groups, [], "", 2)
+        self.assertEqual(empty.h, p.h)                                # the panel does not change size with its log
+
+
+class LinkLogs(unittest.TestCase):
+    def link(self):
+        return type("Link", (), {"journal": collections.deque(maxlen=4), "logged": 0})()
+
+    def say(self, link, *lines):
+        link.journal.extend(lines)
+        link.logged += len(lines)
+
+    def test_a_line_and_where_it_is_from(self):
+        (row,) = bv.link_rows("[ttyS7] RC_UWB_0701 0x0701: get-version seq=1 -> fw 26.10.19.52")
+        self.assertEqual(row[1:], ("", "", "ttyS7", "RC_UWB_0701 0x0701: get-version seq=1 -> fw 26.10.19.52"))
+        self.assertRegex(row[0], r"^\d\d:\d\d:\d\d$")
+        self.assertEqual(bv.link_rows("\x1b[1;97;41m ZERO-FILL \x1b[0m version unknown")[0][3:], ("", "ZERO-FILL  version unknown"))
+        self.assertEqual(bv.link_rows("[1;97;41m not a tag")[0][3], "")                # a stray colour code is no source
+        self.assertEqual(bv.link_rows("  "), [])
+        self.assertEqual([len(r[4]) for r in bv.link_rows("[imu] " + "x" * 100)], [82, 18])
+
+    def test_each_line_is_taken_once_in_order(self):
+        link = self.link()
+        log = bv.LinkLog(link)
+        log.take()
+        self.assertEqual(log.view(8), ([], bv.LinkLog.WAITING))
+        self.say(link, "[ttyS2] one", "[ttyS2] two")
+        log.take()
+        log.take()                                           # nothing new: nothing added
+        self.assertEqual([r[4] for r in log.view(8)[0]], ["one", "two"])
+        self.say(link, "[ttyS3] three")
+        log.take()
+        self.assertEqual([r[4] for r in log.view(8)[0]], ["one", "two", "three"])
+        self.assertEqual(log.view(8)[1], "link log   3 lines   live")
+
+    def test_more_lines_than_the_link_keeps(self):
+        link = self.link()
+        log = bv.LinkLog(link)
+        self.say(link, *[f"[x] {i}" for i in range(10)])     # the link kept its last 4
+        log.take()
+        self.assertEqual([r[4] for r in log.view(8)[0]], ["6", "7", "8", "9"])
+
+    def test_it_scrolls_follows_and_is_starred_like_the_other_tabs(self):
+        link = self.link()
+        link.journal = collections.deque(maxlen=100)
+        log = bv.LinkLog(link)
+        self.say(link, *[f"[x] {i}" for i in range(30)])
+        log.take()
+        self.assertTrue(log.following)
+        log.scroll(5)
+        self.assertEqual((log.following, log.view(8)[0][-1][4]), (False, "24"))
+        self.say(link, "[x] 30")
+        log.take()
+        self.assertEqual(log.view(8)[0][-1][4], "24")        # new lines do not move a scrolled-back view
+        log.scroll(-1000)
+        self.assertEqual((log.following, log.view(8)[0][-1][4]), (True, "30"))
+
+    def test_the_sources_give_values_and_their_links_keep_the_log(self):
+        import beni_firmware as bf
+        for cls in (bf.FirmwareSource, bf.BoardSource):
+            src = cls.__new__(cls)
+            src.link, src.down = None, "not started"
+            self.assertEqual(src.bus(), ("not running", [("", [("not started", "", "")])]))
 
 
 if __name__ == "__main__":

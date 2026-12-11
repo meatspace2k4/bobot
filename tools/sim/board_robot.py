@@ -594,7 +594,7 @@ class LocalLink:
         mujoco.mj_forward(m, d)
         self.b = Body(type("S", (), {"m": m, "d": d})(), motor, pnc)
         self.b.imus(x5emu, log)
-        self.log = collections.deque(maxlen=5)
+        self.fresh, self.fresh_lock = [], threading.Lock()      # log lines not yet sent to the viewer
         self.latest, self.seen, self.sent, self.sent_n, self.rate = {}, {}, {}, {}, {}
         self.programs = ("x5emu board: md_control and the stock firmware",)
         self.ready, self.down, self.busy, self.body = False, None, False, None
@@ -733,7 +733,8 @@ class LocalLink:
 
     def note(self, s):
         log(s)
-        self.log.append(s)
+        with self.fresh_lock:
+            self.fresh.append(s)
 
     def _publish(self):
         while True:
@@ -806,7 +807,9 @@ def _serve(model, start, x5emu, clock, conn):
             elif m[0] == "close":
                 return
         time.sleep(1 / 60)
-        out = {"body": L.body, "ready": L.ready, "ticks": L.b.ticks, "log": list(L.log),
+        with L.fresh_lock:
+            fresh, L.fresh = L.fresh, []
+        out = {"body": L.body, "ready": L.ready, "ticks": L.b.ticks, "log": fresh,
                "lines": [(ln.port, tuple(ln.joints), ln.held, ln.n03, ln.gap_max, ln.dt,
                           [n for n, _ in ln.v1.devs.values()]) for ln in L.lines]}
         if L.eyes is not eyes:
@@ -830,7 +833,10 @@ class BoardLink:
         self.proc.start()
         self.programs = ("x5emu board: md_control and the stock firmware",)
         self.ready, self.down, self.busy, self.body, self.eyes = False, None, False, None, None
-        self.log, self.lines, self._rc, self._lock = collections.deque(maxlen=5), [], (0, 0, 0), threading.Lock()
+        self.lines, self._rc, self._lock = [], (0, 0, 0), threading.Lock()
+        # The link's log, for the viewer's bus panel: the last lines, and how many there have been in all (so a
+        # reader knows which of them it has not taken yet).
+        self.journal, self.logged = collections.deque(maxlen=4000), 0
         link = self
 
         class _Body:
@@ -872,8 +878,8 @@ class BoardLink:
                 self.down = "board link process ended"
                 return
             self.body, self.ready, self.b.ticks = m["body"], m["ready"], m["ticks"]
-            self.log.clear()
-            self.log.extend(m["log"])
+            self.journal.extend(m["log"])
+            self.logged += len(m["log"])
             self.lines = [ns(port=p, joints=j, held=h, n03=n, gap_max=g, dt=dt,
                              v1=ns(devs={i: (d, None) for i, d in enumerate(devs)}))
                           for p, j, h, n, g, dt, devs in m["lines"]]

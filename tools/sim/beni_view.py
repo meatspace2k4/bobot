@@ -491,6 +491,39 @@ def console_rows(line, wide=82):
     return rows[:1] + [More(r) for r in rows[1:]]
 
 
+def link_rows(line, wide=82):
+    """One line of a link's log (the sim's board link, or the firmware in the VM) -> rows (time read, "", "", from,
+    text) for the firmware bus tab's content. from: the line's leading [tag] (a serial line, a device), if it has one."""
+    text = clean(line).strip()
+    if not text:
+        return []
+    who = ""
+    m = re.match(r"^\[([\w.:-]{1,12})\]\s*(.*)$", text)
+    if m:
+        who, text = m.groups()
+    parts = wrap(text, wide)
+    rows = [(time.strftime("%H:%M:%S") if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
+    return rows[:1] + [More(r) for r in rows[1:]]
+
+
+class LinkLog(PacketLog):
+    """The firmware bus tab's content: the log of the link that tab shows (its journal: the last lines, and
+    link.logged, how many there have been). take() adds the lines not yet taken; nothing here reads by itself."""
+    SOURCE, WAITING, UNIT = "link log", "no log lines yet", "lines"
+    LABEL, JOIN = 4, True
+
+    def __init__(self, link):
+        super().__init__()
+        self.link, self.taken = link, 0
+
+    def take(self):
+        new = self.link.logged - self.taken
+        if new > 0:
+            lines = list(self.link.journal)[-new:]          # fewer than `new` if more came than the journal keeps
+            self.taken = self.link.logged
+            self.add([r for ln in lines for r in link_rows(ln)])
+
+
 class TextLog(PacketLog):
     """A tab that follows a text file of x5emu's run directory, read-only: from the file's last part when the viewer
     starts (not a whole run's output), then line by line, and from the beginning when the file is started again."""
@@ -875,7 +908,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -949,10 +982,23 @@ class Overlay:
             "camera": (self.cam, lambda W, H, w, h: (W - w - edge, low)),
         }
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
-            progs, groups, lines = src.bus()
+            progs, groups = src.bus()
+            link = getattr(src, "link", None)
+            if link is None:
+                self.nets.pop(0, None)
+            elif getattr(self.nets.get(0), "link", None) is not link:       # this scene's link: its log is tab 0's content
+                self.nets[0] = LinkLog(link)
             names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox"]
             names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
-            if self.bus_tab in self.nets:
+            if self.bus_tab == 0 or self.bus_tab not in self.nets:        # the firmware bus: its values, then its log
+                rows, status = [], ""
+                if 0 in self.nets:
+                    self.nets[0].take()
+                    rows, status = self.nets[0].view(hud.BUS_ROWS)
+                panel = hud.bus(names, 0, progs, groups, rows, status, k)
+                if 0 in self.nets:
+                    regions.append(("bus", panel.body, "scroll", self.scroll))
+            else:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
                 net = self.nets[self.bus_tab]
                 if self.bus_tab == 5:        # blackbox: a time, the topic, the message; its rows take clicks
@@ -966,8 +1012,6 @@ class Overlay:
                 else:
                     panel = hud.netlog(names, self.bus_tab, status, rows, k)
                 regions.append(("bus", panel.body, "scroll", self.scroll))
-            else:
-                panel = hud.bus(names, 0, progs, groups, lines, k)
             items["bus"] = (panel, lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
             regions += [("bus", r, "click", lambda i=i: self.pick(i)) for i, r in enumerate(panel.tab_rects)]
         self.glass.show(items, regions)

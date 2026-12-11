@@ -144,64 +144,75 @@ def tab_row(p, pad, names, chosen):
     return x + 4
 
 
+BUS_ROWS = 8      # rows of the firmware bus tab's log, under its values
+
+
+def content(p, y, rows, n, heads, at, cut, note="", pad=12, row=14):
+    """A tab's content section, from y down: a rule, the column headings, then n rows of five columns (time,
+    direction, length, protocol or source, text; a tab leaves the ones it has no use for empty). heads names the
+    columns, at places the last four (the third ends there, the others start there), cut is how many characters of
+    the last column fit, note is written at the right of the headings. Leaves p.head and p.body (x, y, w, h from the
+    panel's top left: the headings, and the rows, where a scroll moves through them). Returns where the section ends."""
+    x_dir, x_len, x_sum, x_pay = (pad + x for x in at)
+    p.line([(pad, y + 4.5), (p.w - pad, y + 4.5)], RULE)
+    for label, xx, right in zip(heads, (pad, x_dir, x_len, x_sum, x_pay), (False, False, True, False, False)):
+        p.text(xx, y + 9, label, 10, FAINT, bold=True, right=right)
+    if note:
+        p.text(p.w - pad, y + 9, note, 10, FAINT, right=True)
+    p.head = (0, y, p.w, 26)
+    y += 26
+    p.body = (0, y, p.w, row * n)
+    if not rows:
+        p.text(pad, y + 1, "nothing yet", 10, FAINT, mono=True)
+    for i, (t, d, length, summary, payload) in enumerate(rows[:n]):
+        yy = y + row * i
+        p.text(pad, yy + 1, t, 9, DIM, mono=True)
+        p.text(x_dir, yy + 1, d, 9, GREEN if d == "TX" else BLUE if d == "RX" else AMBER, mono=True, bold=True)
+        p.text(x_len, yy + 1, length, 9, FAINT, mono=True, right=True)
+        p.text(x_sum, yy + 1, summary, 9, DIM, mono=True)
+        p.text(x_pay, yy + 1, payload if len(payload) <= cut else payload[:cut - 1] + "…", 9, INK, mono=True)
+    return y + row * n
+
+
+def content_height(n, row=14):
+    return 26 + row * n
+
+
 @kept
-def bus(names, chosen, sub, groups, lines, dots):
-    """The firmware's bus: groups of (heading, [(topic, rate, what it carries)]) and the firmware's last log lines.
-    names/chosen: the panel's tabs (see tab_row)."""
+def bus(names, chosen, sub, groups, rows, note, dots):
+    """The firmware bus tab. Its values: groups of (heading, [(topic, rate, what it carries)]). Under them its
+    content section, as every tab has one: the link's log, rows of (time, "", "", from, line), BUS_ROWS of them.
+    names/chosen: the panel's tabs (see tab_row); note: the log's status."""
     row, pad, w = 16, 12, 610
-    h = pad + 20 + sum(26 + row * max(1, len(rows)) for _, rows in groups) + (10 + 14 * len(lines) if lines else 0) + pad - 4
+    h = pad + 20 + sum(26 + row * max(1, len(rs)) for _, rs in groups) + content_height(BUS_ROWS) + pad - 4
     p = Panel(w, h, dots)
     with p:
         x = tab_row(p, pad, names, chosen)
         p.text(x, pad, sub, 11, DIM)
         y = pad + 20
-        for head, rows in groups:
+        for head, rs in groups:
             p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
             p.text(pad, y + 9, head, 10, FAINT, bold=True)
             y += 26
-            for topic, rate, what in rows or [("nothing yet", "", "")]:
+            for topic, rate, what in rs or [("nothing yet", "", "")]:
                 p.text(pad, y + 1, topic, 10, DIM, mono=True)
                 p.text(pad + 290, y + 1, rate, 10, FAINT, mono=True, right=True)
                 p.text(w - pad, y + 1, what, 10, INK, mono=True, right=True)
                 y += row
-        if lines:
-            p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
-            y += 10
-            for s in lines:
-                p.text(pad, y, s, 9, FAINT, mono=True)
-                y += 14
+        content(p, y, rows, BUS_ROWS, ("TIME", "", "", "FROM", "LOG"), (66, 66, 66, 150), 82, note)
     return p
 
 
 @kept
 def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=(78, 132, 142, 188), cut=74):
-    """The bus panel's packet tabs (monitor, wifi). rows of (time, direction, length, protocol, what the packet says), newest
-    last, NET_ROWS of them at most. Same width and title row as bus(); five columns. heads names them, at places the last four (the
-    third ends there, the others start there), cut is how many characters of the last column fit. The console tab uses
-    the same panel with two of the columns empty and the rest moved left."""
-    row, pad, w = 14, 12, 610
-    x_dir, x_len, x_sum, x_pay = (pad + x for x in at)
-    h = pad + 20 + 26 + row * NET_ROWS + pad - 4
-    p = Panel(w, h, dots)
+    """A tab that is all content (monitor, wifi, console, emulator, blackbox): the title row, then one content
+    section of NET_ROWS rows. Same width and title row as bus(). heads, at, cut: see content()."""
+    pad, w = 12, 610
+    p = Panel(w, pad + 20 + content_height(NET_ROWS) + pad - 4, dots)
     with p:
         x = tab_row(p, pad, names, chosen)
         p.text(x, pad, sub, 11, DIM)
-        y = pad + 20
-        p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
-        for label, xx, right in zip(heads, (pad, x_dir, x_len, x_sum, x_pay), (False, False, True, False, False)):
-            p.text(xx, y + 9, label, 10, FAINT, bold=True, right=right)
-        y += 26
-        p.body = (0, y, w, row * NET_ROWS)      # where a scroll moves through the packets
-        p.head = (0, y - 26, w, 26)             # the column headings (a tab may take clicks on them)
-        if not rows:
-            p.text(pad, y + 1, "no packets yet", 10, FAINT, mono=True)
-        for t, d, length, summary, payload in rows:
-            p.text(pad, y + 1, t, 9, DIM, mono=True)
-            p.text(x_dir, y + 1, d, 9, GREEN if d == "TX" else BLUE if d == "RX" else AMBER, mono=True, bold=True)
-            p.text(x_len, y + 1, length, 9, FAINT, mono=True, right=True)
-            p.text(x_sum, y + 1, summary, 9, DIM, mono=True)
-            p.text(x_pay, y + 1, payload if len(payload) <= cut else payload[:cut - 1] + "…", 9, INK, mono=True)
-            y += row
+        content(p, pad + 20, rows, NET_ROWS, heads, at, cut)
     return p
 
 
