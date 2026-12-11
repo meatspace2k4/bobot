@@ -84,9 +84,7 @@ class Body:
         self.jq = {n: m.jnt_qposadr[m.joint(n).id] for n in JOINTS}
         self.jv = {n: m.jnt_dofadr[m.joint(n).id] for n in JOINTS}
         self.ja = {n: next(a for a in range(m.nu) if m.actuator_trnid[a, 0] == m.joint(n).id) for n in JOINTS}
-        self.lim = {n: beni_sim.MOTOR[n].get("sim_lim", beni_sim.MOTOR[n]["lim"]) for n in JOINTS}      # on the joint: motor and spring
-        self.motor_lim = {n: beni_sim.MOTOR[n]["lim"] for n in JOINTS}                                  # the motor's own
-        self.out = {n: 0. for n in JOINTS}          # the torque each motor is making, Nm: what its ESC's current reports
+        self.lim = {n: beni_sim.MOTOR[n].get("sim_lim", beni_sim.MOTOR[n]["lim"]) for n in JOINTS}
         self.spring = {n: beni_sim.MOTOR[n]["spring"] for n in JOINTS if beni_sim.MOTOR[n].get("spring")}
         self.motor = motor
         # the head turns against the friction the firmware's own head controller is tuned for
@@ -111,17 +109,12 @@ class Body:
         with self.lock:
             self.d.qpos[:], self.d.qvel[:] = qpos, qvel
             self.d.ctrl[:] = 0
-            self.out = {n: 0. for n in JOINTS}
             mujoco.mj_forward(self.m, self.d)
             self.snap = self.snapshot()
 
     def snapshot(self):
         d = self.d
-        # The torque reported is the motor's (its ESC measures the motor's current), not the joint's: a knee also has
-        # the leg's parallel spring on it, which no ESC sees. md_control adds its own figure for that spring to the
-        # knee torque it is told (off_ground_detector, chassis_fsm pickup: the leg's support force from hip and knee
-        # torque); told the spring as well, it counted it twice and the support force never read as the leg hanging.
-        return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(self.out[n])) for n in JOINTS}
+        return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(d.ctrl[self.ja[n]])) for n in JOINTS}
 
     def tick(self, dt, control=True):
         """Advance the body by dt s. control: this is md_control's command on the clock line (those are counted in
@@ -142,7 +135,6 @@ class Body:
                     if n in self.damp:                      # ESC mode 9, from the speed its state frame reports
                         c = self.motor[n]
                         t = mode9_current(i16(d.qvel[self.jv[n]] * c["ratio"] * SPEED)) * c["ratio"] / c["kt"]
-                    t = self.out[n] = max(-self.motor_lim[n], min(self.motor_lim[n], t))       # the motor's own torque
                     if n in self.spring:
                         a = d.qpos[self.jq[n]] - 1.0
                         t += self.spring[n] * (.22 * math.sin(a) + .15 * math.sin(2 * a))
