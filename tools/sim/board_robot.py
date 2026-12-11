@@ -481,8 +481,63 @@ def board_pnc(x5emu):
     return json.loads(out)
 
 
-LOCK_UNTIL = 0.   # the remote's lock button held until this monotonic time (viewer F11)
 LOCK_HOLD = 3.    # s: a long press (uwb_rc_handler.c FUN_0049ea90 key 3 evt 3: "Lock long press -> stand/enable" / "stow")
+
+# The remote's keys, as bits of the `flags` rc_frame() takes: the report's payload[0] in the low byte, the low bits
+# of payload[1] above it. md_sys reads them in uwb_rc_handler.c (FUN_0049ed60, build sha1 50bb3974):
+#   JUMP   bits 0-2, a code (see JUMP_FIELD): acted on when it changes from 0.
+#   SPEED  bits 3-4, the speed gear, a level 0..3, copied into the joystick word's speed bits (54-55).
+#   LOCK   bit 5: held over 999 ms is the long press (stand/enable, or stow); let go sooner is the short press
+#          (pause / emergency stop, resume; ignored while the chassis is stowed).
+#   CAMERA bit 6, GAME bit 7: keys 0 and 1 of md_sys's key engine, which works out its own press, release and long
+#          press events from how long the bit stays set. What the robot does with them is not read here.
+#   MIDK   payload[1] bit 2, the stick's centre button: its press is an in-place jump as well.
+K_JUMP, K_SPEED, K_LOCK, K_CAMERA, K_GAME, K_MIDK = 0x07, 0x18, 0x20, 0x40, 0x80, 0x400
+
+
+class RemoteKeys:
+    """What the viewer asks the remote model to do beyond its live sticks: keys held for a time, the speed gear, and
+    sticks held for a time. report() gives one 20 ms report's sticks and flags."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.presses, self.level, self.stick = [], 0, None     # [(bits, until)]; SPEED bits; (ch0, ch1, until)
+
+    def press(self, bits, seconds, now):
+        with self.lock:
+            self.presses.append((bits & 0x1FFF, now + seconds))
+
+    def set(self, mask, value):
+        with self.lock:
+            self.level = (self.level & ~mask) | (value & mask)
+
+    def move(self, ch0, ch1, seconds, now):
+        with self.lock:
+            self.stick = (ch0, ch1, now + seconds)
+
+    def stop(self):
+        with self.lock:
+            self.stick = None
+
+    def report(self, rc, now):
+        """rc: the viewer's live (ch0, ch1, flags). A held stick replaces the live one; held keys are added to the
+        flags, a held jump code taking the place of the live one (two codes or-ed would be a third)."""
+        ch0, ch1, flags = rc
+        with self.lock:
+            self.presses = [p for p in self.presses if p[1] > now]
+            if self.stick and self.stick[2] <= now:
+                self.stick = None
+            if self.stick:
+                ch0, ch1 = self.stick[:2]
+            flags |= self.level
+            for bits, _ in self.presses:
+                if bits & K_JUMP:
+                    flags &= ~K_JUMP
+                flags |= bits
+        return ch0, ch1, flags
+
+
+KEYS = RemoteKeys()       # the board link process's remote
 
 
 MUTED = False     # the viewer's Mute toggle: the board's speaker output is not played
@@ -495,11 +550,16 @@ def set_mute(on):
         link.send(("mute", MUTED))
 
 
-def press_lock():
-    global LOCK_UNTIL
-    LOCK_UNTIL = time.monotonic() + LOCK_HOLD
+def remote(*message):
+    """Viewer side: tell the remote model in each board link's process. ("press", bits, seconds), ("level", mask,
+    value), ("move", ch0, ch1, seconds) or ("stop",). Returns how many links were told (0: no board to tell)."""
     for link in _links:                       # the remote is served in the board link's own process
-        link.send(("lock",))
+        link.send(message)
+    return len(_links)
+
+
+def press_lock():
+    remote("press", K_LOCK, LOCK_HOLD)
     log(f"[ttyS7] remote: lock held {LOCK_HOLD:.0f} s (long press: stand/enable or stow)")
 
 
@@ -524,9 +584,10 @@ def rc_frame(ch0, ch1, flags=0, dev=0):
     FUN_0049ed60): [0x55][len][0x00][0x33] payload CRC-8 (the V1 table, seed 0x99) over everything before it.
     payload[0] flags: jump bits 0-2, speed bits 3-4, lock bit 5, camera bit 6, game bit 7; [1] dev << 5 (| chg bit 1,
     midk bit 2); [2] 0; [3] ch0, [4] ch1, signed percent (-100..100); [5..9] the remote's IMU (0 here); then the UWB
-    range fields, 0. md_sys needs more than 0x17 bytes after the header."""
+    range fields, 0. md_sys needs more than 0x17 bytes after the header. `flags`: payload[0] in its low byte, the low
+    five bits of payload[1] above it (see K_JUMP ... K_MIDK)."""
     import v1proto
-    pl = bytes([flags & 0xFF, (dev & 7) << 5, 0, ch0 & 0xFF, ch1 & 0xFF]) + bytes(0x18 - 5)
+    pl = bytes([flags & 0xFF, (dev & 7) << 5 | (flags >> 8) & 0x1F, 0, ch0 & 0xFF, ch1 & 0xFF]) + bytes(0x18 - 5)
     b = bytes([0x55, 4 + len(pl) + 1, 0x00, 0x33]) + pl
     return b + bytes([v1proto.crc8(b)])
 
@@ -739,10 +800,7 @@ class LocalLink:
             time.sleep(0.02)
             if line.sock is None:
                 continue
-            ch0, ch1, flags = self.rc
-            if time.monotonic() < LOCK_UNTIL:
-                flags |= 0x20                    # lock bit
-            line.send(rc_frame(ch0, ch1, flags))
+            line.send(rc_frame(*KEYS.report(self.rc, time.monotonic())))
             if not said:
                 said = True
                 self.note("[ttyS7] remote: joystick reports (V0 0x33) every 20 ms")
@@ -816,8 +874,14 @@ def _serve(model, start, x5emu, clock, conn):
                 L.b.place(m[1], m[2])
             elif m[0] == "rc":
                 L.rc = m[1]
-            elif m[0] == "lock":
-                press_lock()
+            elif m[0] == "press":
+                KEYS.press(m[1], m[2], time.monotonic())
+            elif m[0] == "level":
+                KEYS.set(m[1], m[2])
+            elif m[0] == "move":
+                KEYS.move(m[1], m[2], m[3], time.monotonic())
+            elif m[0] == "stop":
+                KEYS.stop()
             elif m[0] == "mute":
                 L.muted = m[1]
             elif m[0] == "close":

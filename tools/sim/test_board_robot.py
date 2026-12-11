@@ -24,6 +24,47 @@ class RemoteJump(unittest.TestCase):
         self.assertNotEqual(idle[-1], jump[-1])                              # the checksum covers it
 
 
+class Keys(unittest.TestCase):
+    """The remote model's held keys, speed gear and held sticks, report by report."""
+
+    def test_a_press_lasts_its_time_then_goes(self):
+        k = br.RemoteKeys()
+        k.press(br.K_LOCK, 1.2, now=10.)
+        self.assertEqual(k.report((5, -5, 0), 10.5), (5, -5, 0x20))
+        self.assertEqual(k.report((5, -5, 0), 11.19), (5, -5, 0x20))
+        self.assertEqual(k.report((5, -5, 0), 11.2), (5, -5, 0))
+        self.assertEqual(k.presses, [])
+
+    def test_a_jump_code_from_the_console_is_not_mixed_with_the_keyboards(self):
+        k = br.RemoteKeys()
+        k.press(2, 0.2, now=0.)                              # a front flip asked for
+        self.assertEqual(k.report((0, 0, 1), 0.1)[2] & br.K_JUMP, 2)       # while Space says jump: one code, not 1|2
+        self.assertEqual(k.report((0, 0, 1), 0.3)[2] & br.K_JUMP, 1)
+
+    def test_the_speed_gear_stays_and_other_keys_add(self):
+        k = br.RemoteKeys()
+        k.set(br.K_SPEED, 2 << 3)
+        k.press(br.K_CAMERA | br.K_MIDK, 0.1, now=0.)
+        self.assertEqual(k.report((0, 0, 0), 0.05)[2], 0x10 | 0x40 | 0x400)
+        self.assertEqual(k.report((0, 0, 0), 5.)[2], 0x10)
+        k.set(br.K_SPEED, 0)
+        self.assertEqual(k.report((0, 0, 0), 5.)[2], 0)
+
+    def test_held_sticks_replace_the_live_ones_until_they_end_or_are_stopped(self):
+        k = br.RemoteKeys()
+        k.move(0, 50, 1., now=0.)
+        self.assertEqual(k.report((30, 0, 0), 0.5)[:2], (0, 50))
+        self.assertEqual(k.report((30, 0, 0), 1.0)[:2], (30, 0))
+        k.move(-100, 100, 5., now=2.)
+        k.stop()
+        self.assertEqual(k.report((0, 0, 0), 2.5)[:2], (0, 0))
+
+    def test_the_centre_button_is_in_the_reports_second_byte(self):
+        f = br.rc_frame(0, 0, br.K_MIDK | br.K_GAME, dev=0)
+        self.assertEqual((f[4], f[5]), (0x80, 0x04))
+        self.assertEqual(br.rc_frame(0, 0, br.K_MIDK, dev=1)[5], 0x24)      # beside the device number
+
+
 class BoardScene(unittest.TestCase):
     """The board scene hands the viewer's controls to the link as the remote's sticks and flags."""
 

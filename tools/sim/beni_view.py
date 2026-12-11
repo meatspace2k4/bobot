@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from beni_sim import Sim, DT, DECIMATION, use_scene
 from twin_view import TwinSource
 from beni_firmware import FirmwareSource, BoardSource
+import devconsole
 import hud
 import netdecode
 
@@ -29,6 +30,7 @@ STEP = DT * DECIMATION
 NEUTRAL = [1000, 1000, 1000, 2015, 32, 546]
 ACTION_NAMES = {1: "JUMP", 2: "FLIP FORWARD", 4: "FLIP BACK", 6: "FLIP LEFT", 8: "FLIP RIGHT"}
 STRIP = 300
+TYPING = [False]      # the developer console has the keyboard: the keys are text, not driving
 
 
 def wrap(a):
@@ -146,6 +148,8 @@ class KeyboardSource:
             self._front_t = self.t
             app = self._ws.frontmostApplication()
             self.front = app is not None and app.processIdentifier() == self._pid
+        if TYPING[0]:
+            self.front = False          # a line is being typed in the console: Space and the arrows are its own
         tt = ty = 0.
         if self.front:
             tt = float(self._held(self.UP)) - float(self._held(self.DOWN))
@@ -504,6 +508,63 @@ def link_rows(line, wide=82):
     parts = wrap(text, wide)
     rows = [(time.strftime("%H:%M:%S") if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
     return rows[:1] + [More(r) for r in rows[1:]]
+
+
+def robot_commands(console, board_robot):
+    """The console's commands for the robot: the handheld remote's keys and sticks, sent in the remote's own report
+    on the board's serial line (board_robot's remote model), as Space sends the jump. Nothing here moves the
+    simulated body: the firmware gets a remote and decides. What md_sys does with each key is noted in board_robot
+    (K_JUMP ... K_MIDK); what the firmware then does is its own."""
+    sh, K = console.shell, board_robot
+
+    def send(said, *message):
+        return said if K.remote(*message) else "no board link in this scene: there is no remote to send it through"
+
+    def flip(args):
+        codes = {"front": 2, "forward": 2, "back": 3, "left": 4, "right": 5}
+        if len(args) != 1 or args[0] not in codes:
+            return "Usage:  flip <front|back|left|right>"
+        return send(f"remote: flip {args[0]} (jump code {codes[args[0]]} for 0.2 s)", "press", codes[args[0]], 0.2)
+
+    def key(bit, name):
+        def run(args):
+            try:
+                ms = float(args[0]) if args else 100.
+            except ValueError:
+                return f"Usage:  {name} [milliseconds]"
+            ms = max(20., min(10000., ms))
+            return send(f"remote: {name} key held {ms:.0f} ms", "press", bit, ms / 1000)
+        return run
+
+    def move(args):
+        try:
+            forward, turn = (max(-100, min(100, int(float(x)))) for x in args[:2])
+            seconds = max(0.02, min(60., float(args[2]))) if len(args) > 2 else 1.
+            if len(args) not in (2, 3):
+                raise ValueError
+        except ValueError:
+            return "Usage:  move <forward -100..100> <turn -100..100> [seconds]"
+        return send(f"remote: sticks forward {forward} turn {turn} for {seconds:g} s", "move", turn, forward, seconds)
+
+    def speed(value):
+        if value not in ("0", "1", "2", "3"):
+            raise ValueError('"speed" is 0, 1, 2 or 3')
+        return send(f"remote: speed gear {value}", "level", K.K_SPEED, int(value) << 3)
+
+    sh.command("jump", "Remote: jump in place (the jump code 1; md_sys acts on it once).",
+               lambda a: send("remote: jump (jump code 1 for 0.2 s)", "press", 1, 0.2))
+    sh.command("flip", "Remote: flip <front|back|left|right> (the jump codes 2 to 5).", flip)
+    sh.command("lock", "Remote: lock key, long press (held 1.2 s): stand/enable, or stow.",
+               lambda a: send("remote: lock held 1.2 s (long press)", "press", K.K_LOCK, 1.2))
+    sh.command("lock_tap", "Remote: lock key, short press (0.2 s): pause / emergency stop, or resume.",
+               lambda a: send("remote: lock tapped (short press)", "press", K.K_LOCK, 0.2))
+    sh.command("camera", "Remote: camera key, held [milliseconds] (100 if not given).", key(K.K_CAMERA, "camera"))
+    sh.command("game", "Remote: game key, held [milliseconds] (100 if not given).", key(K.K_GAME, "game"))
+    sh.command("midk", "Remote: the stick's centre button (md_sys: jump in place).",
+               lambda a: send("remote: stick centre button pressed", "press", K.K_MIDK, 0.1))
+    sh.command("move", "Remote: hold the sticks: move <forward> <turn> [seconds], percent, 1 s if not given.", move)
+    sh.command("stop", "Remote: let the sticks go (ends a move).", lambda a: send("remote: sticks released", "stop"))
+    sh.variable("speed", 0, "Remote: the speed gear, 0 to 3.", speed)
 
 
 class LinkLog(PacketLog):
@@ -1300,6 +1361,8 @@ def run(a, ui):
         overlay.chose = chose
         overlay.glass.on_pan = lambda: st.__setitem__("free_cam", True)     # main thread; taken in the sim loop
 
+    console = devconsole.Window(typing=lambda on: TYPING.__setitem__(0, on))      # Ctrl+~
+
     def posture():                       # sit / stand
         names = [c[0] for c in cols]
         if cols[st["col"]][0] != "posture":
@@ -1321,6 +1384,13 @@ def run(a, ui):
 
     def chord_key(ev):
         import AppKit
+        # Ctrl+~ (the key under Esc, with Control): the developer console, shown or put away.
+        if ev.type() == AppKit.NSEventTypeKeyDown and ev.keyCode() == 50 and ev.modifierFlags() & AppKit.NSEventModifierFlagControl:
+            if not ev.isARepeat():
+                console.toggle()
+            return None
+        if console.win is not None and ev.window() == console.win:
+            return ev                    # typed in the console: every key is the console's
         if ev.type() == AppKit.NSEventTypeLeftMouseDown:
             chord["quiet"] = False
             return ev
@@ -1443,6 +1513,7 @@ def run(a, ui):
     print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam/fixed (two-finger drag: free camera), F11 stand toggle (lock long press, sent when the board is ready), live scene: F7 drive / F6 watch", flush=True)
     import board_robot
     board_robot.set_mute(st["mute"])
+    robot_commands(console, board_robot)
     FREE, FIXED = mujoco.mjtCamera.mjCAMERA_FREE, mujoco.mjtCamera.mjCAMERA_FIXED
     cam = dict(restored=False, saved=0.)
 
