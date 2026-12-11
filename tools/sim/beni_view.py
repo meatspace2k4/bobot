@@ -576,7 +576,7 @@ def robot_commands(console, board_robot):
     sh.variable("speed", 0, "Remote: the speed gear, 0 to 3.", speed)
 
 
-TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5}
+TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6}
 
 
 def viewer_commands(console, v):
@@ -745,6 +745,67 @@ class EmulatorLog(TextLog):
     """The emulator tab: QEMU's own output, with its stall reports and what the device models say they leave out."""
     SOURCE, WAITING = "qemu.out", "waiting for x5emu's run/qemu.out (the emulator's own output)"
     FILE, ROWS = "qemu.out", staticmethod(emulator_rows)
+
+
+FAULT = re.compile(r"md_hmsd::router: (ASSERT|CLEAR) ([\w:]+)\((.*?)\)(?: inst=(\S+))? sev=(\w+)\s*$")
+
+
+def fault_event(line):
+    """A line of the board's serial console that is the fault manager (md_hmsd) raising or clearing a fault ->
+    (time, raised, key, name, instance, description, severity); None for any other line. time: the kernel's, seconds
+    since boot. key: what a later CLEAR of the same fault matches, the name with its instance (a fault such as
+    pnc_motor_offline is raised per motor). severity: the ASSERT's own word (Fatal, Error, Warn...); a CLEAR's is Info."""
+    line = clean(line)
+    m = FAULT.search(line)
+    if not m:
+        return None
+    t = re.match(r"^\[\s*(\d+\.\d+)\]", line)
+    what, name, desc, inst, sev = m.groups()
+    return (f"{float(t.group(1)):.3f}" if t else "", what == "ASSERT", name + (f" {inst}" if inst else ""),
+            name, inst or "", desc, sev)
+
+
+class FaultLog(TextLog):
+    """The faults tab: what the robot's fault manager (md_hmsd) raised and cleared, read from the board's serial
+    console, and above the rows the faults raised and not cleared since: the ones active now. Each row: the time,
+    the severity (or "clear"), the fault with its instance, and the firmware's own description."""
+    SOURCE, WAITING = "md_hmsd", "waiting for x5emu's run/uart0.log (the fault manager's lines on the serial console)"
+    FILE, UNIT = "uart0.log", "events"
+    FIRST = 4000000         # faults are few among the console's lines: read far enough back to know which are active
+    JOIN = False            # every event is its own row with its own time and severity, even two in one millisecond
+
+    def __init__(self, run=None):
+        super().__init__(run)
+        self.active = {}                         # key -> severity, in the order raised
+        self.ROWS = self.rows_of
+
+    def rows_of(self, line, wide=82):
+        e = fault_event(line)
+        if e is None:
+            return []
+        t, raised, key, name, inst, desc, sev = e
+        if raised:
+            self.active[key] = sev
+        else:
+            self.active.pop(key, None)
+        parts = wrap(f"{key}  {desc}", wide)
+        rows = [(t if i == 0 else "", "", "", (sev if raised else "clear") if i == 0 else "", part) for i, part in enumerate(parts)]
+        return rows[:1] + [More(r) for r in rows[1:]]
+
+    def poll(self):
+        try:
+            if self.at is not None and os.path.getsize(self.path) < self.at:
+                self.active.clear()              # the console was started again: a board restart, nothing is active
+        except OSError:
+            pass
+        super().poll()
+
+    def view(self, n):
+        rows, status = super().view(n)
+        if rows or self.active:
+            names = ", ".join(f"{k} ({v})" for k, v in list(self.active.items()))
+            status = f"{len(self.active)} active" + (f": {names}" if names else "") + f"   |   {status}"
+        return rows, status
 
 
 def as_text(v):
@@ -1165,7 +1226,7 @@ class Overlay:
                 self.nets.pop(0, None)
             elif getattr(self.nets.get(0), "link", None) is not link:       # this scene's link: its log is tab 0's content
                 self.nets[0] = LinkLog(link)
-            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox"]
+            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults"]
             names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
             if self.bus_tab == 0 or self.bus_tab not in self.nets:        # the firmware bus: its values, then its log
                 rows, status = [], ""
@@ -1184,7 +1245,7 @@ class Overlay:
                     regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
                     regions.append(("bus", panel.head, "point", lambda x, y, net=net: self.clicked(net, x, None)))
                 elif self.bus_tab >= 3:      # console, emulator: a time, who or what kind, the line
-                    heads = ("TIME", "", "", "FROM" if self.bus_tab == 3 else "KIND", "LINE")
+                    heads = ("TIME", "", "", {3: "FROM", 6: "SEV"}.get(self.bus_tab, "KIND"), "FAULT" if self.bus_tab == 6 else "LINE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82)
                 else:
                     panel = hud.netlog(names, self.bus_tab, status, rows, k)
@@ -1387,7 +1448,7 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5) else 0)
+              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5, 6) else 0)
 
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
@@ -1466,7 +1527,7 @@ def run(a, ui):
         show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
-        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog()}
+        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog(), 6: FaultLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]
