@@ -326,7 +326,7 @@ def run_dir():
 class PacketLog:
     """The packets of one of the bus panel's tabs: rows of (time, direction, length, protocol, what it says),
     newest last, and the place the view is scrolled to. A subclass's thread reads its source and add()s rows."""
-    CAP = 4000
+    CAP = 10000         # lines kept per tab; older ones are dropped
     SOURCE, WAITING = "packets", "waiting for packets"
 
     def __init__(self):
