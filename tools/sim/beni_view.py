@@ -666,7 +666,7 @@ class Overlay:
                     heads = ("TIME", "", "", "FROM" if self.bus_tab == 3 else "KIND", "LINE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82, stuck)
                 else:
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, stuck=stuck)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), (78, 132, 142, 188), 74, stuck)
                 regions.append(("bus", panel.body, "scroll", self.scroll))
             else:
                 panel = hud.bus(names, 0, progs, groups, lines, k)

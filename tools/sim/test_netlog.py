@@ -362,5 +362,28 @@ class View(unittest.TestCase):
         self.assertIn(f"{bv.PacketLog.CAP + 10} packets", net.view(16)[1])
 
 
+class Panels(unittest.TestCase):
+    """The bus panel's drawings are made (off screen) the way Overlay.draw asks for them."""
+    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator"]
+
+    def test_the_packet_and_text_panels(self):
+        import hud
+        rows = bv._rows("21:00:00.000", "RX", 90, [("ZENOH", "declare #1 = a"), ("CMD", "c" * 200)])
+        a = hud.netlog(self.NAMES, 1, "status", rows, 2, ("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), (78, 132, 142, 188), 74, 1)
+        b = hud.netlog(self.NAMES, 3, "status", bv.console_rows("[    1.000000] 电机 line"), 2, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82, 0)
+        c = hud.netlog(self.NAMES, 2, "waiting", [], 2)
+        for p in (a, b, c):
+            self.assertEqual((p.w, len(p.tab_rects)), (610, 5))
+            self.assertEqual(p.body[3], 14 * hud.NET_ROWS)
+            self.assertIsNotNone(p.image)
+        self.assertEqual(a.h, c.h)                    # the panel does not change size with what it shows
+        self.assertLess(a.tab_rects[-1][0] + a.tab_rects[-1][2], 610)      # the five tabs fit the title row
+
+    def test_the_firmware_bus_panel_keeps_its_tabs(self):
+        import hud
+        p = hud.bus(self.NAMES, 0, "sub", [("BOARD SERIAL LINES", [("ttyS2", "1 cmds", "driving")])], ["a log line"], 2)
+        self.assertEqual(len(p.tab_rects), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
