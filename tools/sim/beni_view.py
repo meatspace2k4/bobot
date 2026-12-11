@@ -536,6 +536,7 @@ def run(a, ui):
         st["window_obs"] = [nc.addObserverForName_object_queue_usingBlock_(n, win, q, moved) for n in
                             (AppKit.NSWindowDidMoveNotification, AppKit.NSWindowDidEndLiveResizeNotification,
                              AppKit.NSWindowDidResizeNotification)]
+        moved(None)                     # and where it is now, so a window never touched is kept too
 
     def show_toggles():                  # main thread: the menu's check marks follow the toggles
         for k, it in st["items"].items():
