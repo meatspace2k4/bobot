@@ -401,6 +401,61 @@ class WifiLog(PacketLog):
         self.add([p for ln in lines for p in _parse_wlan(ln, self.link)])
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def console_rows(line, wide=82):
+    """One line of the board's serial console -> rows (time, "", "", from, text) for the console tab. The time is
+    the kernel's, in seconds since boot. A line from one of the robot's own programs (its log line has a level and a
+    module) is shown as from that program, the rest as from the kernel. A long line continues on further rows."""
+    line = ANSI.sub("", line).replace("\0", "").rstrip()
+    if not line.strip():
+        return []
+    t, who, text = "", "", line
+    m = re.match(r"^\[\s*(\d+\.\d+)\]\s?(.*)$", line)
+    if m:
+        t, who, text = f"{float(m.group(1)):.3f}", "kernel", m.group(2)
+        p = re.match(r"^\S+Z\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+([\w:]+?):\s(.*)$", text)
+        if p:
+            level, who, text = p.group(1), p.group(2).split("::")[0], p.group(3)
+            if level != "INFO":
+                text = f"{level} {text}"
+    parts = [text[i:i + wide] for i in range(0, len(text), wide)] or [""]
+    return [(t if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
+
+
+class ConsoleLog(PacketLog):
+    """The console tab: the board's serial console (uart0: the kernel's and the robot's programs' log), tailed
+    read-only from x5emu's run/uart0.log. The viewer starts from the file's last part, not a whole run's output."""
+    SOURCE, WAITING = "uart0", "waiting for x5emu's run/uart0.log (the board's serial console)"
+    FIRST = 200000          # bytes of the file read at the start
+
+    def __init__(self, run=None):
+        super().__init__()
+        self.path, self.at = os.path.join(run or run_dir(), "uart0.log"), None
+
+    def poll(self):
+        try:
+            sz = os.path.getsize(self.path)
+        except OSError:
+            return
+        first = self.at is None
+        if first or self.at > sz:                # first read, or the file was started again (a board restart)
+            self.at = max(0, sz - self.FIRST) if first else 0
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.at)
+                data = f.read()
+        except OSError:
+            return
+        cut = data.rfind(b"\n") + 1              # whole lines only: the rest waits for next time
+        lines = data[:cut].decode("utf-8", "replace").split("\n")
+        if first and self.at:
+            lines = lines[1:]                    # the read began inside a line
+        self.at += cut
+        self.add([r for ln in lines for r in console_rows(ln)])
+
+
 class A350Log(PacketLog):
     """The monitor tab: every frame the emulator's camera-board model carries between the X5 and the A350,
     read from its monitor socket (x5emu lab/a350dev.py, run/a350mon.sock; any number of viewers may attach and are
@@ -461,7 +516,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi, 3 console (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -536,10 +591,13 @@ class Overlay:
         }
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups, lines = src.bus()
-            names = ["firmware bus", "monitor", "wifi"]
+            names = ["firmware bus", "monitor", "wifi", "console"]
             if self.bus_tab in self.nets:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
-                panel = hud.netlog(names, self.bus_tab, status, rows, k)
+                if self.bus_tab == 3:        # the console: a time, who wrote the line, the line
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82)
+                else:
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k)
                 regions.append(("bus", panel.body, "scroll", self.scroll))
             else:
                 panel = hud.bus(names, 0, progs, groups, lines, k)
@@ -697,7 +755,7 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2) else 0)
+              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3) else 0)
 
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
@@ -776,7 +834,7 @@ def run(a, ui):
         show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
-        overlay.nets = {1: A350Log(), 2: WifiLog()}
+        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]

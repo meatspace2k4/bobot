@@ -169,11 +169,13 @@ def bus(names, chosen, sub, groups, lines, dots):
 
 
 @kept
-def netlog(names, chosen, sub, rows, dots):
+def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=(78, 132, 142, 188), cut=74):
     """The bus panel's packet tabs (monitor, wifi). rows of (time, direction, length, protocol, what the packet says), newest
-    last, NET_ROWS of them at most. Same width and title row as bus(); five columns."""
+    last, NET_ROWS of them at most. Same width and title row as bus(); five columns. heads names them, at places the last four (the
+    third ends there, the others start there), cut is how many characters of the last column fit. The console tab uses
+    the same panel with two of the columns empty and the rest moved left."""
     row, pad, w = 14, 12, 610
-    x_dir, x_len, x_sum, x_pay = pad + 78, pad + 132, pad + 142, pad + 188
+    x_dir, x_len, x_sum, x_pay = (pad + x for x in at)
     h = pad + 20 + 26 + row * NET_ROWS + pad - 4
     p = Panel(w, h, dots)
     with p:
@@ -181,8 +183,7 @@ def netlog(names, chosen, sub, rows, dots):
         p.text(x, pad, sub, 11, DIM)
         y = pad + 20
         p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
-        for label, xx, right in (("TIME", pad, False), ("DIR", x_dir, False), ("LEN", x_len, True),
-                                 ("PROTO", x_sum, False), ("WHAT IT SAYS", x_pay, False)):
+        for label, xx, right in zip(heads, (pad, x_dir, x_len, x_sum, x_pay), (False, False, True, False, False)):
             p.text(xx, y + 9, label, 10, FAINT, bold=True, right=right)
         y += 26
         p.body = (0, y, w, row * NET_ROWS)      # where a scroll moves through the packets
@@ -193,7 +194,7 @@ def netlog(names, chosen, sub, rows, dots):
             p.text(x_dir, y + 1, d, 9, GREEN if d == "TX" else BLUE if d == "RX" else AMBER, mono=True, bold=True)
             p.text(x_len, y + 1, length, 9, FAINT, mono=True, right=True)
             p.text(x_sum, y + 1, summary, 9, DIM, mono=True)
-            p.text(x_pay, y + 1, payload if len(payload) <= 74 else payload[:73] + "…", 9, INK, mono=True)
+            p.text(x_pay, y + 1, payload if len(payload) <= cut else payload[:cut - 1] + "…", 9, INK, mono=True)
             y += row
     return p
 

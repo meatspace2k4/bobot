@@ -225,6 +225,47 @@ class Monitor(unittest.TestCase):
             shutil.rmtree(d)
 
 
+class Console(unittest.TestCase):
+    def test_a_kernel_line(self):
+        self.assertEqual(bv.console_rows("[   28.370059] vin sensor: flow_id 1 sif_frame_id 415"),
+                         [("28.370", "", "", "kernel", "vin sensor: flow_id 1 sif_frame_id 415")])
+
+    def test_a_programs_line_is_from_that_program(self):
+        ln = "[   29.740507] 1970-01-01T00:00:29.728073Z  INFO md_hmsd::router: ASSERT control::pnc_wheel_check_failed inst=wheels(0) sev=Error"
+        self.assertEqual(bv.console_rows(ln), [("29.741", "", "", "md_hmsd", "ASSERT control::pnc_wheel_check_failed inst=wheels(0) sev=Error")])
+        ln = "[   30.000000] 1970-01-01T00:00:30.0Z  WARN md_control: late tick"
+        self.assertEqual(bv.console_rows(ln)[0][3:], ("md_control", "WARN late tick"))
+
+    def test_colour_codes_and_empty_lines_go(self):
+        self.assertEqual(bv.console_rows("\x1b[1;31m[    1.000000] red\x1b[0m\r"), [("1.000", "", "", "kernel", "red")])
+        self.assertEqual(bv.console_rows("  \r"), [])
+        self.assertEqual(bv.console_rows("login: "), [("", "", "", "", "login:")])
+
+    def test_a_long_line_continues_on_more_rows(self):
+        rows = bv.console_rows("[    2.000000] " + "x" * 200, wide=82)
+        self.assertEqual([len(r[4]) for r in rows], [82, 82, 36])
+        self.assertEqual([r[0] for r in rows], ["2.000", "", ""])
+
+    def test_the_file_is_followed_from_its_last_part(self):
+        with tempfile.TemporaryDirectory() as d:
+            net, path = bv.ConsoleLog(run=d), os.path.join(d, "uart0.log")
+            net.poll()
+            self.assertEqual(net.view(16), ([], bv.ConsoleLog.WAITING))
+            net.FIRST = 40
+            with open(path, "w") as f:
+                f.write("[    1.000000] old line that is far back\n[    2.000000] cut in the mid" + "dle\n[    3.000000] last\n[    4.0")
+            net.poll()
+            self.assertEqual([r[0] for r in net.view(16)[0]], ["3.000"])          # only whole lines from the last part
+            with open(path, "a") as f:
+                f.write("00000] four\n")
+            net.poll()
+            self.assertEqual(net.view(16)[0][-1], ("4.000", "", "", "kernel", "four"))
+            with open(path, "w") as f:                                           # the board restarted: a new file
+                f.write("[    0.100000] boot\n")
+            net.poll()
+            self.assertEqual(net.view(16)[0][-1][4], "boot")
+
+
 class View(unittest.TestCase):
     def log(self, n):
         net = bv.PacketLog()
