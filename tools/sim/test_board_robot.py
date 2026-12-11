@@ -24,6 +24,43 @@ class RemoteJump(unittest.TestCase):
         self.assertNotEqual(idle[-1], jump[-1])                              # the checksum covers it
 
 
+class Speaker(unittest.TestCase):
+    """The board's speaker output is turned down before it is played, and never turned up."""
+
+    def test_the_command_plays_the_stream_as_it_is_formatted_and_turns_it_down(self):
+        c = br.speaker_command("/x/play", -18.)
+        self.assertEqual(c[:12], ["/x/play", "-q", "-t", "raw", "-r", "48000", "-e", "signed", "-b", "32", "-c", "2"])
+        self.assertEqual(c[12:], ["-", "vol", "-18dB"])
+        self.assertEqual(br.speaker_command("/x/play", 0.)[-1], "-")              # as the board sends it: no effect added
+        self.assertEqual(br.speaker_command("/x/play", 12.)[-1], "-")             # never louder
+
+    def test_the_default_and_the_environment(self):
+        import os
+        old = os.environ.pop("BENI_SPEAKER_DB", None)
+        try:
+            self.assertEqual(br.speaker_command("p")[-1], f"{br.SPEAKER_DB:g}dB")
+            os.environ["BENI_SPEAKER_DB"] = "-6"
+            self.assertEqual(br.speaker_command("p")[-1], "-6dB")
+            os.environ["BENI_SPEAKER_DB"] = "loud"
+            self.assertEqual(br.speaker_command("p")[-1], f"{br.SPEAKER_DB:g}dB")
+        finally:
+            os.environ.pop("BENI_SPEAKER_DB", None)
+            if old is not None:
+                os.environ["BENI_SPEAKER_DB"] = old
+
+    def test_sox_takes_it_and_the_level_comes_down_by_that_much(self):
+        import shutil, subprocess, struct
+        sox = shutil.which("sox")
+        if not sox:
+            self.skipTest("no sox")
+        raw = struct.pack("<2i", 2 ** 31 - 1, -(2 ** 31)) * 4800                  # a full-scale square wave, 0.1 s
+        args = br.speaker_command(sox, -18.)[1:]                                  # the same options, to a file instead of the speaker
+        i = args.index("-")
+        out = subprocess.run([sox, *args[:i + 1], "-n", *args[i + 1:], "stat"], input=raw, capture_output=True).stderr.decode()
+        peak = float(next(l for l in out.splitlines() if l.startswith("Maximum amplitude")).split()[-1])
+        self.assertAlmostEqual(peak, 10 ** (-18 / 20), places=3)                  # 0.126 of full scale
+
+
 class Keys(unittest.TestCase):
     """The remote model's held keys, speed gear and held sticks, report by report."""
 

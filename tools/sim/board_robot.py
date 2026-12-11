@@ -613,6 +613,24 @@ KEYS = RemoteKeys()       # the board link process's remote
 
 MUTED = False     # the viewer's Mute toggle: the board's speaker output is not played
 
+# LAB: how much the board's speaker output is turned down before the Mac plays it. What arrives on I2S0 is what the
+# firmware sends to its AW88166 amplifier, at full digital scale (its startup sound peaks at 0 dBFS with 6% of its
+# samples pinned there): on the robot the amplifier's volume and limiter and a 1 W speaker come after it, and the
+# emulator models that amplifier as registers only. This is a fixed turn-down in their place, not the amplifier's
+# own figure. $BENI_SPEAKER_DB sets another (0 plays the samples as they are).
+SPEAKER_DB = -18.
+
+
+def speaker_command(play, db=None):
+    """The sox command that plays the I2S0 stream (48 kHz, stereo, 32-bit signed, raw, on its standard input)."""
+    if db is None:
+        try:
+            db = float(os.environ.get("BENI_SPEAKER_DB", SPEAKER_DB))
+        except ValueError:
+            db = SPEAKER_DB
+    db = min(0., db)                              # never louder than what the board sends
+    return [play, "-q", "-t", "raw", "-r", "48000", "-e", "signed", "-b", "32", "-c", "2", "-"] + ([] if db == 0 else ["vol", f"{db:g}dB"])
+
 
 def set_mute(on):
     global MUTED
@@ -837,7 +855,8 @@ class LocalLink:
 
     def _speaker(self, path):
         """The board's I2S0 transmit line (x5emu X5_I2S_SOCK): md_audio's playback, 48 kHz stereo 32-bit slots, raw,
-        to the Mac's speaker through sox."""
+        to the Mac's speaker through sox, turned down by SPEAKER_DB (see there). Played as it arrives: nothing here
+        decodes or buffers it."""
         import shutil, subprocess
         play = shutil.which("play")
         if not play:
@@ -851,8 +870,7 @@ class LocalLink:
                 time.sleep(2)
                 continue
             self.note("[i2s0] connected: speaker")
-            p = subprocess.Popen([play, "-q", "-t", "raw", "-r", "48000", "-e", "signed", "-b", "32", "-c", "2", "-"],
-                                 stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p = subprocess.Popen(speaker_command(play), stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
             try:
                 while True:
                     b = c.recv(65536)
