@@ -285,7 +285,8 @@ def glass_view():
         @objc.python_method       # a helper, not an Objective-C method
         def over(self, e, kind):
             pt = self.convertPoint_fromView_(e.locationInWindow(), None)
-            return next((call for rect, k, call in self.glass.hot if k == kind and AppKit.NSPointInRect(pt, rect)), None)
+            return next(((call, rect) if kind == "point" else call
+                         for rect, k, call in self.glass.hot if k == kind and AppKit.NSPointInRect(pt, rect)), None)
 
         @objc.python_method       # a helper, not an Objective-C method
         def under(self):
@@ -293,9 +294,13 @@ def glass_view():
 
         def mouseDown_(self, e):
             self.glass.parent.makeKeyWindow()      # this window cannot be key: the viewer's keeps the keyboard
-            call = self.over(e, "click")
+            call, at = self.over(e, "click"), self.over(e, "point")
             if call:
                 call()
+            elif at:
+                call, rect = at
+                pt = self.convertPoint_fromView_(e.locationInWindow(), None)
+                call(pt.x - rect.origin.x, rect.origin.y + rect.size.height - pt.y)      # from the region's top left
             else:
                 self.under().mouseDown_(e)
 
@@ -332,8 +337,9 @@ class Glass:
 
     def show(self, items, regions=()):
         """items: name -> (panel, place), place(W, H, w, h) -> the panel's bottom left corner in the window (points).
-        regions: (item name, (x, y, w, h) from that panel's top left, "click" | "scroll", callback). A click there
-        calls callback(); a scroll calls callback(points, up positive). Both on the main thread."""
+        regions: (item name, (x, y, w, h) from that panel's top left, "click" | "point" | "scroll", callback). A click
+        on a "click" region calls callback(), on a "point" region callback(x, y) from the region's top left; a scroll
+        calls callback(points, up positive). All on the main thread."""
         with self.lock:
             self.next = (items, regions)
             if self.queued:

@@ -13,7 +13,7 @@ in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the r
 
 usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
 """
-import argparse, collections, csv, glob, itertools, math, os, re, socket, struct, sys, threading, time, unicodedata
+import argparse, base64, bisect, collections, csv, glob, itertools, json, math, os, re, socket, struct, sys, threading, time, unicodedata
 
 import mujoco
 import numpy as np
@@ -535,6 +535,208 @@ class EmulatorLog(TextLog):
     FILE, ROWS = "qemu.out", staticmethod(emulator_rows)
 
 
+def as_text(v):
+    """A base64 string that is a fixed-size text field (text, then zero bytes to the field's size) -> the text; else None.
+    The blackbox decoder writes such fields as base64. Only a string that decodes to printable text padded with zero
+    bytes is taken, so an ordinary string that happens to be valid base64 stays as it is."""
+    if not isinstance(v, str) or len(v) < 4 or len(v) % 4:
+        return None
+    try:
+        b = base64.b64decode(v, validate=True)
+    except ValueError:
+        return None
+    text = b.rstrip(b"\0")
+    if len(text) == len(b) or not all(32 <= c < 127 for c in text):
+        return None
+    return text.decode("ascii")
+
+
+def short(v, limit=10):
+    """A decoded value in few characters: floats to four figures, text fields as text, long lists and byte strings cut."""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, float):
+        return f"{v:.4g}"
+    if isinstance(v, str):
+        t = as_text(v)
+        return repr(t) if t is not None else (v if len(v) <= 24 else v[:23] + "…")
+    if isinstance(v, list):
+        return "[" + " ".join(short(x) for x in v[:limit]) + (f" …+{len(v) - limit}" if len(v) > limit else "") + "]"
+    if isinstance(v, dict):
+        return "{" + " ".join(f"{k}={short(x)}" for k, x in v.items()) + "}"
+    return str(v)
+
+
+def message_line(msg):
+    """A decoded blackbox message on one line: field=value pairs. The {"data": ...} wrapper of protobuf topics is
+    dropped, and so are the message's own timestamps (the row has the time)."""
+    if isinstance(msg, dict) and list(msg) == ["data"] and isinstance(msg["data"], dict):
+        msg = msg["data"]
+    if not isinstance(msg, dict):
+        return short(msg)
+    return " ".join(f"{k}={short(v)}" for k, v in msg.items() if not k.endswith("timestamp_ns") and k != "timestamp")
+
+
+def message_lines(obj, wide):
+    """A decoded blackbox message in full, for the rows under a selected one: its schema, then every field on a line
+    of its own, nested ones indented, text fields as text; lines wrapped to the column."""
+    out = [f"schema {obj.get('schema', '?')}"] if "schema" in obj else []
+
+    def walk(v, name, depth):
+        pad = "  " * depth
+        if isinstance(v, dict):
+            out.append(f"{pad}{name}:")
+            for k, x in v.items():
+                walk(x, k, depth + 1)
+        elif isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+            out.append(f"{pad}{name}: {len(v)} items")
+            for i, x in enumerate(v):
+                walk(x, f"[{i}]", depth + 1)
+        else:
+            t = as_text(v)
+            out.append(f"{pad}{name}: {repr(t) if t is not None else json.dumps(v, ensure_ascii=False) if isinstance(v, (list, str)) else short(v)}")
+    if "error" in obj:
+        out += [f"not decoded: {obj['error']}", f"hex: {obj.get('hex', '')}"]
+    body = obj.get("msg")
+    if isinstance(body, dict):
+        for k, x in body.items():
+            walk(x, k, 0)
+    elif body is not None:
+        walk(body, "msg", 0)
+    return [part for line in out for part in wrap(line, wide)]
+
+
+class BlackboxLog:
+    """The blackbox tab: the robot's own flight recorder for a boot, as decoded messages. Read-only, from the newest
+    x5emu run/blackbox/sortie_NNNN.ndjson (one JSON object a line: t, the robot's clock in seconds; topic; schema;
+    msg, or error and hex). It is a finished recording of an earlier boot, not a live feed.
+
+    A recording is tens of thousands of messages, most of them a handful of high-rate topics, so:
+      a click on a row's topic shows only that topic (again: all topics);
+      a click on a row's message opens it: every field on rows of its own, under it (again: closed).
+    Only each line's time, topic and place in the file are kept; a line is decoded when it is shown."""
+    SOURCE, WAITING = "blackbox", "waiting for x5emu's run/blackbox/sortie_NNNN.ndjson (a decoded blackbox recording)"
+    HEAD = re.compile(rb'^\{"t":\s*([-0-9.eE+]+),\s*"topic":\s*"([^"]*)"')
+    WIDE, TOPIC_X = 56, 290         # characters of the message column; where it begins in the panel (points)
+
+    def __init__(self, run=None):
+        self.dir = os.path.join(run or run_dir(), "blackbox")
+        self.lock = threading.Lock()
+        self.path, self.stamp = None, None
+        self.all, self.shown = [], []          # every message as (t, topic, offset, length); the ones the filter lets through
+        self.counts = collections.Counter()
+        self.topic, self.open, self.detail = None, None, []     # filter; the opened message (an index into shown) and its rows
+        self.top = 0                           # first row in view, counting an opened message's rows
+        self.on_rows = []                      # what each row in view is: an index into shown, or None for a detail row
+        self.cache = {}
+
+    rows = property(lambda self: range(len(self.shown) + len(self.detail)))      # as PacketLog.rows, for its length
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                self.poll()
+            except Exception as e:
+                print(f"blackbox: {type(e).__name__}: {e}", flush=True)
+            time.sleep(3)
+
+    def poll(self):
+        """Index the newest recording if it is new or has changed."""
+        files = sorted(glob.glob(os.path.join(self.dir, "sortie_*.ndjson")))
+        if not files:
+            return
+        path = files[-1]
+        st = os.stat(path)
+        if (path, st.st_size, st.st_mtime) == self.stamp:
+            return
+        index, counts, at = [], collections.Counter(), 0
+        with open(path, "rb") as f:
+            for line in f:
+                m = self.HEAD.match(line)
+                if m:
+                    topic = m.group(2).decode("utf-8", "replace")
+                    index.append((float(m.group(1)), topic, at, len(line)))
+                    counts[topic] += 1
+                at += len(line)
+        with self.lock:
+            self.path, self.stamp, self.all, self.counts = path, (path, st.st_size, st.st_mtime), index, counts
+            self.topic, self.open, self.detail, self.top = None, None, [], 0
+            self.shown = index
+
+    def load(self, entry):
+        """The message at an index entry, decoded. The last few hundred are kept: the view asks for the same rows
+        on every redraw."""
+        key = (self.path, entry[2])
+        if key not in self.cache:
+            with open(self.path, "rb") as f:
+                f.seek(entry[2])
+                obj = json.loads(f.read(entry[3]))
+            if len(self.cache) >= 300:
+                self.cache.clear()
+            self.cache[key] = obj
+        return self.cache[key]
+
+    def total(self):
+        return len(self.shown) + len(self.detail)
+
+    def scroll(self, rows):
+        """Positive towards earlier messages, as the other tabs."""
+        with self.lock:
+            self.top = max(0, min(self.total() - 1, self.top - rows))
+
+    def click(self, row, x):
+        """A click on the row-th row in view, x points from the panel's left: on the topic -> only that topic (or all
+        again); on the message -> open it (or close it)."""
+        with self.lock:
+            if not 0 <= row < len(self.on_rows) or self.on_rows[row] is None:
+                return
+            i = self.on_rows[row]
+            t = self.shown[i][0]
+            if x < self.TOPIC_X:
+                self.topic = None if self.topic else self.shown[i][1]
+                self.shown = [e for e in self.all if e[1] == self.topic] if self.topic else self.all
+                self.open, self.detail = None, []
+                self.top = max(0, bisect.bisect_left(self.shown, (t,)) - row)      # the clicked message stays under the pointer
+            elif self.open == i:
+                self.open, self.detail = None, []
+            else:
+                before = len(self.detail) if self.open is not None and self.open < i else 0
+                try:
+                    detail = message_lines(self.load(self.shown[i]), self.WIDE)
+                except (OSError, ValueError) as e:
+                    detail = [f"could not read this message: {e}"]
+                self.open, self.detail, self.top = i, detail, max(0, self.top - before)
+
+    def view(self, n):
+        with self.lock:
+            if not self.all:
+                return [], self.WAITING
+            self.top = max(0, min(self.top, max(0, self.total() - n)))
+            rows, self.on_rows = [], []
+            for v in range(self.top, min(self.top + n, self.total())):
+                d = len(self.detail)
+                if self.open is not None and self.open < v <= self.open + d:
+                    rows.append(("", "", "", "", self.detail[v - self.open - 1]))
+                    self.on_rows.append(None)
+                    continue
+                i = v - d if self.open is not None and v > self.open else v
+                t, topic, _, _ = e = self.shown[i]
+                try:
+                    obj = self.load(e)
+                    text = message_line(obj["msg"]) if "msg" in obj else f"not decoded: {obj.get('error', '?')}"
+                except (OSError, ValueError) as err:
+                    text = f"could not read this message: {err}"
+                mark = "▾ " if i == self.open else ""
+                rows.append((f"{t:.3f}", "", "", topic if len(topic) <= 40 else "…" + topic[-39:], mark + (text if len(text) <= self.WIDE - 2 else text[:self.WIDE - 3] + "…")))
+                self.on_rows.append(i)
+            name = os.path.basename(self.path).replace(".ndjson", "")
+            which = f"{self.topic} ({len(self.shown)})" if self.topic else f"{len(self.all)} messages, {len(self.counts)} topics"
+            return rows, f"{name}   {which}"
+
+
 class A350Log(PacketLog):
     """The monitor tab: every frame the emulator's camera-board model carries between the X5 and the A350,
     read from its monitor socket (x5emu lab/a350dev.py, run/a350mon.sock; any number of viewers may attach and are
@@ -595,7 +797,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi, 3 console, 4 emulator (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -670,10 +872,14 @@ class Overlay:
         }
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups, lines = src.bus()
-            names = ["firmware bus", "monitor", "wifi", "console", "emulator"]
+            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox"]
             if self.bus_tab in self.nets:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
-                if self.bus_tab >= 3:        # console, emulator: a time, who or what kind, the line
+                net = self.nets[self.bus_tab]
+                if self.bus_tab == 5:        # blackbox: a time, the topic, the message; its rows take clicks
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("TIME", "", "", "TOPIC  (click: only this one)", "MESSAGE  (click: open)"), (66, 66, 66, net.TOPIC_X - 12), net.WIDE)
+                    regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
+                elif self.bus_tab >= 3:      # console, emulator: a time, who or what kind, the line
                     heads = ("TIME", "", "", "FROM" if self.bus_tab == 3 else "KIND", "LINE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82)
                 else:
@@ -693,6 +899,11 @@ class Overlay:
             self.nets[i].scroll(-len(self.nets[i].rows))
         if self.chose:
             self.chose(i)
+
+    def clicked(self, net, x, y):
+        """Main thread: a click on the rows of a tab that takes them (the blackbox)."""
+        net.click(int(y // 14), x)          # a row is 14 points
+        self.next_ui = 0.
 
     def scroll(self, points):
         """Main thread: a scroll over a packet tab, in points, up positive (towards older packets)."""
@@ -838,7 +1049,7 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4) else 0)
+              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5) else 0)
 
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
@@ -917,7 +1128,7 @@ def run(a, ui):
         show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
-        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog()}
+        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]

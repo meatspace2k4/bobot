@@ -1,6 +1,6 @@
 """The network-log tab: its packet decoding (netdecode) and its scrolling view.
   .venv-sim/bin/python -m unittest tools/sim/test_netlog.py -v"""
-import os, shutil, socket, struct, sys, tempfile, threading, unittest
+import base64, json, os, shutil, socket, struct, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beni_view as bv
 import netdecode as nd
@@ -394,9 +394,98 @@ class View(unittest.TestCase):
         self.assertIn(f"{bv.PacketLog.CAP + 10} packets", net.view(16)[1])
 
 
+class Blackbox(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        os.makedirs(os.path.join(self.dir.name, "blackbox"))
+        name = base64.b64encode(b"md_relay" + bytes(8)).decode()
+        lines = []
+        for i in range(30):                                  # a high-rate topic, with two rare ones in it
+            lines.append({"t": 20 + i / 10, "topic": "/status/control/status", "schema": "md.ControlStatus",
+                          "msg": {"data": {"timestamp_ns": str(i), "actual_state": i, "pitch": 0.123456789, "gains": [1.0, 2.0]}}})
+            if i == 10:
+                lines.append({"t": 21.05, "topic": "/cmd/motion/play_cmd", "schema": "md.MotionPlayCmd",
+                              "msg": {"data": {"motion_id": 203, "action": 1, "process_name": name, "who": {"pid": 7}}}})
+            if i == 20:
+                lines.append({"t": 22.05, "topic": "/bad", "schema": "x", "error": "no schema", "hex": "00ff"})
+        self.write("sortie_0001.ndjson", [{"t": 1.0, "topic": "/old", "schema": "x", "msg": {}}])
+        self.write("sortie_0002.ndjson", lines)
+        self.box = bv.BlackboxLog(run=self.dir.name)
+        self.box.poll()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, name, objs):
+        with open(os.path.join(self.dir.name, "blackbox", name), "w") as f:
+            for o in objs:
+                f.write(json.dumps(o, separators=(",", ":")) + "\n")
+
+    def test_the_newest_recording_one_line_a_message(self):
+        rows, status = self.box.view(4)
+        self.assertEqual(status, "sortie_0002   32 messages, 3 topics")
+        self.assertEqual(rows[0], ("20.000", "", "", "/status/control/status", "actual_state=0 pitch=0.1235 gains=[1 2]"))
+        self.assertEqual([r[0] for r in rows], ["20.000", "20.100", "20.200", "20.300"])
+
+    def test_no_recording_yet(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = bv.BlackboxLog(run=d)
+            box.poll()
+            self.assertEqual(box.view(4), ([], bv.BlackboxLog.WAITING))
+
+    def test_text_fields_and_undecoded_lines(self):
+        self.assertEqual(bv.as_text(base64.b64encode(b"md_relay" + bytes(8)).decode()), "md_relay")
+        for not_text in ("abcd", "577041015171400680", base64.b64encode(b"\x01\x02\x00\x00").decode(), 5, "", "AAAA"):
+            self.assertIsNone(bv.as_text(not_text) or None, not_text)
+        self.box.scroll(-11)                                 # down to the play command
+        rows, _ = self.box.view(2)
+        self.assertEqual(rows[0][3:], ("/cmd/motion/play_cmd", "motion_id=203 action=1 process_name='md_relay' who={p…"))    # cut to the column
+        self.assertEqual(bv.message_line(self.box.load(self.box.shown[11])["msg"]), "motion_id=203 action=1 process_name='md_relay' who={pid=7}")
+        self.box.scroll(-11)
+        self.assertEqual(self.box.view(1)[0][0][3:], ("/bad", "not decoded: no schema"))
+
+    def test_a_click_on_a_topic_shows_only_it_and_again_all(self):
+        self.box.scroll(-9)                                  # the play command is the third row in view
+        self.assertEqual(self.box.view(4)[0][2][3], "/cmd/motion/play_cmd")
+        self.box.click(2, 100)
+        rows, status = self.box.view(4)
+        self.assertEqual((len(rows), rows[0][0], status), (1, "21.050", "sortie_0002   /cmd/motion/play_cmd (1)"))
+        self.box.click(0, 100)
+        rows, status = self.box.view(4)
+        self.assertEqual(status, "sortie_0002   32 messages, 3 topics")
+        self.assertEqual(rows[0][0], "21.050")               # back among all topics, at the same message
+
+    def test_a_click_on_a_message_opens_it_and_again_closes_it(self):
+        self.box.scroll(-11)
+        self.box.view(8)                                     # a click is on a row of the view last drawn
+        self.box.click(0, 400)
+        rows, _ = self.box.view(8)
+        self.assertEqual(rows[0][4][:2], "▾ ")
+        self.assertEqual([r[4] for r in rows[1:8]], ["schema md.MotionPlayCmd", "data:", "  motion_id: 203", "  action: 1",
+                                                     "  process_name: 'md_relay'", "  who:", "    pid: 7"])
+        self.assertEqual([r[0] for r in rows[1:8]], [""] * 7)
+        self.box.scroll(-3)                                  # its rows scroll like any others
+        self.assertEqual(self.box.view(2)[0][0][4], "  motion_id: 203")
+        self.box.click(0, 400)                               # a click on one of its own rows does nothing
+        self.assertEqual(len(self.box.detail), 7)
+        self.box.scroll(3)
+        self.box.view(2)
+        self.box.click(0, 400)
+        self.assertEqual((self.box.open, self.box.view(2)[0][1][0]), (None, "21.100"))
+
+    def test_scrolling_stays_inside_the_recording_and_a_new_file_is_taken(self):
+        self.box.scroll(1000)
+        self.assertEqual(self.box.view(4)[0][0][0], "20.000")
+        self.box.scroll(-1000)
+        self.assertEqual(self.box.view(4)[0][-1][0], "22.900")
+        self.write("sortie_0003.ndjson", [{"t": 5.5, "topic": "/new", "schema": "x", "msg": {"a": 1}}])
+        self.box.poll()
+        self.assertEqual(self.box.view(4), ([("5.500", "", "", "/new", "a=1")], "sortie_0003   1 messages, 1 topics"))
+
+
 class Panels(unittest.TestCase):
     """The bus panel's drawings are made (off screen) the way Overlay.draw asks for them."""
-    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator"]
+    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox"]
 
     def test_the_packet_and_text_panels(self):
         import hud
@@ -405,16 +494,16 @@ class Panels(unittest.TestCase):
         b = hud.netlog(self.NAMES, 3, "status", bv.console_rows("[    1.000000] 电机 line"), 2, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82)
         c = hud.netlog(self.NAMES, 2, "waiting", [], 2)
         for p in (a, b, c):
-            self.assertEqual((p.w, len(p.tab_rects)), (610, 5))
+            self.assertEqual((p.w, len(p.tab_rects)), (610, 6))
             self.assertEqual(p.body[3], 14 * hud.NET_ROWS)
             self.assertIsNotNone(p.image)
         self.assertEqual(a.h, c.h)                    # the panel does not change size with what it shows
-        self.assertLess(a.tab_rects[-1][0] + a.tab_rects[-1][2], 610)      # the five tabs fit the title row
+        self.assertLess(a.tab_rects[-1][0] + a.tab_rects[-1][2], 610)      # the tabs fit the title row
 
     def test_the_firmware_bus_panel_keeps_its_tabs(self):
         import hud
         p = hud.bus(self.NAMES, 0, "sub", [("BOARD SERIAL LINES", [("ttyS2", "1 cmds", "driving")])], ["a log line"], 2)
-        self.assertEqual(len(p.tab_rects), 5)
+        self.assertEqual(len(p.tab_rects), 6)
 
 
 if __name__ == "__main__":
