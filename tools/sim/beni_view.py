@@ -134,6 +134,14 @@ class KeyboardSource:
         self.t = 0.
         self.space_was, self.pulse_until = False, -1.
 
+    def _window_in_front(self):
+        """True when the front ordinary window on the screen is this process's (the window server's own order)."""
+        Q = self._Q
+        for w in Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements, 0) or []:
+            if w.get("kCGWindowLayer") == 0:
+                return w.get("kCGWindowOwnerPID") == self._pid
+        return False
+
     def _held(self, code):
         return bool(self._Q.CGEventSourceKeyState(self._Q.kCGEventSourceStateCombinedSessionState, code))
 
@@ -144,10 +152,17 @@ class KeyboardSource:
 
     def sticks(self, sim):
         self.t += STEP
-        if self.t - self._front_t > 0.25:
-            self._front_t = self.t
-            app = self._ws.frontmostApplication()
-            self.front = app is not None and app.processIdentifier() == self._pid
+        # Who has the keyboard is asked of the window server, by the wall clock, and only while a key is down.
+        # NSWorkspace.frontmostApplication() on this thread kept answering "this viewer" after the user had gone
+        # to another app, so every Space typed there was a jump: 390 "ch4 JUMP" in one session's log, 1 to 4 a
+        # second while the user typed (2026-12-11), each one md_sys's MOTION_JUMP and Ego leaving on manual_input.
+        down = any(self._held(c) for c in (self.UP, self.DOWN, self.LEFT, self.RIGHT, self.SPACE))
+        now = time.monotonic()
+        if not down:
+            self.front = False
+        elif now - self._front_t > 0.05:
+            self._front_t = now
+            self.front = self._window_in_front()
         if TYPING[0]:
             self.front = False          # a line is being typed in the console: Space and the arrows are its own
         tt = ty = 0.
