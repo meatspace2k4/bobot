@@ -604,7 +604,7 @@ class Width(unittest.TestCase):
     def test_the_columns_hold_what_the_font_measures(self):
         import hud
         w = hud.width("0" * 100, 9, mono=True) / 100
-        for at in (hud.TEXT_AT[3], hud.PACKET_AT[3], bv.SysLog.AT[3], bv.BlackboxLog.TOPIC_X - hud.PANEL_PAD):
+        for at in (hud.TEXT_AT[3], hud.PACKET_AT[3], bv.BlackboxLog.TOPIC_X - hud.PANEL_PAD):
             n = hud.chars(at)
             self.assertLessEqual(hud.PANEL_PAD + at + n * w, hud.PANEL_W - hud.PANEL_PAD, at)          # n fit
             self.assertGreater(hud.PANEL_PAD + at + (n + 1) * w, hud.PANEL_W - hud.PANEL_PAD, at)      # one more would not
@@ -613,120 +613,15 @@ class Width(unittest.TestCase):
         import hud
         long = "x" * 400
         for rows, at in ((bv.console_rows("[    1.000000] " + long), hud.TEXT_AT[3]), (bv.emulator_rows(long), hud.TEXT_AT[3]),
-                         (bv.link_rows("[imu] " + long), hud.TEXT_AT[3]),
-                         (bv.syslog_rows("01-01 08:30:36.909 W/CTL     ( 1244): " + long), bv.SysLog.AT[3])):
+                         (bv.link_rows("[imu] " + long), hud.TEXT_AT[3])):
             self.assertGreater(len(rows), 4)
             self.assertEqual(max(len(r[4]) for r in rows), hud.chars(at))
             self.assertEqual("".join(r[4] for r in rows), long)                # and nothing is lost in the wrapping
 
 
-class Syslog(unittest.TestCase):
-    CTL = "01-01 08:30:36.909 W/CTL     ( 1244): [X5] [1970-01-01 08:30:36.900353] [1836900] |motor_comm_manager.cc: 417]  [ttyS2] Queue accumulation 174 > 104 (will drain all frames)"
-    FN = "01-01 08:30:37.100 I/MD_FUNCTION_V2( 1272): I/MD_FUNCTION_V2 [X5] [1970-01-01 08:30:37.099000] [1837099] |rc.cc: 88]  [on_joystick_uwb] accepted baseline: endpoint=0"
-
-    def test_a_line_is_time_level_tag_and_what_it_says(self):
-        self.assertEqual(bv.syslog_rows(self.CTL, wide=200),
-                         [("08:30:36.909", "W", "", "CTL", "motor_comm_manager.cc:417 [ttyS2] Queue accumulation 174 > 104 (will drain all frames)")])
-        self.assertEqual(bv.syslog_rows(self.FN, wide=200),
-                         [("08:30:37.100", "I", "", "MD_FUNCTION_V2", "rc.cc:88 [on_joystick_uwb] accepted baseline: endpoint=0")])
-
-    def test_only_what_has_exactly_the_repeated_form_is_taken_off(self):
-        plain = bv.syslog_rows("01-01 08:30:36.909 I/SYS     ( 1200): [MOTION_JUMP] 触发原地跳 (jump_cmd=1)", wide=200)
-        self.assertEqual(plain, [("08:30:36.909", "I", "", "SYS", "[MOTION_JUMP] 触发原地跳 (jump_cmd=1)")])
-        kept = bv.syslog_rows("01-01 08:30:36.909 I/SYS     ( 1200): [X5] not a stamp | a: b] c", wide=200)[0][4]
-        self.assertEqual(kept, "[X5] not a stamp | a: b] c")
-        self.assertEqual(bv.syslog_rows("01-01 08:30:36.909 W/        (  900): no tag here", wide=200)[0][1:4], ("W", "", ""))
-        self.assertEqual(bv.syslog_rows("[syslog 08:30:00] following /blackbox/log/sortie_0110/system/usr/message", wide=200),
-                         [("", "", "", "", "[syslog 08:30:00] following /blackbox/log/sortie_0110/system/usr/message")])
-        self.assertEqual(bv.syslog_rows("  "), [])
-
-    def feed(self):
-        log = bv.SysLog(run="/nonexistent")
-        for i in range(30):
-            log.add(bv.syslog_rows(self.CTL.replace("36.909", f"36.{100 + i}")))
-            if i % 10 == 0:
-                log.add(bv.syslog_rows(self.FN.replace("37.100", f"37.{100 + i}")))
-        log.add(bv.syslog_rows("01-01 08:30:38.000 I/SYS     ( 1200): [MOTION_JUMP] jump"))
-        return log
-
-    def test_the_tags_are_listed_with_their_counts_and_hidden_by_a_click(self):
-        log = self.feed()
-        self.assertIn("all tags   live", log.view(16)[1])
-        log.click_head(400)                                  # a click on the LINE heading does nothing
-        self.assertFalse(log.listing)
-        log.click_head(100)
-        rows, status = log.view(16)
-        self.assertEqual([(r[0], r[3], r[4]) for r in rows],
-                         [("34", "all tags", ""), ("30", "CTL", "shown: click to hide"),
-                          ("3", "MD_FUNCTION_V2", "shown: click to hide"), ("1", "SYS", "shown: click to hide")])
-        log.click(1, 100)                                    # hide the one that drowns the rest
-        self.assertEqual(log.view(16)[0][1][4], "hidden: click to show")
-        log.click_head(100)
-        rows, status = log.view(16)
-        self.assertEqual([r[3] for r in rows if r[3]], ["MD_FUNCTION_V2", "MD_FUNCTION_V2", "MD_FUNCTION_V2", "SYS"])
-        self.assertIn("1 tags hidden", status)
-        self.assertEqual(len(log.rows) > 34, True)           # the hidden lines are still kept
-        log.click_head(100); log.view(16); log.click(0, 100); log.click_head(100)      # "all tags": every one again
-        self.assertIn("all tags", log.view(16)[1])
-        self.assertEqual(log.hidden, set())
-
-    def test_a_click_on_a_lines_tag_shows_that_tag_alone(self):
-        log = self.feed()
-        rows, _ = log.view(16)
-        self.assertEqual(rows[-1][3], "SYS")
-        log.click(15, 100)
-        rows, status = log.view(16)
-        self.assertEqual(([r[3] for r in rows], "only SYS" in status), (["SYS"], True))
-        log.click(0, 400)                                    # a click on the line's text does nothing
-        self.assertEqual(log.one, "SYS")
-        log.click(0, 100)
-        self.assertIsNone(log.one)
-
-    def test_a_jump_is_found_among_the_queue_warnings(self):
-        """The lines a Space press left in the robot's log (as the board wrote them), two in three hundred."""
-        jump = ["01-01 08:32:33.080 I/UWB     ( 1022): [X5] [1970-01-01 08:32:33.080442] [1953080] |    uwb_rc_handler.c: 540]  [MOTION_JUMP] jump_mode 跳变: 0 -> 1",
-                "01-01 08:32:33.080 I/UWB     ( 1022): [X5] [1970-01-01 08:32:33.080470] [1953080] |    uwb_rc_handler.c: 549]  [MOTION_JUMP] 触发原地跳 (jump_cmd=1)"]
-        log = bv.SysLog(run="/nonexistent")
-        for i in range(300):
-            log.add(bv.syslog_rows(self.CTL.replace("36.909", f"3{i % 10}.{100 + i}")))
-            if i == 150:
-                for ln in jump:
-                    log.add(bv.syslog_rows(ln))
-        self.assertNotIn("UWB", [r[3] for r in log.view(16)[0]])             # drowned: not among the newest rows
-        log.click_head(100)
-        rows, _ = log.view(16)
-        self.assertEqual([(r[0], r[3]) for r in rows[1:]], [("300", "CTL"), ("2", "UWB")])       # the list shows it is there
-        log.click(1, 100)                                                    # hide CTL
-        log.click_head(100)
-        rows, status = log.view(16)
-        self.assertEqual([r[4] for r in rows], ["uwb_rc_handler.c:540 [MOTION_JUMP] jump_mode 跳变: 0 -> 1",
-                                                "uwb_rc_handler.c:549 [MOTION_JUMP] 触发原地跳 (jump_cmd=1)"])
-        self.assertEqual((rows[0][:4], rows[1][:4]), (("08:32:33.080", "I", "", "UWB"), ("", "", "", "")))   # one label for the two
-        self.assertEqual(len(log.last(50, has="motion_jump")), 2)            # and the console's grep finds them
-
-    def test_scrolling_is_within_what_is_shown(self):
-        log = self.feed()
-        log.click_head(100); log.view(16); log.click(1, 100); log.click_head(100)      # CTL hidden: 4 lines shown
-        log.scroll(1000)
-        rows, status = log.view(2)
-        self.assertEqual((rows[0][3], log.back, log.following), ("MD_FUNCTION_V2", 2, False))
-        log.scroll(-1000)
-        self.assertTrue(log.following)
-
-    def test_it_follows_its_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            log = bv.SysLog(run=d)
-            log.poll()
-            self.assertEqual(log.view(16), ([], bv.SysLog.WAITING))
-            with open(os.path.join(d, "syslog.log"), "w") as f:
-                f.write(self.CTL + "\n" + self.FN + "\n")
-            log.poll()
-            self.assertEqual([r[3] for r in log.view(16)[0] if r[3]], ["CTL", "MD_FUNCTION_V2"])
-
-
 class Panels(unittest.TestCase):
     """The bus panel's drawings are made (off screen) the way Overlay.draw asks for them."""
-    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "serial"]
+    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults"]
 
     def test_the_packet_and_text_panels(self):
         import hud

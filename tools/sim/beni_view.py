@@ -616,7 +616,7 @@ def robot_commands(console, board_robot):
     sh.variable("speed", 0, "Remote: the speed gear, 0 to 3.", speed)
 
 
-TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6, "serial": 7}
+TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6}
 
 
 def viewer_commands(console, v):
@@ -781,129 +781,6 @@ class TextLog(PacketLog):
             lines = lines[1:]                    # the read began inside a line
         self.at += cut
         self.add([r for ln in lines for r in self.ROWS(ln)])
-
-
-SYSLOG = re.compile(r"^\d\d-\d\d (\d\d:\d\d:\d\d\.\d+) ([A-Z])/(\S*?)\s*\(\s*\d+\):\s?(.*)$")
-SYSLOG_STAMP = re.compile(r"^\[X5\] \[\d{4}-\d\d-\d\d [\d:.]+\] \[\d+\] ")
-SYSLOG_FILE = re.compile(r"^\|\s*([\w.+-]+):\s*(\d+)\]\s*")
-
-
-def syslog_rows(line, wide=None):
-    """One line of the robot's program log (md_log_manager's logcat file) -> rows (time, level, "", tag, text).
-    'MM-DD HH:MM:SS.mmm L/TAG (pid): rest'. From `rest` the parts that only repeat the label are taken off, each
-    only where it has exactly its form: a second 'L/TAG ', the '[X5] [date time] [microseconds] ' stamp (the row
-    has the time), and '|file.cc: 417]' is written 'file.cc:417'. A line of another form is kept whole, unlabelled."""
-    line = clean(line)
-    if not line.strip():
-        return []
-    m = SYSLOG.match(line)
-    if not m:
-        t, level, tag, text = "", "", "", line.strip()
-    else:
-        t, level, tag, text = m.groups()
-        if tag and text.startswith(f"{level}/{tag} "):
-            text = text[len(level) + len(tag) + 2:]
-        text = SYSLOG_STAMP.sub("", text, 1)
-        f = SYSLOG_FILE.match(text)
-        if f:
-            text = f"{f.group(1)}:{f.group(2)} {text[f.end():]}"
-    parts = wrap(text, wide or hud.chars(SysLog.AT[3]))
-    rows = [(t if i == 0 else "", level if i == 0 else "", "", tag if i == 0 else "", part) for i, part in enumerate(parts)]
-    return rows[:1] + [More(r) for r in rows[1:]]
-
-
-ALL = object()        # the "all tags" row of the serial tab's list
-
-
-class SysLog(TextLog):
-    """The serial tab: the robot's own programs' log (md_sys, md_control, md_function_v2 ... write to md_log_manager's
-    file on the board, not to the serial console), followed read-only from x5emu's run/syslog.log.
-
-    It runs at a hundred lines a second and more, much of it one tag repeating, so the tags can be picked:
-      a click on the TAG heading lists the tags with how many lines each has had; a click on one hides it, or shows
-        it again ("all tags" shows every one);
-      a click on a row's tag shows only that tag (again: every tag not hidden).
-    Hidden lines are kept and counted, not dropped: the status says how many tags are hidden."""
-    SOURCE, WAITING = "syslog", "waiting for x5emu's run/syslog.log (the robot's program log)"
-    FILE, ROWS = "syslog.log", staticmethod(syslog_rows)
-    CAP = 20000                        # more than the other tabs: at this rate 4,000 lines are half a minute
-    FIRST = 8 << 20                    # the whole file at the start (it is kept under 8 MB): what was logged before the
-                                       # viewer came up is there to be found, as far back as CAP lines
-    AT = (74, 88, 90, 176)             # time, level, (nothing), tag, text
-    TAG_X = hud.PANEL_PAD + 176        # the text begins here: left of it a click is on the tag
-
-    def __init__(self, run=None):
-        super().__init__(run)
-        self.counts, self.hidden, self.one = collections.Counter(), set(), None      # lines per tag; tags hidden; the tag shown alone
-        self.listing, self.top, self.on_rows = False, 0, []
-
-    def add(self, got):
-        for r in got:
-            if not isinstance(r, More):
-                self.counts[r[3]] += 1
-        super().add(got)
-
-    def keeps(self, label):
-        return label[3] == self.one if self.one is not None else label[3] not in self.hidden
-
-    def tags(self):
-        return sorted(self.counts, key=lambda t: (-self.counts[t], t))
-
-    following = property(lambda self: self.listing or self.back == 0)
-
-    def click_head(self, x):
-        """A click on the column headings: on TAG (or left of it), the list of tags goes up, or away again."""
-        with self.lock:
-            if x < self.TAG_X:
-                self.listing, self.top = not self.listing, 0
-
-    def click(self, row, x):
-        """In the list of tags: hide that tag, or show it again. On a line: on its tag, that tag alone (again: all)."""
-        with self.lock:
-            if not 0 <= row < len(self.on_rows) or self.on_rows[row] is None:
-                return
-            tag = self.on_rows[row]
-            if self.listing:
-                if tag is ALL:
-                    self.hidden, self.one = set(), None
-                else:
-                    self.one = None
-                    self.hidden ^= {tag}
-            elif x < self.TAG_X:
-                self.one = None if self.one is not None else tag
-                self.back = 0
-
-    def scroll(self, rows):
-        with self.lock:
-            if self.listing:
-                self.top = max(0, min(len(self.counts), self.top - rows))
-            else:
-                self.back = max(0, self.back + rows)       # view() holds it inside what is shown
-
-    def view(self, n):
-        with self.lock:
-            if self.listing:
-                listed = [(ALL, sum(self.counts.values()), "all tags")] + [(t, self.counts[t], t or "(no tag)") for t in self.tags()]
-                self.top = max(0, min(self.top, max(0, len(listed) - n)))
-                part = listed[self.top:self.top + n]
-                self.on_rows = [t for t, _, _ in part]
-                rows = [(str(c), "", "", name, "" if t is ALL else "hidden: click to show" if t in self.hidden else
-                         "shown alone" if t == self.one else "shown: click to hide") for t, c, name in part]
-                return rows, f"{len(self.counts)} tags   {len(self.hidden)} hidden   click TAG to go back"
-            if not self.rows:
-                return [], self.WAITING
-            shown = self.rows if self.one is None and not self.hidden else [x for x in self.rows if self.keeps(x[1])]
-            total = len(shown)
-            self.back = max(0, min(self.back, max(0, total - n)))
-            end = total - self.back
-            rows, last, self.on_rows = [], None, []
-            for group, label, rest in itertools.islice(shown, max(0, end - n), end):
-                rows.append((label if group != last else ("",) * self.LABEL) + rest)
-                self.on_rows.append(label[3])
-                last = group
-            what = f"only {self.one or '(no tag)'}" if self.one is not None else f"{len(self.hidden)} tags hidden" if self.hidden else "all tags"
-            where = "live" if not self.back else f"{end} of {total}"
-            return rows, f"syslog   {self.seen} lines   {what}   {where}"
 
 
 class ConsoleLog(TextLog):
@@ -1334,7 +1211,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults, 7 serial (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         self.rows_next, self.rows_for, self.rows_made = 0., None, ([], "")
@@ -1415,7 +1292,7 @@ class Overlay:
                 self.nets.pop(0, None)
             elif getattr(self.nets.get(0), "link", None) is not link:       # this scene's link: its log is tab 0's content
                 self.nets[0] = LinkLog(link)
-            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "serial"]
+            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults"]
             names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
             tab = self.bus_tab if self.bus_tab in self.nets else 0
             net = self.nets.get(tab)
@@ -1438,9 +1315,6 @@ class Overlay:
                 if self.bus_tab == 5:        # blackbox: a time, the topic, the message
                     heads = ("COUNT" if net.listing else "TIME", "", "", "TOPIC \u25be", "SCHEMA" if net.listing else "MESSAGE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD))
-                elif self.bus_tab == 7:      # serial: a time, the level, the tag, the line
-                    heads = ("COUNT" if net.listing else "TIME", "", "", "TAG \u25be", "" if net.listing else "LINE")
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, net.AT)
                 elif self.bus_tab >= 3:      # console, emulator, faults: a time, who or what kind, the line
                     heads = ("TIME", "", "", {3: "FROM", 6: "SEV"}.get(self.bus_tab, "KIND"), "FAULT" if self.bus_tab == 6 else "LINE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, hud.TEXT_AT)
@@ -1648,7 +1522,7 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5, 6, 7) else 0)
+              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5, 6) else 0)
 
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
@@ -1727,7 +1601,7 @@ def run(a, ui):
         show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
-        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog(), 6: FaultLog(), 7: SysLog()}
+        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog(), 6: FaultLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]

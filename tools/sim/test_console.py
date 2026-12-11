@@ -253,7 +253,6 @@ class ViewerCommands(unittest.TestCase):
         self.assertEqual(self.sh.complete("camera h"), ["camera head", "camera headcam"])
         self.assertEqual(self.sh.complete("tail c"), ["tail console"])
         self.assertNotIn("tail blackbox", self.sh.complete("tail b"))        # not a log of lines
-        self.assertEqual(self.sh.complete("tab s"), ["tab serial"])
         self.assertEqual(self.sh.complete("mute "), ["mute 0"])
 
     def test_status(self):
