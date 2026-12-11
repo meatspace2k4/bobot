@@ -442,6 +442,16 @@ LOCK_UNTIL = 0.   # the remote's lock button held until this monotonic time (vie
 LOCK_HOLD = 3.    # s: a long press (uwb_rc_handler.c FUN_0049ea90 key 3 evt 3: "Lock long press -> stand/enable" / "stow")
 
 
+MUTED = False     # the viewer's Mute toggle: the board's speaker output is not played
+
+
+def set_mute(on):
+    global MUTED
+    MUTED = bool(on)
+    for link in _links:                       # the speaker is played in the board link's own process
+        link.send(("mute", MUTED))
+
+
 def press_lock():
     global LOCK_UNTIL
     LOCK_UNTIL = time.monotonic() + LOCK_HOLD
@@ -624,6 +634,8 @@ class LocalLink:
             c.close()
             self.note("[spi5] disconnected")
 
+    muted = False     # Mute (viewer menu): the line is still read, its samples are not played
+
     def _speaker(self, path):
         """The board's I2S0 transmit line (x5emu X5_I2S_SOCK): md_audio's playback, 48 kHz stereo 32-bit slots, raw,
         to the Mac's speaker through sox."""
@@ -647,8 +659,9 @@ class LocalLink:
                     b = c.recv(65536)
                     if not b:
                         break
-                    p.stdin.write(b)
-                    p.stdin.flush()
+                    if not self.muted:
+                        p.stdin.write(b)
+                        p.stdin.flush()
             except (OSError, BrokenPipeError):
                 pass
             c.close()
@@ -745,6 +758,8 @@ def _serve(model, start, x5emu, clock, conn):
                 L.rc = m[1]
             elif m[0] == "lock":
                 press_lock()
+            elif m[0] == "mute":
+                L.muted = m[1]
             elif m[0] == "close":
                 return
         time.sleep(1 / 60)
@@ -784,6 +799,8 @@ class BoardLink:
         self._ns = ns = types.SimpleNamespace
         self.lines = [ns(port=p, joints=(), held=False, n03=0, gap_max=0., dt=dt, v1=ns(devs={})) for p in (2, 3, 4, 6, 7)]
         _links.append(self)
+        if MUTED:                                 # Mute was on before this link existed
+            self.send(("mute", True))
         threading.Thread(target=self._pull, daemon=True).start()
 
     def send(self, m):

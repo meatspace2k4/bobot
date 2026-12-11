@@ -371,6 +371,27 @@ class Overlay:
         self.glass.show(items)
 
 
+PREFS = os.path.expanduser("~/Library/Application Support/beni_view/prefs.json")   # the Beni menu's toggles
+READY_S = 10.     # s of md_control driving the body before the Stand toggle's long press is sent
+
+
+def load_prefs():
+    import json
+    try:
+        with open(PREFS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs(p):
+    import json
+    os.makedirs(os.path.dirname(PREFS), exist_ok=True)
+    with open(PREFS + ".new", "w") as f:
+        json.dump(p, f)
+    os.replace(PREFS + ".new", PREFS)
+
+
 class FollowCamera:
     """Stock-view camera: MuJoCo's tracking camera on Beni, turned with Beni's heading.
     Mouse orbit/zoom are kept as an offset on top of the heading, so they keep following.
@@ -465,6 +486,64 @@ def run(a, ui):
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
     st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False,
               ego_key=None, knock=False)
+    # The Beni menu's toggles, kept across launches: mute (the board's speaker), cam_lock (the camera stays exactly
+    # where it was when locked; cam_pose is that place), stand (F11: the remote's lock long press is sent once the
+    # board is ready, also when it was switched on before the board booted).
+    prefs = load_prefs()
+    st.update(mute=bool(prefs.get("mute")), cam_lock=bool(prefs.get("cam_lock")), stand=bool(prefs.get("stand")),
+              cam_pose=prefs.get("cam_pose"), cam_cmd=None, items={})
+    if st["cam_lock"] and st["cam_pose"] is None:
+        st["cam_cmd"] = "lock"
+
+    def keep():
+        save_prefs({k: st[k] for k in ("mute", "cam_lock", "stand", "cam_pose")})
+
+    def show_toggles():                  # main thread: the menu's check marks follow the toggles
+        for k, it in st["items"].items():
+            it.setState_(1 if st[k] else 0)
+
+    def toggle(k):
+        """One of the menu's toggles flipped, from the menu (main thread) or from F11 (the viewer's thread)."""
+        import AppKit, board_robot
+        st[k] = not st[k]
+        if k == "mute":
+            board_robot.set_mute(st[k])
+        elif k == "cam_lock":
+            st["cam_cmd"] = "lock" if st[k] else "unlock"      # taken in the sim loop, under the viewer's lock
+        keep()
+        print(f"{k}: {'on' if st[k] else 'off'}", flush=True)
+        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(show_toggles)
+
+    def add_menu():
+        """A "Beni" menu in the application's menu bar: Mute, Lock Camera, Stand (F11)."""
+        import AppKit
+        global _MenuTarget
+        try:
+            _MenuTarget
+        except NameError:
+            class _MenuTarget(AppKit.NSObject):
+                def toggle_(self, sender):
+                    self.flip(str(sender.representedObject()))
+        tgt = _MenuTarget.alloc().init()
+        tgt.flip = toggle
+        st["menu_target"] = tgt          # a menu item does not keep its target alive
+        app = AppKit.NSApplication.sharedApplication()
+        bar = app.mainMenu()
+        if bar is None:
+            bar = AppKit.NSMenu.alloc().init()
+            app.setMainMenu_(bar)
+        top = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Beni", None, "")
+        menu = AppKit.NSMenu.alloc().initWithTitle_("Beni")
+        menu.setAutoenablesItems_(False)
+        for k, title in (("mute", "Mute"), ("cam_lock", "Lock Camera"), ("stand", "Stand (F11)")):
+            it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, "toggle:", "")
+            it.setTarget_(tgt)
+            it.setRepresentedObject_(k)
+            menu.addItem_(it)
+            st["items"][k] = it
+        top.setSubmenu_(menu)
+        bar.addItem_(top)
+        show_toggles()
     overlay = Overlay(sim) if ui else None
 
     def posture():                       # sit / stand
@@ -576,9 +655,8 @@ def run(a, ui):
         elif k == KEY_F10:
             st["toggle_head"] = True
             return
-        elif k == 300:                        # F11: the remote's lock button, long press (stand / stow)
-            import board_robot
-            board_robot.press_lock()
+        elif k == 300:                        # F11: the Stand toggle (the remote's lock long press, sent when ready)
+            toggle("stand")
             return
         elif k == KEY_F12:
             st["toggle_arm"] = True
@@ -600,13 +678,82 @@ def run(a, ui):
     # left in the thread's own pool it is released as the thread exits, after Python has shut down (a crash on quit).
     with objc.autorelease_pool():
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(hand_back)
+        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(add_menu)   # after the window: its menu bar exists
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
     follow = FollowCamera(v, m, base, d, distance=1.2 if ui else 1.1, elevation=-20. if ui else -18.,
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
         v.cam.type, v.cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, a.camera)
-    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, F11 remote lock long press (stand/stow), live scene: F7 drive / F6 watch", flush=True)
+    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, F11 stand toggle (lock long press, sent when the board is ready), live scene: F7 drive / F6 watch", flush=True)
+    import board_robot
+    board_robot.set_mute(st["mute"])
+    FREE, FIXED = mujoco.mjtCamera.mjCAMERA_FREE, mujoco.mjtCamera.mjCAMERA_FIXED
+
+    def camera(d):
+        """The camera for this frame (under the viewer's lock): the follow camera, or, locked, the place it was
+        locked at, put back every frame so neither Beni's heading nor the mouse moves it."""
+        c = v.cam
+        if st["cam_cmd"] == "lock":
+            if c.type == FIXED:
+                st["cam_pose"] = {"fixed": int(c.fixedcamid)}
+            else:                                               # a tracking camera looks at its body's centre of mass
+                look = c.lookat if c.type == FREE else d.subtree_com[base]
+                st["cam_pose"] = {"azimuth": float(c.azimuth), "elevation": float(c.elevation),
+                                  "distance": float(c.distance), "lookat": [float(x) for x in look]}
+            keep()
+        elif st["cam_cmd"] == "unlock":
+            follow.head = False
+            follow.h = follow.ref(d)
+            follow.reset()
+        st["cam_cmd"] = None
+        p = st["cam_pose"] if st["cam_lock"] else None
+        if p is None:
+            follow.update(d)
+        elif "fixed" in p:
+            c.type, c.fixedcamid = FIXED, p["fixed"]
+        else:
+            c.type = FREE
+            c.azimuth, c.elevation, c.distance = p["azimuth"], p["elevation"], p["distance"]
+            c.lookat[:] = p["lookat"]
+
+    # Stand toggle. The remote's lock long press is stand OR stow, whichever the robot is not doing, so the toggle
+    # first looks at the robot: it is up while md_control commands current into a leg or wheel (all zero when stowed).
+    # A press goes out when the toggle and the robot disagree, at two moments only: the toggle was flipped, or the
+    # board became ready (md_control driving the body, the link's control ticks advancing, for READY_S without a
+    # break; ticks standing still for 2 s is the board gone, a reboot). Not continuously: a robot that fell or
+    # faulted is not pressed at again and again.
+    sd = dict(ticks=None, moved=0., since=None, ready=False, check=True, driven=-10., was=st["stand"])
+
+    def stand(now):
+        lk = board_robot._links[0] if board_robot._links else None
+        if lk is None:
+            return
+        t = lk.b.ticks
+        if sd["ticks"] is None:
+            sd["ticks"] = t                                      # the link's first report
+        if t != sd["ticks"]:
+            sd["ticks"], sd["moved"] = t, now
+            if sd["since"] is None:
+                sd["since"] = now
+        elif sd["since"] is not None and now - sd["moved"] > 2.:
+            sd["since"], sd["ready"] = None, False
+        tq = (lk.body or {}).get("tq") or ()
+        if any(abs(x) > 1e-6 for name, x in zip(board_robot.JOINTS, tq) if "head" not in name):
+            sd["driven"] = now
+        up = now - sd["driven"] < 1.
+        ready = sd["since"] is not None and now - sd["since"] >= READY_S
+        if ready and not sd["ready"]:
+            sd["check"] = True                                   # the board has just become ready
+        if st["stand"] != sd["was"]:
+            sd["check"] = True                                   # the toggle was flipped
+        sd["ready"], sd["was"] = ready, st["stand"]
+        if ready and sd["check"]:
+            sd["check"] = False
+            if st["stand"] != up:
+                print(f"stand toggle {'on' if st['stand'] else 'off'}, robot {'up' if up else 'down'}: lock long press", flush=True)
+                board_robot.press_lock()
+
     n = lambda x: max(-1., min(1., (x - 1000) / 999))
     last_ch4, last_ch5, src, ch, vx, wz = 32, None, None, list(NEUTRAL), 0., 0.
     acc, last, label_next = 0., time.monotonic(), 0.
@@ -615,6 +762,9 @@ def run(a, ui):
         # thread has no run loop to drain them, so each loop drains its own (without it they piled up, ~200 MB/s).
         with objc.autorelease_pool():
             now = time.monotonic()
+            stand(now)
+            if st["toggle_head"] and st["cam_lock"]:
+                st["toggle_head"] = False                    # F10 changes the camera: not while it is locked
             if st["toggle_head"]:
                 st["toggle_head"] = False
                 with v.lock():
@@ -703,13 +853,13 @@ def run(a, ui):
                 src.draw(v, m, d)
             if overlay:
                 with v.lock():
-                    follow.update(d)
+                    camera(d)
                 overlay.draw(v, cols, st["col"], st["cur"], src, ch, vx, wz,
                              None if isinstance(src, TwinSource) else (((ch[3] & 0x3F) - 31) / 31) * a.tilt_max)
             else:
                 # Stock view: follow camera; corner label names collection, scene and time.
                 with v.lock():
-                    follow.update(d)
+                    camera(d)
                 if now >= label_next:
                     label_next = now + 0.25
                     v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
