@@ -250,6 +250,11 @@ class Body:
         return v1core.short_frame(0x12, bytes(f))
 
 
+def v1proto_parse(frame):
+    import v1proto
+    return v1proto.parse(frame)[0]
+
+
 class Line:
     """One of the board's serial lines: its socket, its ESCs (if any) and its V1 modules."""
 
@@ -266,6 +271,11 @@ class Line:
         self.clock, self.dt = False, 0.001            # set in main: the line whose 0x03 advances the body
         self.seen = set()
         self.sock, self.wlock = None, threading.Lock()
+        self.button = None                            # the PMU's battery button (its line only)
+        if port == 6:
+            import pmu_button
+            self.button = pmu_button.PmuButton(self.pmu_send, self.pmu_power_off)
+            self.button_plan, self.button_lock = [], threading.Lock()     # [(PMU ms, pressed)] still to happen
 
     def send(self, b):
         s = self.sock
@@ -349,10 +359,71 @@ class Line:
                     e.faults |= 1
                 log(f"[ttyS{self.port}] no 0x03 for {WATCHDOG * 1000:.0f} ms: ESCs to mode 9 (velocity damping), fault bit 0")
 
+    def pmu_send(self, frame):
+        """A frame the PMU originates (its button reports): onto its V1 line, once, as the PMU sends it."""
+        f = v1proto_parse(frame)
+        log(f"[ttyS6] PMU key event 0x{f['payload'][1]:02X} hold_time {int.from_bytes(f['payload'][6:8], 'little')} seq {f['seq']}"
+            + ("" if self.sock else "  (line not connected: lost, as on a board that is not listening)"))
+        s = self.sock
+        if s is not None:
+            try:
+                with self.wlock:
+                    s.sendall(frame)
+            except OSError:
+                pass
+
+    def pmu_power_off(self):
+        log("[ttyS6] PMU: the button asked for a power-off (a press held 1.3 s after a click). NOT MODELLED: the "
+            "PMU's shutdown request to the X5 (CMD#0507) and the power cut are not carried out; the board stays on")
+
+    def hold_button(self, seconds):
+        """The battery button pressed now and let go `seconds` later, in the PMU's own time."""
+        with self.button_lock:
+            now = self.button.t
+            self.button_plan += [(now, True), (now + seconds * 1000., False)]
+        log(f"[ttyS6] battery button: pressed, held {seconds * 1000:.0f} ms")
+
+    def button_task(self):
+        """The PMU's button task: the pin follows the plan, the state machine runs in real time (PMU ms = ms since
+        this line's model started)."""
+        t0 = time.monotonic()
+        # A finger for programs: a datagram of the hold in milliseconds ("2500") to run/button.sock presses the
+        # button, the same as the viewer's `battery` command. The pairing tools use it (x5emu lab/blepair.py --press).
+        path = os.path.join(os.path.dirname(self.path), "button.sock")
+        finger = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+            finger.bind(path)
+            finger.setblocking(False)
+        except OSError:
+            finger = None
+        while True:
+            now = (time.monotonic() - t0) * 1000.
+            try:
+                ms = float(finger.recv(64)) if finger else None
+                if ms is not None and 0 < ms <= 20000:
+                    self.hold_button(ms / 1000.)
+            except (BlockingIOError, ValueError, OSError):
+                pass
+            while True:
+                with self.button_lock:
+                    due = self.button_plan[0] if self.button_plan and self.button_plan[0][0] <= now else None
+                    if due:
+                        self.button_plan.pop(0)
+                if not due:
+                    break
+                self.button.advance(due[0])            # up to the moment the pin changes, then change it
+                self.button.set(due[1])
+            self.button.advance(now)
+            time.sleep(0.005)
+
     def serve(self):
         import v1core
         if self.joints:
             threading.Thread(target=self.watchdog, daemon=True).start()
+        if self.button is not None:
+            threading.Thread(target=self.button_task, daemon=True).start()
         while True:
             try:
                 s = socket.socket(socket.AF_UNIX)
@@ -555,6 +626,14 @@ def remote(*message):
     value), ("move", ch0, ch1, seconds) or ("stop",). Returns how many links were told (0: no board to tell)."""
     for link in _links:                       # the remote is served in the board link's own process
         link.send(message)
+    return len(_links)
+
+
+def battery_button(seconds):
+    """Viewer side: press the robot's battery button (on its PMU) and let go `seconds` later. Returns how many board
+    links were told. What a press means is the PMU firmware's and the X5's: see pmu_button.py."""
+    for link in _links:                       # the PMU is served in the board link's own process
+        link.send(("battery", float(seconds)))
     return len(_links)
 
 
@@ -884,6 +963,10 @@ def _serve(model, start, x5emu, clock, conn):
                 KEYS.stop()
             elif m[0] == "mute":
                 L.muted = m[1]
+            elif m[0] == "battery":
+                for ln in L.lines:
+                    if ln.button is not None:
+                        ln.hold_button(m[1])
             elif m[0] == "close":
                 return
         time.sleep(1 / 60)
