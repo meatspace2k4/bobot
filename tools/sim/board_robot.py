@@ -65,8 +65,6 @@ def watchdog_tripped(now, last):
 
 
 def i16(v):
-    if v != v:                   # no number from the physics for this step (see Body.counts): the field reads 0
-        return 0
     return max(-32768, min(32767, int(round(v))))
 
 
@@ -238,23 +236,6 @@ class Body:
             elif wait < -.05:
                 nxt = time.monotonic()
 
-    def counts(self, n, q):
-        """Joint n's position as the frame's signed 32-bit count.
-
-        A position past the field's range wraps, as a 32-bit register does (ASSUMED of the ESC's counter; its
-        firmware's handling of overflow has not been read). One the physics cannot give a number for (MuJoCo went
-        unstable and has NaN for a step before it resets itself) repeats the last count: an encoder has no such
-        reading. Before this, either case raised in the line's thread and the leg's ESCs went silent for good, so
-        the robot could not stand again after the body was reset."""
-        c = self.motor[n]
-        last = self.__dict__.setdefault("last_counts", {})
-        x = (q - c.get("reset_pos", 0.)) * c["ratio"] * COUNTS
-        if x != x or x in (float("inf"), float("-inf")):
-            return last.get(n, 0)
-        v = (int(round(x)) + 0x80000000) % 0x100000000 - 0x80000000
-        last[n] = v
-        return v
-
     def state(self, n, ident, faults=0):
         """Type 0x12 state frame for joint n (ESC FUN_4a8c; field scales from md_control)."""
         import v1core
@@ -262,7 +243,7 @@ class Body:
         q, qd, tq = self.snap[n]
         f = bytearray(24)
         f[0] = ident | 1 << 6
-        struct.pack_into("<i", f, 1, self.counts(n, q))
+        struct.pack_into("<i", f, 1, int(round((q - c.get("reset_pos", 0.)) * c["ratio"] * COUNTS)))
         struct.pack_into("<h", f, 5, i16(qd * c["ratio"] * SPEED))
         struct.pack_into("<h", f, 7, i16(tq * c["kt"] / c["ratio"]))
         struct.pack_into("<H", f, 22, faults)
