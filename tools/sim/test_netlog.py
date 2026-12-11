@@ -284,7 +284,7 @@ class Emulator(unittest.TestCase):
                            ("\x1b[1;97;41m ZERO-FILL \x1b[0m md_usb ch0 OUT with no A350 md_relay attached", "model"),
                            ("            1  regs 0x20550118: unmodelled register, never written, read as 0", "model"),
                            ("x5 BL2: AB_SELECT: Attempting slot b", "qemu")):
-            (row,) = bv.emulator_rows(line)
+            (row,) = bv.emulator_rows(line, wide=120)
             self.assertEqual(row[3], kind, line)
             self.assertRegex(row[0], r"^\d\d:\d\d:\d\d$")
         self.assertEqual(bv.emulator_rows("hv_gic_set_spi(115, 1) took 20 ms")[0][4], "hv_gic_set_spi(115, 1) took 20 ms")
@@ -358,7 +358,7 @@ class View(unittest.TestCase):
 
     def test_a_long_lines_label_stays_while_its_rows_scroll(self):
         net = bv.TextLog()
-        net.add(bv.console_rows("[    2.000000] " + "a" * 82 + "b" * 82 + "c" * 82))
+        net.add(bv.console_rows("[    2.000000] " + "a" * 82 + "b" * 82 + "c" * 82, wide=82))
         net.add(bv.console_rows("[    3.000000] next"))
         net.back = 1
         rows, _ = net.view(1)
@@ -453,7 +453,7 @@ class Blackbox(unittest.TestCase):
             self.assertIsNone(bv.as_text(not_text) or None, not_text)
         self.box.scroll(-11)                                 # down to the play command
         rows, _ = self.box.view(2)
-        self.assertEqual(rows[0][3:], ("/cmd/motion/play_cmd", "motion_id=203 action=1 process_name='md_relay' who={p…"))    # cut to the column
+        self.assertEqual(rows[0][3:], ("/cmd/motion/play_cmd", "motion_id=203 action=1 process_name='md_relay' who={…"))     # cut to the column
         self.assertEqual(bv.message_line(self.box.load(self.box.shown[11])["msg"]), "motion_id=203 action=1 process_name='md_relay' who={pid=7}")
         self.box.scroll(-11)
         self.assertEqual(self.box.view(1)[0][0][3:], ("/bad", "not decoded: no schema"))
@@ -540,18 +540,122 @@ class Blackbox(unittest.TestCase):
         self.assertEqual(self.box.view(4), ([("5.500", "", "", "/new", "a=1")], "sortie_0003   1 messages, 1 topics"))
 
 
+class Width(unittest.TestCase):
+    """No row runs past the panel's right edge: lines are wrapped, and packets cut, to what the column holds."""
+
+    def test_the_columns_hold_what_the_font_measures(self):
+        import hud
+        w = hud.width("0" * 100, 9, mono=True) / 100
+        for at in (hud.TEXT_AT[3], hud.PACKET_AT[3], bv.SysLog.AT[3], bv.BlackboxLog.TOPIC_X - hud.PANEL_PAD):
+            n = hud.chars(at)
+            self.assertLessEqual(hud.PANEL_PAD + at + n * w, hud.PANEL_W - hud.PANEL_PAD, at)          # n fit
+            self.assertGreater(hud.PANEL_PAD + at + (n + 1) * w, hud.PANEL_W - hud.PANEL_PAD, at)      # one more would not
+
+    def test_every_text_tab_wraps_to_its_column(self):
+        import hud
+        long = "x" * 400
+        for rows, at in ((bv.console_rows("[    1.000000] " + long), hud.TEXT_AT[3]), (bv.emulator_rows(long), hud.TEXT_AT[3]),
+                         (bv.link_rows("[imu] " + long), hud.TEXT_AT[3]),
+                         (bv.syslog_rows("01-01 08:30:36.909 W/CTL     ( 1244): " + long), bv.SysLog.AT[3])):
+            self.assertGreater(len(rows), 4)
+            self.assertEqual(max(len(r[4]) for r in rows), hud.chars(at))
+            self.assertEqual("".join(r[4] for r in rows), long)                # and nothing is lost in the wrapping
+
+
+class Syslog(unittest.TestCase):
+    CTL = "01-01 08:30:36.909 W/CTL     ( 1244): [X5] [1970-01-01 08:30:36.900353] [1836900] |motor_comm_manager.cc: 417]  [ttyS2] Queue accumulation 174 > 104 (will drain all frames)"
+    FN = "01-01 08:30:37.100 I/MD_FUNCTION_V2( 1272): I/MD_FUNCTION_V2 [X5] [1970-01-01 08:30:37.099000] [1837099] |rc.cc: 88]  [on_joystick_uwb] accepted baseline: endpoint=0"
+
+    def test_a_line_is_time_level_tag_and_what_it_says(self):
+        self.assertEqual(bv.syslog_rows(self.CTL, wide=200),
+                         [("08:30:36.909", "W", "", "CTL", "motor_comm_manager.cc:417 [ttyS2] Queue accumulation 174 > 104 (will drain all frames)")])
+        self.assertEqual(bv.syslog_rows(self.FN, wide=200),
+                         [("08:30:37.100", "I", "", "MD_FUNCTION_V2", "rc.cc:88 [on_joystick_uwb] accepted baseline: endpoint=0")])
+
+    def test_only_what_has_exactly_the_repeated_form_is_taken_off(self):
+        plain = bv.syslog_rows("01-01 08:30:36.909 I/SYS     ( 1200): [MOTION_JUMP] 触发原地跳 (jump_cmd=1)", wide=200)
+        self.assertEqual(plain, [("08:30:36.909", "I", "", "SYS", "[MOTION_JUMP] 触发原地跳 (jump_cmd=1)")])
+        kept = bv.syslog_rows("01-01 08:30:36.909 I/SYS     ( 1200): [X5] not a stamp | a: b] c", wide=200)[0][4]
+        self.assertEqual(kept, "[X5] not a stamp | a: b] c")
+        self.assertEqual(bv.syslog_rows("01-01 08:30:36.909 W/        (  900): no tag here", wide=200)[0][1:4], ("W", "", ""))
+        self.assertEqual(bv.syslog_rows("[syslog 08:30:00] following /blackbox/log/sortie_0110/system/usr/message", wide=200),
+                         [("", "", "", "", "[syslog 08:30:00] following /blackbox/log/sortie_0110/system/usr/message")])
+        self.assertEqual(bv.syslog_rows("  "), [])
+
+    def feed(self):
+        log = bv.SysLog(run="/nonexistent")
+        for i in range(30):
+            log.add(bv.syslog_rows(self.CTL.replace("36.909", f"36.{100 + i}")))
+            if i % 10 == 0:
+                log.add(bv.syslog_rows(self.FN.replace("37.100", f"37.{100 + i}")))
+        log.add(bv.syslog_rows("01-01 08:30:38.000 I/SYS     ( 1200): [MOTION_JUMP] jump"))
+        return log
+
+    def test_the_tags_are_listed_with_their_counts_and_hidden_by_a_click(self):
+        log = self.feed()
+        self.assertIn("all tags   live", log.view(16)[1])
+        log.click_head(400)                                  # a click on the LINE heading does nothing
+        self.assertFalse(log.listing)
+        log.click_head(100)
+        rows, status = log.view(16)
+        self.assertEqual([(r[0], r[3], r[4]) for r in rows],
+                         [("34", "all tags", ""), ("30", "CTL", "shown: click to hide"),
+                          ("3", "MD_FUNCTION_V2", "shown: click to hide"), ("1", "SYS", "shown: click to hide")])
+        log.click(1, 100)                                    # hide the one that drowns the rest
+        self.assertEqual(log.view(16)[0][1][4], "hidden: click to show")
+        log.click_head(100)
+        rows, status = log.view(16)
+        self.assertEqual([r[3] for r in rows if r[3]], ["MD_FUNCTION_V2", "MD_FUNCTION_V2", "MD_FUNCTION_V2", "SYS"])
+        self.assertIn("1 tags hidden", status)
+        self.assertEqual(len(log.rows) > 34, True)           # the hidden lines are still kept
+        log.click_head(100); log.view(16); log.click(0, 100); log.click_head(100)      # "all tags": every one again
+        self.assertIn("all tags", log.view(16)[1])
+        self.assertEqual(log.hidden, set())
+
+    def test_a_click_on_a_lines_tag_shows_that_tag_alone(self):
+        log = self.feed()
+        rows, _ = log.view(16)
+        self.assertEqual(rows[-1][3], "SYS")
+        log.click(15, 100)
+        rows, status = log.view(16)
+        self.assertEqual(([r[3] for r in rows], "only SYS" in status), (["SYS"], True))
+        log.click(0, 400)                                    # a click on the line's text does nothing
+        self.assertEqual(log.one, "SYS")
+        log.click(0, 100)
+        self.assertIsNone(log.one)
+
+    def test_scrolling_is_within_what_is_shown(self):
+        log = self.feed()
+        log.click_head(100); log.view(16); log.click(1, 100); log.click_head(100)      # CTL hidden: 4 lines shown
+        log.scroll(1000)
+        rows, status = log.view(2)
+        self.assertEqual((rows[0][3], log.back, log.following), ("MD_FUNCTION_V2", 2, False))
+        log.scroll(-1000)
+        self.assertTrue(log.following)
+
+    def test_it_follows_its_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = bv.SysLog(run=d)
+            log.poll()
+            self.assertEqual(log.view(16), ([], bv.SysLog.WAITING))
+            with open(os.path.join(d, "syslog.log"), "w") as f:
+                f.write(self.CTL + "\n" + self.FN + "\n")
+            log.poll()
+            self.assertEqual([r[3] for r in log.view(16)[0] if r[3]], ["CTL", "MD_FUNCTION_V2"])
+
+
 class Panels(unittest.TestCase):
     """The bus panel's drawings are made (off screen) the way Overlay.draw asks for them."""
-    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox"]
+    NAMES = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "log"]
 
     def test_the_packet_and_text_panels(self):
         import hud
         rows = bv._rows("21:00:00.000", "RX", 90, [("ZENOH", "declare #1 = a"), ("CMD", "c" * 200)])
         a = hud.netlog(self.NAMES, 1, "status", rows, 2)
-        b = hud.netlog(self.NAMES, 3, "status", bv.console_rows("[    1.000000] 电机 line"), 2, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82)
+        b = hud.netlog(self.NAMES, 3, "status", bv.console_rows("[    1.000000] 电机 line"), 2, ("TIME", "", "", "FROM", "LINE"), hud.TEXT_AT)
         c = hud.netlog(self.NAMES, 2, "waiting", [], 2)
         for p in (a, b, c):
-            self.assertEqual((p.w, len(p.tab_rects)), (610, 6))
+            self.assertEqual((p.w, len(p.tab_rects)), (610, len(self.NAMES)))
             self.assertEqual(p.body[3], 14 * hud.NET_ROWS)
             self.assertIsNotNone(p.image)
         self.assertEqual(a.h, c.h)                    # the panel does not change size with what it shows
@@ -580,7 +684,7 @@ class Panels(unittest.TestCase):
         rows = bv.link_rows("[ttyS7] remote: joystick reports (V0 0x33) every 20 ms")
         p = hud.bus(self.NAMES, 0, "sub", groups, rows, "link log   1 lines   live", 2)
         other = hud.netlog(self.NAMES, 1, "status", [], 2)
-        self.assertEqual((p.w, len(p.tab_rects), p.tab_rects), (610, 6, other.tab_rects))
+        self.assertEqual((p.w, len(p.tab_rects), p.tab_rects), (610, len(self.NAMES), other.tab_rects))
         self.assertEqual(p.body[3], 14 * hud.BUS_ROWS)
         self.assertEqual(p.head[1] + p.head[3], p.body[1])            # the headings sit on the rows, as in the other tabs
         self.assertEqual(other.head[1] + other.head[3], other.body[1])
@@ -604,7 +708,7 @@ class LinkLogs(unittest.TestCase):
         self.assertEqual(bv.link_rows("\x1b[1;97;41m ZERO-FILL \x1b[0m version unknown")[0][3:], ("", "ZERO-FILL  version unknown"))
         self.assertEqual(bv.link_rows("[1;97;41m not a tag")[0][3], "")                # a stray colour code is no source
         self.assertEqual(bv.link_rows("  "), [])
-        self.assertEqual([len(r[4]) for r in bv.link_rows("[imu] " + "x" * 100)], [82, 18])
+        self.assertEqual([len(r[4]) for r in bv.link_rows("[imu] " + "x" * 100, wide=82)], [82, 18])
 
     def test_each_line_is_taken_once_in_order(self):
         link = self.link()

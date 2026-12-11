@@ -147,13 +147,28 @@ def tab_row(p, pad, names, chosen):
 BUS_ROWS = 8      # rows of the firmware bus tab's log, under its values
 
 
-def content(p, y, rows, n, heads, at, cut, note="", pad=12, row=14):
+PANEL_W, PANEL_PAD = 610, 12       # the bus panel: every tab is this wide
+
+
+def chars(at, size=9):
+    """How many characters of the fixed-width font fit a content section's last column when it begins `at` points
+    after the panel's padding. What is put there is wrapped or cut to this, so no row runs past the panel's edge."""
+    if size not in CHAR_W:
+        CHAR_W[size] = width("0" * 100, size, mono=True) / 100
+    return int((PANEL_W - PANEL_PAD - (PANEL_PAD + at)) // CHAR_W[size])
+
+
+CHAR_W = {}
+
+
+def content(p, y, rows, n, heads, at, cut=None, note="", pad=12, row=14):
     """A tab's content section, from y down: a rule, the column headings, then n rows of five columns (time,
     direction, length, protocol or source, text; a tab leaves the ones it has no use for empty). heads names the
     columns, at places the last four (the third ends there, the others start there), cut is how many characters of
-    the last column fit, note is written at the right of the headings. Leaves p.head and p.body (x, y, w, h from the
+    the last column are drawn (as many as fit, if not given), note is written at the right of the headings. Leaves p.head and p.body (x, y, w, h from the
     panel's top left: the headings, and the rows, where a scroll moves through them). Returns where the section ends."""
     x_dir, x_len, x_sum, x_pay = (pad + x for x in at)
+    cut = min(cut or 10 ** 6, chars(at[3]))
     p.line([(pad, y + 4.5), (p.w - pad, y + 4.5)], RULE)
     for label, xx, right in zip(heads, (pad, x_dir, x_len, x_sum, x_pay), (False, False, True, False, False)):
         p.text(xx, y + 9, label, 10, FAINT, bold=True, right=right)
@@ -183,7 +198,7 @@ def bus(names, chosen, sub, groups, rows, note, dots):
     """The firmware bus tab. Its values: groups of (heading, [(topic, rate, what it carries)]). Under them its
     content section, as every tab has one: the link's log, rows of (time, "", "", from, line), BUS_ROWS of them.
     names/chosen: the panel's tabs (see tab_row); note: the log's status."""
-    row, pad, w = 16, 12, 610
+    row, pad, w = 16, PANEL_PAD, PANEL_W
     h = pad + 20 + sum(26 + row * max(1, len(rs)) for _, rs in groups) + content_height(BUS_ROWS) + pad - 4
     p = Panel(w, h, dots)
     with p:
@@ -199,20 +214,24 @@ def bus(names, chosen, sub, groups, rows, note, dots):
                 p.text(pad + 290, y + 1, rate, 10, FAINT, mono=True, right=True)
                 p.text(w - pad, y + 1, what, 10, INK, mono=True, right=True)
                 y += row
-        content(p, y, rows, BUS_ROWS, ("TIME", "", "", "FROM", "LOG"), (66, 66, 66, 150), 82, note)
+        content(p, y, rows, BUS_ROWS, ("TIME", "", "", "FROM", "LOG"), TEXT_AT, None, note)
     return p
 
 
+TEXT_AT = (66, 66, 66, 150)       # the columns of a tab of lines: a time, who wrote it, the line
+PACKET_AT = (78, 132, 142, 188)   # the columns of a tab of packets: time, direction, length, protocol, what it says
+
+
 @kept
-def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=(78, 132, 142, 188), cut=74):
-    """A tab that is all content (monitor, wifi, console, emulator, blackbox): the title row, then one content
-    section of NET_ROWS rows. Same width and title row as bus(). heads, at, cut: see content()."""
-    pad, w = 12, 610
-    p = Panel(w, pad + 20 + content_height(NET_ROWS) + pad - 4, dots)
+def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=PACKET_AT):
+    """A tab that is all content (monitor, wifi, console, emulator, blackbox, log): the title row, then one content
+    section of NET_ROWS rows, with the tab's status (sub) at the right of its headings. Same width and title row as
+    bus(). heads, at: see content()."""
+    pad = PANEL_PAD
+    p = Panel(PANEL_W, pad + 20 + content_height(NET_ROWS) + pad - 4, dots)
     with p:
-        x = tab_row(p, pad, names, chosen)
-        p.text(x, pad, sub, 11, DIM)
-        content(p, pad + 20, rows, NET_ROWS, heads, at, cut)
+        tab_row(p, pad, names, chosen)
+        content(p, pad + 20, rows, NET_ROWS, heads, at, None, sub)
     return p
 
 

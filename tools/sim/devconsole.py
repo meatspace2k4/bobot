@@ -12,8 +12,10 @@ What is kept of Source's console (engine cmd.cpp / cvar.cpp, vgui_controls conso
   a name that is neither a command nor a variable:      Unknown command "name"
   a variable's name alone prints it, with a value sets it:   "name" = "value" ( def. "default" )  /  - help text
   help <name>, find <string>, cvarlist [prefix], echo, clear, toggleconsole, hideconsole, showconsole;
-  Up / Down go through the lines entered; typing lists the names that begin with what is typed (ten at most) under
-    the line, Tab / Shift+Tab or Down / Up go through that list, Enter runs, Esc puts the console away.
+  Up / Down go through the lines entered;
+  while a line is typed a list drops down under it with what it could become: the commands and variables that
+    begin with the word typed, and after a command's name the arguments it takes (a variable: its value). Tab /
+    Shift+Tab or Down / Up move through the list, a click picks from it, Enter runs, Esc puts the console away.
 
 Shell is the console's commands and has no window (it is what the tests exercise); Window is the AppKit panel."""
 import hud
@@ -55,19 +57,22 @@ def tokenize(text):
 
 class Shell:
     """Commands and variables by name, the lines entered, and what they print.
-    command(name, help, run): run(args) -> text, a list of lines, or None. variable(name, default, help, changed):
+    command(name, help, run, args): run(args) -> text, a list of lines, or None; args() -> the words its first
+    argument can be, for the list that drops down while it is typed. variable(name, default, help, changed):
     kept as a string; changed(value) may return text to print, or raise ValueError(message) to refuse the value."""
 
     def __init__(self, out):
         self.out = out                      # out(text, rgb): a line for the output
-        self.commands, self.variables, self.history = {}, {}, []
-        self.command("help", "Find help about a convar/concommand.", self.help)
+        self.commands, self.variables, self.history, self.arguments = {}, {}, [], {}
+        self.command("help", "Find help about a convar/concommand.", self.help, self.names)
         self.command("find", "Find concommands with the specified string in their name/help text.", self.find)
         self.command("cvarlist", "Show the list of convars/concommands.", self.cvarlist)
         self.command("echo", "Echo text to console.", lambda a: " ".join(a))
 
-    def command(self, name, text, run):
+    def command(self, name, text, run, args=None):
         self.commands[name] = (text, run)
+        if args:
+            self.arguments[name] = args
 
     def variable(self, name, default, text, changed=None):
         self.variables[name] = {"value": str(default), "default": str(default), "help": text, "changed": changed}
@@ -108,11 +113,26 @@ class Shell:
         return out + ["--------------", f"{len(rows):3d} " + ("convars/concommands for [" + pre + "]" if pre else "total convars/concommands")]
 
     def complete(self, typed):
-        """The names to list under the line: those that begin with what is typed (its first word), SHOWN at most."""
-        word = typed.lstrip()
-        if not word or " " in word:
+        """What the line typed so far could become, SHOWN at most, each a whole line: while its first word is typed,
+        the names that begin with it; after a command's name, that command with each first argument that begins
+        with what follows; after a variable's name, the variable with its value. Nothing once a second argument has
+        begun, or after a ';'."""
+        slash = "/" if typed.lstrip().startswith("/") and not typed.lstrip().startswith("//") else ""
+        word = typed.lstrip()[len(slash):]
+        if not word or ";" in word:
             return []
-        return [n for n in self.names() if n.lower().startswith(word.lower())][:SHOWN]
+        low = word.lower()
+        if " " not in word:
+            return [slash + n for n in self.names() if n.lower().startswith(low)][:SHOWN]
+        name, _, rest = word.partition(" ")
+        rest = rest.lstrip()
+        if " " in rest:
+            return []
+        if name in self.variables:
+            value = self.variables[name]["value"]
+            return [f"{slash}{name} {value}"] if value.startswith(rest) and value != rest else []
+        options = self.arguments[name]() if name in self.arguments else []
+        return [f"{slash}{name} {o}" for o in options if o.lower().startswith(rest.lower()) and o != rest][:SHOWN]
 
     def enter(self, line):
         """A line from the user: echoed, remembered, run."""
@@ -180,6 +200,7 @@ class Window:
     any thread. typing(on) is told when the panel takes or gives up the keyboard, so the viewer stops reading the
     keys as driving while a line is typed."""
     PART, PAD, LINE_H, SLIDE = 0.45, 12, 22, 0.14       # of the viewer's height; points; points; seconds to slide
+    ROW_H = 16                                          # a row of the list that drops down
 
     def __init__(self, typing=lambda on: None):
         self.typing = typing
@@ -236,7 +257,7 @@ class Window:
         if self.parent is None:
             return False
         self.font = hud.font(11, mono=True)
-        global _Panel, _Box, _Keys
+        global _Panel, _Box, _Keys, _List
         try:
             _Panel
         except NameError:
@@ -255,9 +276,34 @@ class Window:
                     AppKit.NSBezierPath.strokeLineFromPoint_toPoint_((c.PAD, y), (b.size.width - c.PAD, y))
                     hud.string("]", 11, hud.DIM, mono=True).drawAtPoint_((c.PAD, c.PAD + 7))
 
+            class _List(AppKit.NSView):                      # the list that drops down under the line
+                def isFlipped(self):
+                    return True
+
+                def acceptsFirstMouse_(self, e):
+                    return True
+
+                def drawRect_(self, rect):
+                    c, b = self.console, self.bounds()
+                    hud.colour(hud.PANEL, 0.94).setFill()
+                    AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(b, 6, 6).fill()
+                    for i, line in enumerate(c.picks):
+                        y = 4 + i * c.ROW_H
+                        if i == c.pick:
+                            hud.colour((36, 58, 96)).setFill()           # the HUD's mark for the chosen one
+                            AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                                ((3, y), (b.size.width - 6, c.ROW_H)), 4, 4).fill()
+                        hud.string(line, 11, hud.INK if i == c.pick else hud.DIM, mono=True).drawAtPoint_((8, y + 1))
+
+                def mouseDown_(self, e):
+                    c = self.console
+                    i = int((self.convertPoint_fromView_(e.locationInWindow(), None).y - 4) // c.ROW_H)
+                    if 0 <= i < len(c.picks):
+                        c.choose(i)
+
             class _Keys(AppKit.NSObject):                    # the line's keys, and the panel's hold on the keyboard
                 def control_textView_doCommandBySelector_(self, control, view, sel):
-                    c, name = self.console, str(sel)
+                    c, name = self.console, sel.decode() if isinstance(sel, bytes) else str(sel)
                     if name == "insertNewline:":
                         c.submit()
                     elif name == "cancelOperation:":
@@ -324,13 +370,13 @@ class Window:
         self.list = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             ((0, 0), (10, 10)), AppKit.NSWindowStyleMaskBorderless, AppKit.NSBackingStoreBuffered, False)
         self.list.setReleasedWhenClosed_(False)
-        self.list.setIgnoresMouseEvents_(True)
         self.list.setOpaque_(False)
         self.list.setHasShadow_(False)
-        self.list.setBackgroundColor_(hud.colour(hud.PANEL, 0.9))
-        self.list_text = AppKit.NSTextField.labelWithString_("")
-        self.list_text.setFont_(self.font)
-        self.list.contentView().addSubview_(self.list_text)
+        self.list.setBackgroundColor_(AppKit.NSColor.clearColor())
+        self.list_view = _List.alloc().initWithFrame_(((0, 0), (10, 10)))
+        self.list_view.console = self
+        self.list_view.setAutoresizingMask_(AppKit.NSViewWidthSizable | AppKit.NSViewHeightSizable)
+        self.list.setContentView_(self.list_view)
         self.flush()
         return True
 
@@ -401,18 +447,31 @@ class Window:
         self.relist()
 
     def step(self, by, history):
-        """Tab / Shift+Tab (and Down / Up while names are listed) go through the listed names; Up / Down otherwise
-        go through the lines entered before."""
+        """Tab / Shift+Tab (and Down / Up while the list is down) move through the list; Up / Down otherwise go
+        through the lines entered before."""
         if self.picks:
-            self.pick = (self.pick + by) % len(self.picks) if self.pick >= 0 or by > 0 else len(self.picks) - 1
-            self.put(self.picks[self.pick] + " ")
-            self.relist()
+            # one line in the list: take it, and the list is made again for what follows (a command's arguments);
+            # several: move the mark through them
+            self.choose((self.pick + by) % len(self.picks) if self.pick >= 0 or by > 0 else len(self.picks) - 1,
+                        keep=len(self.picks) > 1)
         elif history and self.shell.history:
             h = self.shell.history
             self.at = max(0, (len(h) if self.at is None else self.at) + by)
             self.put(h[self.at] if self.at < len(h) else "")
             if self.at >= len(h):
                 self.at = None
+
+    def choose(self, i, keep=False):
+        """Put the list's i-th line on the line. keep: the list stays down with it marked (stepping through with
+        Tab); otherwise (a click) the list is made again for the line as it now is."""
+        self.pick = i
+        line = self.picks[i]
+        self.put(line + ("" if " " in line.strip() else " "))        # a bare name: ready for its argument
+        if keep:
+            self.relist()
+        else:
+            self.changed()
+            self.win.makeFirstResponder_(self.entry)
 
     def put(self, s):
         self.entry.setStringValue_(s)
@@ -421,20 +480,13 @@ class Window:
             editor.setSelectedRange_((len(s), 0))
 
     def relist(self):
-        import AppKit
         if not self.picks or self.win is None or not self.up:
             return self.unlist(keep=True)
-        text = AppKit.NSMutableAttributedString.alloc().init()
-        for i, n in enumerate(self.picks):
-            text.appendAttributedString_(AppKit.NSAttributedString.alloc().initWithString_attributes_(
-                n + ("\n" if i < len(self.picks) - 1 else ""),
-                {AppKit.NSFontAttributeName: self.font, AppKit.NSForegroundColorAttributeName: hud.colour(hud.INK if i == self.pick else hud.DIM)}))
-        self.list_text.setAttributedStringValue_(text)
-        size = text.size()
-        w, h = max(180, size.width + 16), size.height + 10
-        self.list_text.setFrame_(((8, 5), (w - 16, size.height)))
+        w = max(200, max(hud.width(line, 11, mono=True) for line in self.picks) + 20)
+        h = len(self.picks) * self.ROW_H + 8
         f = self.frame(True)
         self.list.setFrame_display_(((f.origin.x + self.PAD + 14, f.origin.y - h - 2), (w, h)), True)
+        self.list_view.setNeedsDisplay_(True)
         if self.list.parentWindow() is None:
             self.win.addChildWindow_ordered_(self.list, 1)
 

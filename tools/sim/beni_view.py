@@ -468,7 +468,7 @@ def text_lines(data):
     return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def emulator_rows(line, wide=82):
+def emulator_rows(line, wide=None):
     """One line of the emulator's own output (x5emu run/qemu.out) -> rows (time read, "", "", kind, text) for the
     emulator tab. kind: stall for its timing reports (an interrupt taken late, a slow callback, a blocked hypervisor
     call, the lock held long), model for what a device model says it does not model, else qemu."""
@@ -478,12 +478,17 @@ def emulator_rows(line, wide=82):
     kind = ("stall" if re.match(r"^(dma |slow |hv_gic|bql |vcpu )", text) else
             "model" if re.search(r"ZERO-FILL|unmodelled|not modelled|never written", text) else "qemu")
     text = text.strip()
-    parts = wrap(text, wide)
+    parts = wrap(text, wide or text_wide())
     rows = [(time.strftime("%H:%M:%S") if i == 0 else "", "", "", kind if i == 0 else "", part) for i, part in enumerate(parts)]
     return rows[:1] + [More(r) for r in rows[1:]]
 
 
-def console_rows(line, wide=82):
+def text_wide():
+    """Characters of a line that fit the text tabs' last column: lines are wrapped to it."""
+    return hud.chars(hud.TEXT_AT[3])
+
+
+def console_rows(line, wide=None):
     """One line of the board's serial console -> rows (time, "", "", from, text) for the console tab. The time is
     the kernel's, in seconds since boot. A line from one of the robot's own programs (its log line has a level and a
     module) is shown as from that program, the rest as from the kernel. A long line continues on further rows."""
@@ -499,12 +504,12 @@ def console_rows(line, wide=82):
             level, who, text = p.group(1), p.group(2).split("::")[0], p.group(3)
             if level != "INFO":
                 text = f"{level} {text}"
-    parts = wrap(text, wide)
+    parts = wrap(text, wide or text_wide())
     rows = [(t if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
     return rows[:1] + [More(r) for r in rows[1:]]
 
 
-def link_rows(line, wide=82):
+def link_rows(line, wide=None):
     """One line of a link's log (the sim's board link, or the firmware in the VM) -> rows (time read, "", "", from,
     text) for the firmware bus tab's content. from: the line's leading [tag] (a serial line, a device), if it has one."""
     text = clean(line).strip()
@@ -514,7 +519,7 @@ def link_rows(line, wide=82):
     m = re.match(r"^\[([\w.:-]{1,12})\]\s*(.*)$", text)
     if m:
         who, text = m.groups()
-    parts = wrap(text, wide)
+    parts = wrap(text, wide or text_wide())
     rows = [(time.strftime("%H:%M:%S") if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
     return rows[:1] + [More(r) for r in rows[1:]]
 
@@ -562,7 +567,8 @@ def robot_commands(console, board_robot):
 
     sh.command("jump", "Remote: jump in place (the jump code 1; md_sys acts on it once).",
                lambda a: send("remote: jump (jump code 1 for 0.2 s)", "press", 1, 0.2))
-    sh.command("flip", "Remote: flip <front|back|left|right> (the jump codes 2 to 5).", flip)
+    sh.command("flip", "Remote: flip <front|back|left|right> (the jump codes 2 to 5).", flip,
+               lambda: ["front", "back", "left", "right"])
     sh.command("lock", "Remote: lock key, long press (held 1.2 s): stand/enable, or stow.",
                lambda a: send("remote: lock held 1.2 s (long press)", "press", K.K_LOCK, 1.2))
     sh.command("lock_tap", "Remote: lock key, short press (0.2 s): pause / emergency stop, or resume.",
@@ -571,12 +577,24 @@ def robot_commands(console, board_robot):
     sh.command("game", "Remote: game key, held [milliseconds] (100 if not given).", key(K.K_GAME, "game"))
     sh.command("midk", "Remote: the stick's centre button (md_sys: jump in place).",
                lambda a: send("remote: stick centre button pressed", "press", K.K_MIDK, 0.1))
+    def battery(args):
+        try:
+            ms = float(args[0]) if args else 100.
+        except ValueError:
+            ms = -1.
+        if len(args) > 1 or not 0 < ms <= 20000:
+            return "Usage:  battery [milliseconds held, 100 if not given]"
+        said = f"battery button held {ms:.0f} ms (the PMU reports a click, or a long press at about 1.7 s and 4.7 s)"
+        return said if K.battery_button(ms / 1000.) else "no board link in this scene: there is no PMU to press it on"
+
+    sh.command("battery", "Robot: the battery button, held [milliseconds] (100: a click; 2500: the hold that approves "
+               "a Bluetooth pairing; 5000+: the reconnect hold).", battery)
     sh.command("move", "Remote: hold the sticks: move <forward> <turn> [seconds], percent, 1 s if not given.", move)
     sh.command("stop", "Remote: let the sticks go (ends a move).", lambda a: send("remote: sticks released", "stop"))
     sh.variable("speed", 0, "Remote: the speed gear, 0 to 3.", speed)
 
 
-TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6}
+TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5, "faults": 6, "log": 7}
 
 
 def viewer_commands(console, v):
@@ -640,13 +658,13 @@ def viewer_commands(console, v):
     def tail(args):
         net = rows_of(args[0]) if args else None
         if net is None or len(args) > 2 or (len(args) == 2 and not args[1].isdigit()):
-            return "Usage:  tail <bus|monitor|wifi|console|emulator> [lines]"
+            return "Usage:  tail <" + "|".join(t for t in TABS if t != "blackbox") + "> [lines]"
         return show(net.last(int(args[1]) if len(args) == 2 else 20))
 
     def grep(args):
         net = rows_of(args[0]) if args else None
         if net is None or len(args) != 2:
-            return "Usage:  grep <bus|monitor|wifi|console|emulator> <text>"
+            return "Usage:  grep <" + "|".join(t for t in TABS if t != "blackbox") + "> <text>"
         return show(net.last(50, has=args[1]))
 
     def status(args):
@@ -669,14 +687,18 @@ def viewer_commands(console, v):
 
     sh.command("reset", "Viewer: the scene from its start (F5).", lambda a: v["key"](KEY_F5) or "reset")
     sh.command("scene", "Viewer: list the collection's scenes, or go to one: scene [next|prev|<number>|<name>].",
-               pick("scene", lambda: [x.name for x in v["cols"][st["col"]][1]], lambda: st["cur"], set_scene))
+               pick("scene", lambda: [x.name for x in v["cols"][st["col"]][1]], lambda: st["cur"], set_scene),
+               lambda: ["next", "prev"] + [x.name for x in v["cols"][st["col"]][1]])
     sh.command("collection", "Viewer: list the collections, or go to one: collection [next|prev|<number>|<name>].",
-               pick("collection", lambda: [n for n, _ in v["cols"]], lambda: st["col"], set_collection))
-    sh.command("camera", "Viewer: the next camera (F10), or one by name: camera [body|head|headcam|fixed|free].", camera)
+               pick("collection", lambda: [n for n, _ in v["cols"]], lambda: st["col"], set_collection),
+               lambda: ["next", "prev"] + [n for n, _ in v["cols"]])
+    sh.command("camera", "Viewer: the next camera (F10), or one by name: camera [body|head|headcam|fixed|free].", camera,
+               lambda: ["body", "head", "headcam", "fixed", "free"])
     sh.command("knock", "Viewer: knock the robot over (Cmd+K K).", lambda a: st.__setitem__("knock", True) or "knock")
-    sh.command("tab", "Viewer: list the bus panel's tabs, or show one: tab [name].", tab)
-    sh.command("tail", "Print the newest lines of a tab's log: tail <tab> [lines].", tail)
-    sh.command("grep", "Print the newest 50 lines of a tab's log that contain a text: grep <tab> <text>.", grep)
+    logs = lambda: [t for t in TABS if t != "blackbox"]
+    sh.command("tab", "Viewer: list the bus panel's tabs, or show one: tab [name].", tab, lambda: list(TABS))
+    sh.command("tail", "Print the newest lines of a tab's log: tail <tab> [lines].", tail, logs)
+    sh.command("grep", "Print the newest 50 lines of a tab's log that contain a text: grep <tab> <text>.", grep, logs)
     sh.command("status", "The scene showing, its status, and its link's values.", status)
     for name, text in (("mute", "The board's speaker is not played."), ("cam_keep", "Persist Camera: the view is kept across launches."),
                        ("stand", "Stand (F11): the remote's lock long press is sent when the board is ready.")):
@@ -735,6 +757,127 @@ class TextLog(PacketLog):
         self.add([r for ln in lines for r in self.ROWS(ln)])
 
 
+SYSLOG = re.compile(r"^\d\d-\d\d (\d\d:\d\d:\d\d\.\d+) ([A-Z])/(\S*?)\s*\(\s*\d+\):\s?(.*)$")
+SYSLOG_STAMP = re.compile(r"^\[X5\] \[\d{4}-\d\d-\d\d [\d:.]+\] \[\d+\] ")
+SYSLOG_FILE = re.compile(r"^\|\s*([\w.+-]+):\s*(\d+)\]\s*")
+
+
+def syslog_rows(line, wide=None):
+    """One line of the robot's program log (md_log_manager's logcat file) -> rows (time, level, "", tag, text).
+    'MM-DD HH:MM:SS.mmm L/TAG (pid): rest'. From `rest` the parts that only repeat the label are taken off, each
+    only where it has exactly its form: a second 'L/TAG ', the '[X5] [date time] [microseconds] ' stamp (the row
+    has the time), and '|file.cc: 417]' is written 'file.cc:417'. A line of another form is kept whole, unlabelled."""
+    line = clean(line)
+    if not line.strip():
+        return []
+    m = SYSLOG.match(line)
+    if not m:
+        t, level, tag, text = "", "", "", line.strip()
+    else:
+        t, level, tag, text = m.groups()
+        if tag and text.startswith(f"{level}/{tag} "):
+            text = text[len(level) + len(tag) + 2:]
+        text = SYSLOG_STAMP.sub("", text, 1)
+        f = SYSLOG_FILE.match(text)
+        if f:
+            text = f"{f.group(1)}:{f.group(2)} {text[f.end():]}"
+    parts = wrap(text, wide or hud.chars(SysLog.AT[3]))
+    rows = [(t if i == 0 else "", level if i == 0 else "", "", tag if i == 0 else "", part) for i, part in enumerate(parts)]
+    return rows[:1] + [More(r) for r in rows[1:]]
+
+
+ALL = object()        # the "all tags" row of the log tab's list
+
+
+class SysLog(TextLog):
+    """The log tab: the robot's own programs' log (md_sys, md_control, md_function_v2 ... write to md_log_manager's
+    file on the board, not to the serial console), followed read-only from x5emu's run/syslog.log.
+
+    It runs at a hundred lines a second and more, much of it one tag repeating, so the tags can be picked:
+      a click on the TAG heading lists the tags with how many lines each has had; a click on one hides it, or shows
+        it again ("all tags" shows every one);
+      a click on a row's tag shows only that tag (again: every tag not hidden).
+    Hidden lines are kept and counted, not dropped: the status says how many tags are hidden."""
+    SOURCE, WAITING = "syslog", "waiting for x5emu's run/syslog.log (the robot's program log)"
+    FILE, ROWS = "syslog.log", staticmethod(syslog_rows)
+    CAP = 20000                        # more than the other tabs: at this rate 4,000 lines are half a minute
+    AT = (74, 88, 90, 176)             # time, level, (nothing), tag, text
+    TAG_X = hud.PANEL_PAD + 176        # the text begins here: left of it a click is on the tag
+
+    def __init__(self, run=None):
+        super().__init__(run)
+        self.counts, self.hidden, self.one = collections.Counter(), set(), None      # lines per tag; tags hidden; the tag shown alone
+        self.listing, self.top, self.on_rows = False, 0, []
+
+    def add(self, got):
+        for r in got:
+            if not isinstance(r, More):
+                self.counts[r[3]] += 1
+        super().add(got)
+
+    def keeps(self, label):
+        return label[3] == self.one if self.one is not None else label[3] not in self.hidden
+
+    def tags(self):
+        return sorted(self.counts, key=lambda t: (-self.counts[t], t))
+
+    following = property(lambda self: self.listing or self.back == 0)
+
+    def click_head(self, x):
+        """A click on the column headings: on TAG (or left of it), the list of tags goes up, or away again."""
+        with self.lock:
+            if x < self.TAG_X:
+                self.listing, self.top = not self.listing, 0
+
+    def click(self, row, x):
+        """In the list of tags: hide that tag, or show it again. On a line: on its tag, that tag alone (again: all)."""
+        with self.lock:
+            if not 0 <= row < len(self.on_rows) or self.on_rows[row] is None:
+                return
+            tag = self.on_rows[row]
+            if self.listing:
+                if tag is ALL:
+                    self.hidden, self.one = set(), None
+                else:
+                    self.one = None
+                    self.hidden ^= {tag}
+            elif x < self.TAG_X:
+                self.one = None if self.one is not None else tag
+                self.back = 0
+
+    def scroll(self, rows):
+        with self.lock:
+            if self.listing:
+                self.top = max(0, min(len(self.counts), self.top - rows))
+            else:
+                self.back = max(0, self.back + rows)       # view() holds it inside what is shown
+
+    def view(self, n):
+        with self.lock:
+            if self.listing:
+                listed = [(ALL, sum(self.counts.values()), "all tags")] + [(t, self.counts[t], t or "(no tag)") for t in self.tags()]
+                self.top = max(0, min(self.top, max(0, len(listed) - n)))
+                part = listed[self.top:self.top + n]
+                self.on_rows = [t for t, _, _ in part]
+                rows = [(str(c), "", "", name, "" if t is ALL else "hidden: click to show" if t in self.hidden else
+                         "shown alone" if t == self.one else "shown: click to hide") for t, c, name in part]
+                return rows, f"{len(self.counts)} tags   {len(self.hidden)} hidden   click TAG to go back"
+            if not self.rows:
+                return [], self.WAITING
+            shown = [x for x in self.rows if self.keeps(x[1])]
+            total = len(shown)
+            self.back = max(0, min(self.back, max(0, total - n)))
+            end = total - self.back
+            rows, last, self.on_rows = [], None, []
+            for group, label, rest in shown[max(0, end - n):end]:
+                rows.append((label if group != last else ("",) * self.LABEL) + rest)
+                self.on_rows.append(label[3])
+                last = group
+            what = f"only {self.one or '(no tag)'}" if self.one is not None else f"{len(self.hidden)} tags hidden" if self.hidden else "all tags"
+            where = "live" if not self.back else f"{end} of {total}"
+            return rows, f"syslog   {self.seen} lines   {what}   {where}"
+
+
 class ConsoleLog(TextLog):
     """The console tab: the board's serial console (uart0: the kernel's and the robot's programs' log)."""
     SOURCE, WAITING = "uart0", "waiting for x5emu's run/uart0.log (the board's serial console)"
@@ -779,7 +922,7 @@ class FaultLog(TextLog):
         self.active = {}                         # key -> severity, in the order raised
         self.ROWS = self.rows_of
 
-    def rows_of(self, line, wide=82):
+    def rows_of(self, line, wide=None):
         e = fault_event(line)
         if e is None:
             return []
@@ -788,7 +931,7 @@ class FaultLog(TextLog):
             self.active[key] = sev
         else:
             self.active.pop(key, None)
-        parts = wrap(f"{key}  {desc}", wide)
+        parts = wrap(f"{key}  {desc}", wide or text_wide())
         rows = [(t if i == 0 else "", "", "", (sev if raised else "clear") if i == 0 else "", part) for i, part in enumerate(parts)]
         return rows[:1] + [More(r) for r in rows[1:]]
 
@@ -911,7 +1054,8 @@ class BlackboxLog:
     Only each line's time, topic and place in the file are kept; a line is decoded when it is shown."""
     SOURCE, WAITING = "blackbox", "waiting for x5emu's run/blackbox/sortie_NNNN.ndjson (a decoded blackbox recording)"
     HEAD = re.compile(rb'^\{"t":\s*([-0-9.eE+]+),\s*"topic":\s*"([^"]*)"')
-    WIDE, TOPIC_X = 56, 290         # characters of the message column; where it begins in the panel (points)
+    TOPIC_X = 290                   # where the message column begins in the panel (points)
+    WIDE = property(lambda self: hud.chars(self.TOPIC_X - hud.PANEL_PAD))     # characters of it that fit
 
     def __init__(self, run=None):
         self.dir = os.path.join(run or run_dir(), "blackbox")
@@ -1146,7 +1290,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults, 7 log (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -1226,7 +1370,7 @@ class Overlay:
                 self.nets.pop(0, None)
             elif getattr(self.nets.get(0), "link", None) is not link:       # this scene's link: its log is tab 0's content
                 self.nets[0] = LinkLog(link)
-            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults"]
+            names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "log"]
             names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
             if self.bus_tab == 0 or self.bus_tab not in self.nets:        # the firmware bus: its values, then its log
                 rows, status = [], ""
@@ -1239,16 +1383,20 @@ class Overlay:
             else:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
                 net = self.nets[self.bus_tab]
-                if self.bus_tab == 5:        # blackbox: a time, the topic, the message; its rows take clicks
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("COUNT" if net.listing else "TIME", "", "", "TOPIC  (click here: " + ("back" if net.listing else "list") + ")",
-                                         "SCHEMA" if net.listing else "MESSAGE  (click one: open)"), (66, 66, 66, net.TOPIC_X - 12), net.WIDE)
-                    regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
-                    regions.append(("bus", panel.head, "point", lambda x, y, net=net: self.clicked(net, x, None)))
-                elif self.bus_tab >= 3:      # console, emulator: a time, who or what kind, the line
+                if self.bus_tab == 5:        # blackbox: a time, the topic, the message
+                    heads = ("COUNT" if net.listing else "TIME", "", "", "TOPIC \u25be", "SCHEMA" if net.listing else "MESSAGE")
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD))
+                elif self.bus_tab == 7:      # log: a time, the level, the tag, the line
+                    heads = ("COUNT" if net.listing else "TIME", "", "", "TAG \u25be", "" if net.listing else "LINE")
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, net.AT)
+                elif self.bus_tab >= 3:      # console, emulator, faults: a time, who or what kind, the line
                     heads = ("TIME", "", "", {3: "FROM", 6: "SEV"}.get(self.bus_tab, "KIND"), "FAULT" if self.bus_tab == 6 else "LINE")
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, hud.TEXT_AT)
                 else:
                     panel = hud.netlog(names, self.bus_tab, status, rows, k)
+                if hasattr(net, "click"):    # a tab whose rows and headings take clicks (\u25be marks the heading that does)
+                    regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
+                    regions.append(("bus", panel.head, "point", lambda x, y, net=net: self.clicked(net, x, None)))
                 regions.append(("bus", panel.body, "scroll", self.scroll))
             items["bus"] = (panel, lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
             regions += [("bus", r, "click", lambda i=i: self.pick(i)) for i, r in enumerate(panel.tab_rects)]
@@ -1448,7 +1596,7 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5, 6) else 0)
+              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5, 6, 7) else 0)
 
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
@@ -1527,7 +1675,7 @@ def run(a, ui):
         show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
-        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog(), 6: FaultLog()}
+        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog(), 6: FaultLog(), 7: SysLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]

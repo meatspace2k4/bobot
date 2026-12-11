@@ -97,14 +97,29 @@ class ShellTest(unittest.TestCase):
             self.sh.enter(line)
         self.assertEqual(self.sh.history, ["jump", "speed 1", "jump"])
 
-    def test_names_listed_while_typing(self):
+    def test_the_list_while_a_name_is_typed(self):
         for i in range(12):
             self.sh.command(f"zz{i:02d}", "", lambda a: None)
         self.assertEqual(self.sh.complete("sp"), ["speed"])
         self.assertEqual(self.sh.complete("J"), ["jump"])
+        self.assertEqual(self.sh.complete("/ju"), ["/jump"])                # with the slash it was typed with
         self.assertEqual(len(self.sh.complete("zz")), dc.SHOWN)             # ten at most
-        self.assertEqual(self.sh.complete("speed 2"), [])                   # past the name: nothing to list
         self.assertEqual(self.sh.complete(""), [])
+        self.assertEqual(self.sh.complete("// ju"), [])                     # a comment
+
+    def test_the_list_after_a_name_is_its_arguments(self):
+        self.sh.command("flip", "", lambda a: None, lambda: ["front", "back", "left", "right"])
+        self.assertEqual(self.sh.complete("flip "), ["flip front", "flip back", "flip left", "flip right"])
+        self.assertEqual(self.sh.complete("flip b"), ["flip back"])
+        self.assertEqual(self.sh.complete("/flip l"), ["/flip left"])
+        self.assertEqual(self.sh.complete("flip back"), [])                 # already whole
+        self.assertEqual(self.sh.complete("flip back "), [])                # past the first argument
+        self.assertEqual(self.sh.complete("jump "), [])                     # a command that takes none
+        self.assertEqual(self.sh.complete("speed "), ["speed 0"])           # a variable: its value
+        self.sh.enter("speed 2")
+        self.assertEqual(self.sh.complete("speed "), ["speed 2"])
+        self.assertEqual(self.sh.complete("help sp"), ["help speed"])       # help takes a name
+        self.assertEqual(self.sh.complete("jump; fl"), [])                  # only the first command of a line
 
     def test_a_command_that_fails_does_not_take_the_console_down(self):
         self.sh.command("boom", "", lambda a: 1 / 0)
@@ -232,6 +247,14 @@ class ViewerCommands(unittest.TestCase):
         self.assertEqual(self.said("grep console nothing-like-this"), ["(nothing)"])
         for bad in ("tail", "tail wifi", "tail blackbox", "tail console x", "grep console"):     # no such log here, or not a log
             self.assertTrue(self.said(bad)[0].startswith("Usage:"), bad)
+
+    def test_their_arguments_drop_down(self):
+        self.assertEqual(self.sh.complete("scene "), ["scene next", "scene prev", "scene vm", "scene board"])
+        self.assertEqual(self.sh.complete("camera h"), ["camera head", "camera headcam"])
+        self.assertEqual(self.sh.complete("tail c"), ["tail console"])
+        self.assertNotIn("tail blackbox", self.sh.complete("tail b"))        # not a log of lines
+        self.assertEqual(self.sh.complete("tab l"), ["tab log"])
+        self.assertEqual(self.sh.complete("mute "), ["mute 0"])
 
     def test_status(self):
         self.assertEqual(self.said("status"), ["scene: board", "BOARD  md_control driving"])
