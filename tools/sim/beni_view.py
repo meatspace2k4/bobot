@@ -380,6 +380,15 @@ class PacketLog:
 
     following = property(lambda self: self.back == 0, doc="Whether the view is at the newest row and follows new ones.")
 
+    def last(self, n, has=None):
+        """The newest n rows, whole (each with its group's label), oldest first; with `has`, the newest n whose text
+        or source contains it (any case)."""
+        with self.lock:
+            rows = [label + rest for _, label, rest in self.rows]
+        if has is not None:
+            rows = [r for r in rows if has.lower() in " ".join(r).lower()]
+        return rows[-n:] if n > 0 else []
+
     def scroll(self, rows):
         """Move the view: positive towards older rows. At the newest it follows new ones again."""
         with self.lock:
@@ -565,6 +574,113 @@ def robot_commands(console, board_robot):
     sh.command("move", "Remote: hold the sticks: move <forward> <turn> [seconds], percent, 1 s if not given.", move)
     sh.command("stop", "Remote: let the sticks go (ends a move).", lambda a: send("remote: sticks released", "stop"))
     sh.variable("speed", 0, "Remote: the speed gear, 0 to 3.", speed)
+
+
+TABS = {"bus": 0, "monitor": 1, "wifi": 2, "console": 3, "emulator": 4, "blackbox": 5}
+
+
+def viewer_commands(console, v):
+    """The console's commands for the viewer and for looking into the running system: what the keys and the Beni
+    menu do, by name, and the tabs' logs printed and searched from the console. v gives the viewer's parts:
+    st (its state), toggle(name), key(code), cols (the collections and their scenes), overlay (or None), source()
+    (the scene showing). Commands run on the main thread; what belongs to the sim loop is left for it in st."""
+    sh, st = console.shell, v["st"]
+
+    def pick(kind, names, cur, set_to):
+        def run(args):
+            if not args:
+                return [f"{'*' if i == cur() else ' '} {i} {n}" for i, n in enumerate(names())]
+            a, ns = args[0], names()
+            i = (cur() + 1) % len(ns) if a == "next" else (cur() - 1) % len(ns) if a == "prev" else \
+                int(a) if a.isdigit() and int(a) < len(ns) else next((i for i, n in enumerate(ns) if n.lower() == a.lower()), None)
+            if i is None:
+                return f"Usage:  {kind} [next|prev|<number>|<name>]"
+            set_to(i)
+            st["pending"] = True
+            return f"{kind}: {ns[i]}"
+        return run
+
+    def set_scene(i):
+        st["cur"] = i
+
+    def set_collection(i):
+        st["col"], st["cur"] = i, 0
+
+    def camera(args):
+        modes = {"body": "body", "head": "head", "headcam": "head camera", "fixed": "fixed", "free": "free"}
+        if not args:
+            st["toggle_head"] = True
+            return "camera: next"
+        if args[0] not in modes:
+            return "Usage:  camera [body|head|headcam|fixed|free]"
+        st["cam_set"] = modes[args[0]]
+        return f"camera: {modes[args[0]]}"
+
+    def tab(args):
+        o = v["overlay"]
+        if o is None:
+            return "this view has no bus panel"
+        if not args:
+            return [f"{'*' if i == o.bus_tab else ' '} {n}" for n, i in TABS.items()]
+        if args[0] not in TABS:
+            return "Usage:  tab [" + "|".join(TABS) + "]"
+        o.bus_tab, o.next_ui = TABS[args[0]], 0.
+        if o.chose:
+            o.chose(o.bus_tab)
+        return f"tab: {args[0]}"
+
+    def rows_of(name):
+        o = v["overlay"]
+        net = o.nets.get(TABS.get(name)) if o is not None else None
+        return net if hasattr(net, "last") else None
+
+    def show(rows):
+        return [" ".join(x for x in (f"{r[0]:<13}", f"{r[1]:<2}" if r[1] else "", f"{r[2]:>5}" if r[2] else "", f"{r[3]:<8}", r[4]) if x) for r in rows] or ["(nothing)"]
+
+    def tail(args):
+        net = rows_of(args[0]) if args else None
+        if net is None or len(args) > 2 or (len(args) == 2 and not args[1].isdigit()):
+            return "Usage:  tail <bus|monitor|wifi|console|emulator> [lines]"
+        return show(net.last(int(args[1]) if len(args) == 2 else 20))
+
+    def grep(args):
+        net = rows_of(args[0]) if args else None
+        if net is None or len(args) != 2:
+            return "Usage:  grep <bus|monitor|wifi|console|emulator> <text>"
+        return show(net.last(50, has=args[1]))
+
+    def status(args):
+        src = v["source"]()
+        out = [f"scene: {src.name}", src.status()]
+        if hasattr(src, "bus"):
+            progs, groups = src.bus()
+            out.append(progs)
+            for head, rows in groups:
+                out += [head] + [f"  {a:<28} {b:>10}  {c}" for a, b, c in rows]
+        return out
+
+    def switch(name):
+        def changed(value):
+            if value not in ("0", "1"):
+                raise ValueError(f'"{name}" is 0 or 1')
+            if bool(st[name]) != (value == "1"):
+                v["toggle"](name)
+        return changed
+
+    sh.command("reset", "Viewer: the scene from its start (F5).", lambda a: v["key"](KEY_F5) or "reset")
+    sh.command("scene", "Viewer: list the collection's scenes, or go to one: scene [next|prev|<number>|<name>].",
+               pick("scene", lambda: [x.name for x in v["cols"][st["col"]][1]], lambda: st["cur"], set_scene))
+    sh.command("collection", "Viewer: list the collections, or go to one: collection [next|prev|<number>|<name>].",
+               pick("collection", lambda: [n for n, _ in v["cols"]], lambda: st["col"], set_collection))
+    sh.command("camera", "Viewer: the next camera (F10), or one by name: camera [body|head|headcam|fixed|free].", camera)
+    sh.command("knock", "Viewer: knock the robot over (Cmd+K K).", lambda a: st.__setitem__("knock", True) or "knock")
+    sh.command("tab", "Viewer: list the bus panel's tabs, or show one: tab [name].", tab)
+    sh.command("tail", "Print the newest lines of a tab's log: tail <tab> [lines].", tail)
+    sh.command("grep", "Print the newest 50 lines of a tab's log that contain a text: grep <tab> <text>.", grep)
+    sh.command("status", "The scene showing, its status, and its link's values.", status)
+    for name, text in (("mute", "The board's speaker is not played."), ("cam_keep", "Persist Camera: the view is kept across launches."),
+                       ("stand", "Stand (F11): the remote's lock long press is sent when the board is ready.")):
+        sh.variable(name, int(bool(st[name])), f"Viewer: {text} 0 or 1.", switch(name))
 
 
 class LinkLog(PacketLog):
@@ -1514,6 +1630,8 @@ def run(a, ui):
     import board_robot
     board_robot.set_mute(st["mute"])
     robot_commands(console, board_robot)
+    viewer_commands(console, dict(st=st, toggle=toggle, key=key, cols=cols, overlay=overlay,
+                                  source=lambda: cols[st["col"]][1][st["cur"]]))
     FREE, FIXED = mujoco.mjtCamera.mjCAMERA_FREE, mujoco.mjtCamera.mjCAMERA_FIXED
     cam = dict(restored=False, saved=0.)
 
@@ -1610,6 +1728,11 @@ def run(a, ui):
                 with v.lock():
                     on = follow.cycle(d)
                 print(f"camera: {on}", flush=True)
+            mode = st.pop("cam_set", None)                               # the console's camera <name>
+            if mode:
+                with v.lock():
+                    follow.free(d) if mode == "free" else follow.set(mode, d)
+                print(f"camera: {follow.mode}", flush=True)
             if st.pop("free_cam", False) and follow.mode != "free":      # a two-finger drag began
                 with v.lock():
                     follow.free(d)

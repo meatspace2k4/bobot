@@ -1,24 +1,56 @@
-"""The viewer's developer console, made after the Source engine's (the window Half-Life 2 and its relatives open
-on the ~ key): a "Console" window with the output above, a line to type on and a Submit button below, and the same
-manners. Here it is opened and closed with Ctrl+~.
+"""The viewer's developer console: a panel that drops down from the top edge of the viewer's window, for
+debugging, opened and put away with Ctrl+~. It behaves as the Source engine's console does and looks like the rest
+of the viewer's glass HUD (hud.py: the dark see-through panel, its fonts and colours).
 
-What is reproduced of Source's console (engine cmd.cpp / cvar.cpp, vgui_controls consoledialog.cpp):
-  a line entered is echoed as "] line", then run; commands on one line are separated by ';', arguments by spaces,
-    "quotes" keep spaces in one argument;
+What is kept of Source's console (engine cmd.cpp / cvar.cpp, vgui_controls consoledialog.cpp):
+  a line entered is echoed as "] line", then run;
+  the line is read as Source reads it (split(), tokenize(): Cbuf_Execute and CCommand::Tokenize): commands on one
+    line are separated by ';' outside quotes; arguments by white space; "quotes" make one argument of what is
+    between them, with no escapes; // begins a comment; each of { } ( ) ' : is an argument by itself (which is why
+    Source prints  echo a:b  as  a : b); 64 arguments and 512 characters at most;
+  a command may be written with a leading slash (/jump): that is this console's addition, not Source's;
   a name that is neither a command nor a variable:      Unknown command "name"
   a variable's name alone prints it, with a value sets it:   "name" = "value" ( def. "default" )  /  - help text
   help <name>, find <string>, cvarlist [prefix], echo, clear, toggleconsole, hideconsole, showconsole;
   Up / Down go through the lines entered; typing lists the names that begin with what is typed (ten at most) under
-    the line, Tab / Shift+Tab or Down / Up go through that list, Enter runs, Esc closes.
-The colours and metrics are the classic Source scheme's (sourcescheme.res): the olive frame, darker text panels,
-white title, Lucida Console text. They are set from memory of that file, not read from a copy of it.
+    the line, Tab / Shift+Tab or Down / Up go through that list, Enter runs, Esc puts the console away.
 
-Shell is the console's commands and has no window (it is what the tests exercise); Window is the AppKit window."""
-import shlex
+Shell is the console's commands and has no window (it is what the tests exercise); Window is the AppKit panel."""
+import hud
 
-TEXT, INPUT, DEV, WARN = (216, 222, 211), (216, 222, 211), (196, 181, 80), (255, 90, 90)
-FRAME, PANEL, DARK, LIGHT, TITLE = (76, 88, 68), (62, 70, 55), (40, 46, 34), (136, 145, 128), (255, 255, 255)
+TEXT, INPUT, WARN = hud.DIM, hud.INK, hud.AMBER      # what a command prints; the echoed line; a refusal or failure
 SHOWN = 10          # names listed under the line while typing
+BREAKS = "{}()':"   # CCommand's default break set: each is a token by itself
+MAX_ARGS, MAX_LENGTH = 64, 512      # CCommand::COMMAND_MAX_ARGC, COMMAND_MAX_LENGTH
+
+
+def tokenize(text):
+    """A command's arguments as Source's CCommand::Tokenize gives them (tier1/commandbuffer and COM_Parse's rules).
+    None if the command is too long or has too many arguments, as Source refuses those."""
+    if len(text) >= MAX_LENGTH:
+        return None
+    args, i, n = [], 0, len(text)
+    while True:
+        while i < n and text[i] <= " ":          # white space: anything up to the space character
+            i += 1
+        if i >= n or text.startswith("//", i):   # the end, or a comment to the end
+            return args
+        if text[i] == '"':                       # a quoted argument: to the next quote, or the end; no escapes
+            j = text.find('"', i + 1)
+            j = n if j < 0 else j
+            args.append(text[i + 1:j])
+            i = j + 1
+        elif text[i] in BREAKS:
+            args.append(text[i])
+            i += 1
+        else:                                    # a word: to white space, a break character or a quote
+            j = i
+            while j < n and text[j] > " " and text[j] not in BREAKS and text[j] != '"' and not text.startswith("//", j):
+                j += 1
+            args.append(text[i:j])
+            i = j
+        if len(args) > MAX_ARGS:
+            return None
 
 
 class Shell:
@@ -94,13 +126,15 @@ class Shell:
             self.run(part)
 
     def run(self, part):
-        try:
-            words = shlex.split(part)
-        except ValueError:                   # an unclosed quote: Source takes the rest of the line as the argument
-            words = part.replace('"', " ").split()
+        if part.lstrip().startswith("/") and not part.lstrip().startswith("//"):
+            part = part.lstrip()[1:]         # /jump is taken as jump
+        words = tokenize(part)
+        if words is None:
+            self.out("CCommand::Tokenize: Encountered command which overflows the tokenizer buffer.. Skipping!", WARN)
+            return
         if not words:
             return
-        name, args = words[0].lstrip("/"), words[1:]      # /jump is taken as jump
+        name, args = words[0], words[1:]
         if name in self.commands:
             try:
                 self.say(self.commands[name][1](args))
@@ -141,10 +175,11 @@ def split(line):
 
 
 class Window:
-    """The console's window, a child of the viewer's. All of it runs on the application's main thread; say() may be
-    called from any thread. typing(on) is told when the window takes or gives up the keyboard, so the viewer stops
-    reading the keys as driving while a line is typed."""
-    W, H, PAD, TITLE_H, ENTRY_H, BUTTON_W = 560, 400, 8, 26, 22, 64
+    """The console's panel: a see-through child window across the top of the viewer's, which slides down when it is
+    shown and back up when it is put away. All of it runs on the application's main thread; say() may be called from
+    any thread. typing(on) is told when the panel takes or gives up the keyboard, so the viewer stops reading the
+    keys as driving while a line is typed."""
+    PART, PAD, LINE_H, SLIDE = 0.45, 12, 22, 0.14       # of the viewer's height; points; points; seconds to slide
 
     def __init__(self, typing=lambda on: None):
         self.typing = typing
@@ -153,8 +188,8 @@ class Window:
         self.shell.command("toggleconsole", "Show/hide the console.", lambda a: self.toggle())
         self.shell.command("hideconsole", "Hide the console.", lambda a: self.hide())
         self.shell.command("showconsole", "Show the console.", lambda a: self.show())
-        self.win = self.parent = self.text = self.entry = self.list = self.keep = None
-        self.pending, self.at, self.picks, self.pick, self.typed = [], None, [], -1, ""
+        self.win = self.parent = self.text = self.entry = self.list = self.keep = self.box = None
+        self.pending, self.at, self.picks, self.pick, self.typed, self.up = [], None, [], -1, "", False
 
     # ---- output ----
     def say(self, text, rgb=TEXT):
@@ -173,26 +208,35 @@ class Window:
         store = self.text.textStorage()
         for text, rgb in lines:
             store.appendAttributedString_(AppKit.NSAttributedString.alloc().initWithString_attributes_(
-                text + "\n", {AppKit.NSFontAttributeName: self.font, AppKit.NSForegroundColorAttributeName: colour(rgb)}))
+                text + "\n", {AppKit.NSFontAttributeName: self.font, AppKit.NSForegroundColorAttributeName: hud.colour(rgb)}))
         self.text.scrollRangeToVisible_((store.length(), 0))
 
     def clear(self):
         if self.text is not None:
             self.text.setString_("")
 
-    # ---- the window ----
+    # ---- the panel ----
+    def size(self):
+        """The viewer's content area and the panel's full height in it."""
+        area = self.parent.contentRectForFrameRect_(self.parent.frame())
+        return area, max(140., round(area.size.height * self.PART))
+
+    def frame(self, shown):
+        """The panel's place on the screen: hanging from the top edge of the viewer's content area, all of it
+        (shown) or none of it yet."""
+        import AppKit
+        area, h = self.size()
+        top = area.origin.y + area.size.height
+        return AppKit.NSMakeRect(area.origin.x, top - (h if shown else 0), area.size.width, h if shown else 0)
+
     def build(self):
         import AppKit, objc
         self.parent = next((w for w in AppKit.NSApplication.sharedApplication().windows()
                             if w.isVisible() and str(w.title()).startswith("MuJoCo")), None)
         if self.parent is None:
             return False
-        console = self
-        self.font = (AppKit.NSFont.fontWithName_size_("Lucida Console", 10) or AppKit.NSFont.fontWithName_size_("Monaco", 10)
-                     or AppKit.NSFont.userFixedPitchFontOfSize_(10))
-        ui = AppKit.NSFont.fontWithName_size_("Tahoma", 11) or AppKit.NSFont.systemFontOfSize_(11)
-        bold = AppKit.NSFont.fontWithName_size_("Tahoma-Bold", 11) or AppKit.NSFont.boldSystemFontOfSize_(11)
-        global _Panel, _Frame, _Keys
+        self.font = hud.font(11, mono=True)
+        global _Panel, _Box, _Keys
         try:
             _Panel
         except NameError:
@@ -200,42 +244,18 @@ class Window:
                 def canBecomeKeyWindow(self):
                     return True
 
-            class _Frame(AppKit.NSView):                     # the frame: title bar, bevels, the x, the Submit button
-                def isFlipped(self):
-                    return True
-
+            class _Box(AppKit.NSView):                       # the glass: one dark see-through panel, rounded where it hangs
                 def drawRect_(self, rect):
-                    b = self.bounds()
-                    W, H, c = b.size.width, b.size.height, self.console
-                    fill(FRAME, b)
-                    bevel(b, LIGHT, DARK)
-                    AppKit.NSAttributedString.alloc().initWithString_attributes_(
-                        "Console", {AppKit.NSFontAttributeName: bold, AppKit.NSForegroundColorAttributeName: colour(TITLE)}).drawAtPoint_((c.PAD + 2, 6))
-                    AppKit.NSAttributedString.alloc().initWithString_attributes_(
-                        "x", {AppKit.NSFontAttributeName: bold, AppKit.NSForegroundColorAttributeName: colour(TITLE)}).drawAtPoint_((W - c.PAD - 10, 5))
-                    for view in (c.scroll, c.entry):         # sunken edges round the two text panels
-                        f = view.frame()
-                        bevel(AppKit.NSInsetRect(f, -1, -1), DARK, LIGHT)
-                    r = c.button_rect()
-                    bevel(r, LIGHT, DARK)
-                    s = AppKit.NSAttributedString.alloc().initWithString_attributes_(
-                        "Submit", {AppKit.NSFontAttributeName: ui, AppKit.NSForegroundColorAttributeName: colour(TITLE)})
-                    s.drawAtPoint_((r.origin.x + (r.size.width - s.size().width) / 2, r.origin.y + (r.size.height - s.size().height) / 2))
+                    b, c = self.bounds(), self.console
+                    hud.colour(hud.PANEL, 0.9).setFill()     # a little more solid than the HUD's cards: it is read, not glanced at
+                    AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                        ((0, 0), (b.size.width, b.size.height + 8)), 8, 8).fill()       # the top corners are off the edge
+                    y = c.PAD + c.LINE_H + 6.5
+                    hud.colour(hud.RULE).setStroke()
+                    AppKit.NSBezierPath.strokeLineFromPoint_toPoint_((c.PAD, y), (b.size.width - c.PAD, y))
+                    hud.string("]", 11, hud.DIM, mono=True).drawAtPoint_((c.PAD, c.PAD + 7))
 
-                def acceptsFirstMouse_(self, e):
-                    return True
-
-                def mouseDown_(self, e):
-                    p = self.convertPoint_fromView_(e.locationInWindow(), None)
-                    c = self.console
-                    if p.y < c.TITLE_H and p.x > self.bounds().size.width - c.PAD - 18:
-                        c.hide()
-                    elif AppKit.NSPointInRect(p, c.button_rect()):
-                        c.submit()
-                    elif p.y < c.TITLE_H:
-                        self.window().performWindowDragWithEvent_(e)       # the title bar moves the window
-
-            class _Keys(AppKit.NSObject):                    # the line's keys, and the window's hold on the keyboard
+            class _Keys(AppKit.NSObject):                    # the line's keys, and the panel's hold on the keyboard
                 def control_textView_doCommandBySelector_(self, control, view, sel):
                     c, name = self.console, str(sel)
                     if name == "insertNewline:":
@@ -258,77 +278,113 @@ class Window:
 
                 def windowDidResignKey_(self, note):
                     self.console.typing(False)
-        pf = self.parent.frame()
-        frame = AppKit.NSMakeRect(pf.origin.x + 40, pf.origin.y + pf.size.height - self.H - 70, self.W, self.H)
+
+                def viewerResized_(self, note):
+                    self.console.fit()
+        area, h = self.size()
+        W = area.size.width
         self.win = _Panel.alloc().initWithContentRect_styleMask_backing_defer_(
-            frame, AppKit.NSWindowStyleMaskBorderless, AppKit.NSBackingStoreBuffered, False)
+            self.frame(False), AppKit.NSWindowStyleMaskBorderless, AppKit.NSBackingStoreBuffered, False)
         self.win.setReleasedWhenClosed_(False)
-        self.win.setHasShadow_(True)
-        root = _Frame.alloc().initWithFrame_(((0, 0), (self.W, self.H)))
-        root.console = self
-        self.win.setContentView_(root)
-        inner = self.W - 2 * self.PAD
-        out_h = self.H - self.TITLE_H - self.ENTRY_H - 3 * self.PAD
-        self.scroll = AppKit.NSScrollView.alloc().initWithFrame_(((self.PAD, self.TITLE_H), (inner, out_h)))
+        self.win.setOpaque_(False)
+        self.win.setBackgroundColor_(AppKit.NSColor.clearColor())
+        self.win.setHasShadow_(False)
+        # The panel's contents are laid out once at full height and kept against the window's bottom edge, so as the
+        # window grows down from the top edge they come down with it.
+        self.box = _Box.alloc().initWithFrame_(((0, 0), (W, h)))
+        self.box.console = self
+        self.box.setAutoresizingMask_(AppKit.NSViewWidthSizable)
+        self.win.contentView().addSubview_(self.box)
+        low = self.PAD + self.LINE_H + 12
+        self.scroll = AppKit.NSScrollView.alloc().initWithFrame_(((self.PAD, low), (W - 2 * self.PAD, h - low - 6)))
         self.scroll.setHasVerticalScroller_(True)
-        self.scroll.setDrawsBackground_(True)
-        self.scroll.setBackgroundColor_(colour(PANEL))
-        self.text = AppKit.NSTextView.alloc().initWithFrame_(((0, 0), (inner, out_h)))
+        self.scroll.setDrawsBackground_(False)
+        self.scroll.setAutoresizingMask_(AppKit.NSViewWidthSizable)
+        self.text = AppKit.NSTextView.alloc().initWithFrame_(((0, 0), (W - 2 * self.PAD, h - low - 6)))
         self.text.setEditable_(False)
         self.text.setDrawsBackground_(False)
-        self.text.setTextContainerInset_((3, 3))
+        self.text.setAutoresizingMask_(AppKit.NSViewWidthSizable)
         self.scroll.setDocumentView_(self.text)
-        root.addSubview_(self.scroll)
-        self.entry = AppKit.NSTextField.alloc().initWithFrame_(
-            ((self.PAD, self.H - self.PAD - self.ENTRY_H), (inner - self.BUTTON_W - self.PAD, self.ENTRY_H)))
+        self.box.addSubview_(self.scroll)
+        self.entry = AppKit.NSTextField.alloc().initWithFrame_(((self.PAD + 14, self.PAD), (W - 2 * self.PAD - 14, self.LINE_H)))
         self.entry.setBezeled_(False)
-        self.entry.setDrawsBackground_(True)
-        self.entry.setBackgroundColor_(colour(PANEL))
-        self.entry.setTextColor_(colour(INPUT))
+        self.entry.setDrawsBackground_(False)
+        self.entry.setTextColor_(hud.colour(INPUT))
         self.entry.setFont_(self.font)
         self.entry.setFocusRingType_(AppKit.NSFocusRingTypeNone)
+        self.entry.setAutoresizingMask_(AppKit.NSViewWidthSizable)
         self.keep = _Keys.alloc().init()
         self.keep.console = self
         self.entry.setDelegate_(self.keep)
         self.win.setDelegate_(self.keep)
-        root.addSubview_(self.entry)
-        # the names listed under the line: a window of its own, since the list hangs below the console's frame
+        self.box.addSubview_(self.entry)
+        AppKit.NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+            self.keep, "viewerResized:", AppKit.NSWindowDidResizeNotification, self.parent)
+        # the names listed under the line: a window of its own, since the list hangs below the panel
         self.list = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             ((0, 0), (10, 10)), AppKit.NSWindowStyleMaskBorderless, AppKit.NSBackingStoreBuffered, False)
         self.list.setReleasedWhenClosed_(False)
         self.list.setIgnoresMouseEvents_(True)
-        self.list.setBackgroundColor_(colour(PANEL))
+        self.list.setOpaque_(False)
+        self.list.setHasShadow_(False)
+        self.list.setBackgroundColor_(hud.colour(hud.PANEL, 0.9))
         self.list_text = AppKit.NSTextField.labelWithString_("")
         self.list_text.setFont_(self.font)
         self.list.contentView().addSubview_(self.list_text)
         self.flush()
         return True
 
-    def button_rect(self):
-        import AppKit
-        return AppKit.NSMakeRect(self.W - self.PAD - self.BUTTON_W, self.H - self.PAD - self.ENTRY_H, self.BUTTON_W, self.ENTRY_H)
+    def fit(self):
+        """The viewer's window changed size: the panel keeps its width and its share of the height."""
+        if self.win is None:
+            return
+        area, h = self.size()
+        low = self.PAD + self.LINE_H + 12
+        self.box.setFrame_(((0, 0), (area.size.width, h)))
+        self.scroll.setFrame_(((self.PAD, low), (area.size.width - 2 * self.PAD, h - low - 6)))
+        self.win.setFrame_display_(self.frame(self.up), True)
+        self.box.setNeedsDisplay_(True)
+        self.relist()
 
     def shown(self):
-        return self.win is not None and self.win.isVisible()
+        return self.up
+
+    def slide(self, shown, then=None):
+        import AppKit
+        def run(context):
+            context.setDuration_(self.SLIDE)
+            self.win.animator().setFrame_display_(self.frame(shown), True)
+        AppKit.NSAnimationContext.runAnimationGroup_completionHandler_(run, then)
 
     def show(self):
         if self.win is None and not self.build():
             return
-        if not self.shown():
-            self.parent.addChildWindow_ordered_(self.win, 1)        # NSWindowAbove
+        if self.up:
+            return
+        self.up = True
+        self.fit()
+        self.win.setFrame_display_(self.frame(False), True)
+        self.parent.addChildWindow_ordered_(self.win, 1)        # NSWindowAbove
         self.win.makeKeyAndOrderFront_(None)
         self.win.makeFirstResponder_(self.entry)
+        self.slide(True)
 
     def hide(self):
-        if self.shown():
-            self.unlist()
-            self.parent.removeChildWindow_(self.win)
-            self.win.orderOut_(None)
-            self.parent.makeKeyWindow()
-            self.typing(False)
+        if not self.up:
+            return
+        self.up = False
+        self.unlist()
+        self.parent.makeKeyWindow()
+        self.typing(False)
+
+        def gone():
+            if not self.up:                  # not shown again while it was sliding away
+                self.parent.removeChildWindow_(self.win)
+                self.win.orderOut_(None)
+        self.slide(False, gone)
 
     def toggle(self):
-        self.hide() if self.shown() else self.show()
+        self.hide() if self.up else self.show()
 
     # ---- the line ----
     def submit(self):
@@ -366,46 +422,25 @@ class Window:
 
     def relist(self):
         import AppKit
-        if not self.picks or self.win is None:
-            return self.unlist()
+        if not self.picks or self.win is None or not self.up:
+            return self.unlist(keep=True)
         text = AppKit.NSMutableAttributedString.alloc().init()
         for i, n in enumerate(self.picks):
             text.appendAttributedString_(AppKit.NSAttributedString.alloc().initWithString_attributes_(
                 n + ("\n" if i < len(self.picks) - 1 else ""),
-                {AppKit.NSFontAttributeName: self.font, AppKit.NSForegroundColorAttributeName: colour(TITLE if i == self.pick else TEXT)}))
+                {AppKit.NSFontAttributeName: self.font, AppKit.NSForegroundColorAttributeName: hud.colour(hud.INK if i == self.pick else hud.DIM)}))
         self.list_text.setAttributedStringValue_(text)
         size = text.size()
-        w, h = max(160, size.width + 12), size.height + 8
-        self.list_text.setFrame_(((6, 4), (w - 12, size.height)))
-        f = self.win.frame()
-        self.list.setFrame_display_(((f.origin.x + self.PAD, f.origin.y - h + self.PAD - 2), (w, h)), True)
+        w, h = max(180, size.width + 16), size.height + 10
+        self.list_text.setFrame_(((8, 5), (w - 16, size.height)))
+        f = self.frame(True)
+        self.list.setFrame_display_(((f.origin.x + self.PAD + 14, f.origin.y - h - 2), (w, h)), True)
         if self.list.parentWindow() is None:
             self.win.addChildWindow_ordered_(self.list, 1)
 
-    def unlist(self):
-        self.picks, self.pick = [], -1
+    def unlist(self, keep=False):
+        if not keep:
+            self.picks, self.pick = [], -1
         if self.list is not None and self.list.parentWindow() is not None:
             self.win.removeChildWindow_(self.list)
             self.list.orderOut_(None)
-
-
-def colour(rgb):
-    import AppKit
-    return AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1.)
-
-
-def fill(rgb, rect):
-    import AppKit
-    colour(rgb).setFill()
-    AppKit.NSBezierPath.fillRect_(rect)
-
-
-def bevel(rect, top_left, bottom_right):
-    """A one-point edge in a flipped view: top and left in one colour, bottom and right in the other (raised when the
-    first is the lighter, sunken when it is the darker)."""
-    import AppKit
-    x, y, w, h = rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
-    fill(top_left, AppKit.NSMakeRect(x, y, w, 1))
-    fill(top_left, AppKit.NSMakeRect(x, y, 1, h))
-    fill(bottom_right, AppKit.NSMakeRect(x, y + h - 1, w, 1))
-    fill(bottom_right, AppKit.NSMakeRect(x + w - 1, y, 1, h))

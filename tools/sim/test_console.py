@@ -7,6 +7,38 @@ import board_robot as br
 import devconsole as dc
 
 
+class Tokenizer(unittest.TestCase):
+    """The rules of Source's CCommand::Tokenize."""
+
+    def test_words_and_quotes(self):
+        self.assertEqual(dc.tokenize("bind  w   +forward"), ["bind", "w", "+forward"])
+        self.assertEqual(dc.tokenize('say "hello there" now'), ["say", "hello there", "now"])
+        self.assertEqual(dc.tokenize('say ""'), ["say", ""])                      # an empty argument is an argument
+        self.assertEqual(dc.tokenize('say "never closed ; rest'), ["say", "never closed ; rest"])
+        self.assertEqual(dc.tokenize('a"b c"d'), ["a", "b c", "d"])              # a quote ends the word before it
+        self.assertEqual(dc.tokenize(r'echo "a\"b"'), ["echo", "a\\", "b", ""])   # no escapes: the quote after \ closes,
+                                                                                # and the last one opens an empty argument
+
+    def test_break_characters_stand_alone(self):
+        self.assertEqual(dc.tokenize("echo a:b"), ["echo", "a", ":", "b"])
+        self.assertEqual(dc.tokenize("connect 10.0.0.1:27015"), ["connect", "10.0.0.1", ":", "27015"])
+        self.assertEqual(dc.tokenize("x{y}(z)'"), ["x", "{", "y", "}", "(", "z", ")", "'"])
+        self.assertEqual(dc.tokenize('echo "a:b"'), ["echo", "a:b"])              # not inside quotes
+
+    def test_comments_and_white_space(self):
+        self.assertEqual(dc.tokenize("jump // not this"), ["jump"])
+        self.assertEqual(dc.tokenize("jump//nor this"), ["jump"])
+        self.assertEqual(dc.tokenize('echo "// kept"'), ["echo", "// kept"])
+        self.assertEqual(dc.tokenize("\t jump\r\n"), ["jump"])
+        self.assertEqual(dc.tokenize("   "), [])
+        self.assertEqual(dc.tokenize("// only a comment"), [])
+
+    def test_too_long_or_too_many_is_refused(self):
+        self.assertIsNone(dc.tokenize("echo " + "x" * 520))
+        self.assertIsNone(dc.tokenize(" ".join(["a"] * 66)))
+        self.assertEqual(len(dc.tokenize(" ".join(["a"] * 64))), 64)
+
+
 class ShellTest(unittest.TestCase):
     def setUp(self):
         self.lines = []
@@ -22,6 +54,9 @@ class ShellTest(unittest.TestCase):
     def test_a_line_is_echoed_then_run(self):
         self.assertEqual(self.said("jump"), ["] jump", "jumped "])
         self.assertEqual(self.said("/jump now"), ["] /jump now", "jumped now"])      # a leading slash is allowed
+        self.assertEqual(self.said("/emote wave"), ["] /emote wave", 'Unknown command "emote"'])
+        self.assertEqual(self.said("// jump"), ["] // jump"])                          # two slashes: a comment
+        self.assertEqual(self.said("echo a:b"), ["] echo a:b", "a : b"])               # as Source prints it
         self.assertEqual(self.said(""), ["] "])
 
     def test_an_unknown_name_as_source_says_it(self):
@@ -128,6 +163,78 @@ class RobotCommands(unittest.TestCase):
             (_, bits, _), = self.run_line(line)
             f = br.rc_frame(0, 0, bits)
             self.assertEqual((f[4] | (f[5] & 0x1F) << 8), bits, line)
+
+
+class ViewerCommands(unittest.TestCase):
+    """The viewer's own actions and its logs, from the console."""
+
+    def setUp(self):
+        self.lines, self.keys, self.toggled = [], [], []
+        self.st = {"col": 0, "cur": 1, "mute": False, "cam_keep": True, "stand": False}
+        scenes = lambda *names: [types.SimpleNamespace(name=n, status=lambda: "BOARD  md_control driving") for n in names]
+        self.cols = [("firmware", scenes("vm", "board")), ("ego", scenes("walk"))]
+        log = bv.PacketLog()
+        log.add(bv.console_rows("[    1.000000] boot") + bv.console_rows("[    2.500000] bmi270_spi spi6.0: DMA transaction timed out")
+                + bv.console_rows("[    3.000000] 1970-01-01T00:00:03Z  INFO md_hmsd::router: ASSERT control::pnc_motor_offline"))
+        self.overlay = types.SimpleNamespace(nets={3: log, 5: object()}, bus_tab=0, next_ui=9., chose=lambda i: self.toggled.append(("tab", i)))
+        self.sh = dc.Shell(lambda text, rgb: self.lines.append(text))
+
+        def toggle(name):
+            self.st[name] = not self.st[name]
+            self.toggled.append(name)
+        bv.viewer_commands(types.SimpleNamespace(shell=self.sh), dict(
+            st=self.st, toggle=toggle, key=self.keys.append, cols=self.cols, overlay=self.overlay,
+            source=lambda: self.cols[self.st["col"]][1][self.st["cur"]]))
+
+    def said(self, line):
+        self.lines.clear()
+        self.sh.enter(line)
+        return self.lines[1:]
+
+    def test_scenes_and_collections(self):
+        self.assertEqual(self.said("scene"), ["  0 vm", "* 1 board"])
+        self.assertEqual((self.said("scene prev"), self.st["cur"], self.st["pending"]), (["scene: vm"], 0, True))
+        self.assertEqual((self.said("scene board"), self.st["cur"]), (["scene: board"], 1))
+        self.assertEqual((self.said("collection ego"), self.st["col"], self.st["cur"]), (["collection: ego"], 1, 0))
+        self.assertEqual(self.said("collection 7"), ["Usage:  collection [next|prev|<number>|<name>]"])
+        self.said("reset")
+        self.assertEqual(self.keys, [bv.KEY_F5])
+
+    def test_camera_and_knock_are_left_for_the_sim_loop(self):
+        self.said("camera")
+        self.assertTrue(self.st["toggle_head"])
+        self.assertEqual((self.said("camera headcam"), self.st["cam_set"]), (["camera: head camera"], "head camera"))
+        self.assertEqual(self.said("camera up"), ["Usage:  camera [body|head|headcam|fixed|free]"])
+        self.said("knock")
+        self.assertTrue(self.st["knock"])
+
+    def test_the_toggles_are_variables(self):
+        self.assertEqual(self.said("mute")[0], '"mute" = "0" ( def. "0" )')
+        self.said("mute 1")
+        self.assertEqual((self.st["mute"], self.toggled), (True, ["mute"]))
+        self.said("mute 1")                                  # already on: not toggled back
+        self.assertEqual(self.toggled, ["mute"])
+        self.assertEqual(self.said("cam_keep 2"), ['"cam_keep" is 0 or 1'])
+
+    def test_tabs(self):
+        self.assertEqual(self.said("tab")[0], "* bus")
+        self.assertEqual((self.said("tab console"), self.overlay.bus_tab, self.overlay.next_ui), (["tab: console"], 3, 0.))
+        self.assertEqual(self.toggled, [("tab", 3)])         # remembered, as a click is
+        self.assertTrue(self.said("tab nope")[0].startswith("Usage:  tab ["))
+
+    def test_tail_and_grep_a_tabs_log(self):
+        out = self.said("tail console 2")
+        self.assertEqual(len(out), 2)
+        self.assertIn("bmi270_spi spi6.0: DMA transaction timed out", out[0])
+        self.assertTrue(out[1].startswith("3.000") and "md_hmsd" in out[1] and out[1].endswith("ASSERT control::pnc_motor_offline"), out[1])
+        self.assertEqual(len(self.said("tail console")), 3)
+        self.assertEqual(len(self.said("grep console dma")), 1)             # any case
+        self.assertEqual(self.said("grep console nothing-like-this"), ["(nothing)"])
+        for bad in ("tail", "tail wifi", "tail blackbox", "tail console x", "grep console"):     # no such log here, or not a log
+            self.assertTrue(self.said(bad)[0].startswith("Usage:"), bad)
+
+    def test_status(self):
+        self.assertEqual(self.said("status"), ["scene: board", "BOARD  md_control driving"])
 
 
 if __name__ == "__main__":
