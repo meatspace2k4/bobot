@@ -655,6 +655,37 @@ def battery_button(seconds):
     return len(_links)
 
 
+PUSH_HOLD = 0.3       # s a push lasts in the link's process without being sent again (the viewer sends it every frame)
+
+
+def push(body, xfrc):
+    """Viewer side: an outside force on one of the robot's bodies, for the physics in each board link's process.
+    body: its id in the model; xfrc: MuJoCo's six numbers (force, then torque, world frame), or None to let go.
+    A push not repeated within PUSH_HOLD is dropped there, so a viewer that stops never leaves the robot pushed."""
+    if body:
+        for link in _links:
+            link.send(("push", int(body), None if xfrc is None else [float(x) for x in xfrc]))
+
+
+class Push:
+    """The link process's side of push(): the force now on a body of its physics."""
+
+    def __init__(self, d):
+        self.d, self.body, self.until = d, 0, 0.
+
+    def set(self, body, xfrc, now):
+        if self.body and self.body != body:
+            self.d.xfrc_applied[self.body] = 0.
+        self.body = body if xfrc is not None else 0
+        self.d.xfrc_applied[body] = xfrc if xfrc is not None else 0.
+        self.until = now + PUSH_HOLD
+
+    def tick(self, now):
+        if self.body and now >= self.until:      # not repeated: let go
+            self.d.xfrc_applied[self.body] = 0.
+            self.body = 0
+
+
 def press_lock():
     remote("press", K_LOCK, LOCK_HOLD)
     log(f"[ttyS7] remote: lock held {LOCK_HOLD:.0f} s (long press: stand/enable or stow)")
@@ -964,7 +995,9 @@ def _serve(model, start, x5emu, clock, conn):
     _interactive(lambda: None)()           # this loop steps nothing time-critical, but the body it reads is shared
     L = LocalLink(model, start, x5emu, clock=clock)
     eyes = None
+    pushed = Push(L.b.d)                   # a hand on the robot, from the viewer (Option + drag)
     while True:
+        pushed.tick(time.monotonic())
         while conn.poll():
             m = conn.recv()
             if m[0] == "place":
@@ -979,6 +1012,8 @@ def _serve(model, start, x5emu, clock, conn):
                 KEYS.move(m[1], m[2], m[3], time.monotonic())
             elif m[0] == "stop":
                 KEYS.stop()
+            elif m[0] == "push":
+                pushed.set(m[1], m[2], time.monotonic())
             elif m[0] == "mute":
                 L.muted = m[1]
             elif m[0] == "battery":

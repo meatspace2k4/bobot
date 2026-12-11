@@ -333,6 +333,7 @@ def glass_view():
     class GlassView(AppKit.NSView):
         glass = objc.ivar()
         panning = objc.ivar.bool()
+        poking = objc.ivar.bool()
 
         def acceptsFirstMouse_(self, e):
             return True
@@ -350,7 +351,11 @@ def glass_view():
         def mouseDown_(self, e):
             self.glass.parent.makeKeyWindow()      # this window cannot be key: the viewer's keeps the keyboard
             call, at = self.over(e, "click"), self.over(e, "point")
-            if call:
+            self.poking = False
+            if not call and not at and e.modifierFlags() & AppKit.NSEventModifierFlagOption and self.glass.on_poke:
+                self.poking = True                 # Option + press off the panels: a hand on the robot, not the camera
+                self.poke_(e, "down")
+            elif call:
                 call()
             elif at:
                 call, rect = at
@@ -366,8 +371,27 @@ def glass_view():
             else:
                 self.under().scrollWheel_(e)
 
-        def mouseDragged_(self, e): self.under().mouseDragged_(e)
-        def mouseUp_(self, e): self.under().mouseUp_(e)
+        @objc.python_method
+        def poke_(self, e, kind):
+            """Tell glass.on_poke(kind, x, y, aspect, shift): where the pointer is in the window, 0..1 from its
+            left and from its bottom, the window's width over its height, and whether Shift is down."""
+            b = self.bounds()
+            pt = self.convertPoint_fromView_(e.locationInWindow(), None)
+            self.glass.on_poke(kind, pt.x / b.size.width, pt.y / b.size.height, b.size.width / b.size.height,
+                               bool(e.modifierFlags() & AppKit.NSEventModifierFlagShift))
+
+        def mouseDragged_(self, e):
+            if self.poking:
+                self.poke_(e, "move")
+            else:
+                self.under().mouseDragged_(e)
+
+        def mouseUp_(self, e):
+            if self.poking:
+                self.poking = False
+                self.poke_(e, "up")
+            else:
+                self.under().mouseUp_(e)
         def rightMouseDown_(self, e):
             self.panning = False
             self.under().rightMouseDown_(e)
@@ -401,6 +425,7 @@ class Glass:
         self.layers = {}
         self.hot = []       # [(rect in the window, "click" | "scroll", callback)], main thread only
         self.on_pan = None  # called (main thread) as a right-button drag begins anywhere in the window
+        self.on_poke = None # called (main thread) for an Option + left press, drag and release off the panels (see poke_)
 
     def show(self, items, regions=()):
         """items: name -> (panel, place), place(W, H, w, h) -> the panel's bottom left corner in the window (points).

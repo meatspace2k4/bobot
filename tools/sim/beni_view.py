@@ -1481,6 +1481,59 @@ def save_prefs(p):
     os.replace(PREFS + ".new", PREFS)
 
 
+class Poke:
+    """A hand on the robot: Option + press on a part of it takes hold of that part at that point, dragging pulls
+    the point after the pointer, letting go lets go. The pull is a force on the body in the running physics (a
+    spring from the point held to where the pointer has taken it: MuJoCo's own perturbation, mjv_movePerturb and
+    mjv_applyPerturbForce), so the robot is pushed, not placed, and its controller reacts to it as to a real push.
+    Dragging moves the point in the plane facing the camera; with Shift, over the floor.
+    `pert` is the viewer's own perturbation object, so the viewer draws the pull."""
+
+    def __init__(self, m):
+        self.scn = mujoco.MjvScene(m, 2000)      # the scene as the camera sees it, to find what is under the pointer
+        self.body, self.last = 0, None
+
+    def down(self, m, d, opt, cam, pert, x, y, aspect):
+        """Take hold of what is under the pointer (x, y: 0..1 from the window's left and bottom). The body held, or
+        0 if the pointer is on nothing that moves."""
+        mujoco.mjv_updateScene(m, d, opt, None, cam, mujoco.mjtCatBit.mjCAT_ALL, self.scn)
+        point, geom, flex, skin = np.zeros(3), np.zeros(1, np.int32), np.zeros(1, np.int32), np.zeros(1, np.int32)
+        body = mujoco.mjv_select(m, d, opt, aspect, x, y, self.scn, point, geom, flex, skin)
+        if body <= 0:                            # nothing, or the world itself (the floor)
+            self.body = 0
+            return 0
+        pert.select, pert.flexselect, pert.skinselect = body, -1, -1
+        pert.localpos[:] = d.xmat[body].reshape(3, 3).T @ (point - d.xpos[body])      # the point held, in the body's frame
+        pert.active = mujoco.mjtPertBit.mjPERT_TRANSLATE
+        mujoco.mjv_initPerturb(m, d, self.scn, pert)
+        self.body, self.last = body, (x, y)
+        return body
+
+    def move(self, m, d, pert, x, y, aspect, flat):
+        if not self.body:
+            return
+        dx, dy = (x - self.last[0]) * aspect, -(y - self.last[1])       # in window heights, down positive, as MuJoCo takes it
+        self.last = (x, y)
+        mujoco.mjv_movePerturb(m, d, mujoco.mjtMouse.mjMOUSE_MOVE_H if flat else mujoco.mjtMouse.mjMOUSE_MOVE_V, dx, dy, self.scn, pert)
+
+    def force(self, m, d, pert):
+        """The pull for this moment, written into d.xfrc_applied for the body held; returned as its six numbers
+        (force, torque) for a physics that runs elsewhere. None when nothing is held."""
+        if not self.body:
+            return None
+        d.xfrc_applied[self.body] = 0.
+        mujoco.mjv_applyPerturbForce(m, d, pert)
+        return d.xfrc_applied[self.body].tolist()
+
+    def up(self, d, pert):
+        """Let go. The body that was held (its force is cleared), or 0."""
+        body, self.body = self.body, 0
+        if body:
+            d.xfrc_applied[body] = 0.
+            pert.active = 0
+        return body
+
+
 class FollowCamera:
     """The viewer's cameras. F10 goes through CYCLE one at a time:
       body          MuJoCo's tracking camera on Beni, turned with Beni's heading. Mouse orbit/zoom are kept as an
@@ -1705,6 +1758,8 @@ def run(a, ui):
             keep()
         overlay.chose = chose
         overlay.glass.on_pan = lambda: st.__setitem__("free_cam", True)     # main thread; taken in the sim loop
+        st["pokes"] = collections.deque()    # Option + press / drag / release on the robot (main thread), taken in the sim loop
+        overlay.glass.on_poke = lambda *e: st["pokes"].append(e)
 
     console = devconsole.Window(typing=lambda on: TYPING.__setitem__(0, on))      # Ctrl+~
 
@@ -1912,6 +1967,7 @@ def run(a, ui):
                 st["cam_pose"], cam["saved"] = cur, now
                 keep()
 
+    poke = Poke(m)
     standing = Stand(st["stand"])       # the Stand menu item, checked: the stand flag is set at launch
 
     def stand(now):
@@ -1941,6 +1997,19 @@ def run(a, ui):
                 with v.lock():
                     follow.free(d) if mode == "free" else follow.set(mode, d)
                 print(f"camera: {follow.mode}", flush=True)
+            while st.get("pokes"):                                       # Option + drag: a hand on the robot
+                kind, px, py, aspect, shift = st["pokes"].popleft()
+                with v.lock():
+                    if kind == "down":
+                        if poke.down(m, d, v.opt, v.cam, v.perturb, px, py, aspect):
+                            print(f"poke: holding {m.body(poke.body).name}", flush=True)
+                    elif kind == "move":
+                        poke.move(m, d, v.perturb, px, py, aspect, shift)
+                    else:
+                        board_robot.push(poke.up(d, v.perturb), None)
+            if poke.body:
+                with v.lock():
+                    board_robot.push(poke.body, poke.force(m, d, v.perturb))     # the board's body is stepped in the link's process
             if st.pop("free_cam", False) and follow.mode != "free":      # a two-finger drag began
                 with v.lock():
                     follow.free(d)
