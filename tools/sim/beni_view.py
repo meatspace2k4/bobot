@@ -13,7 +13,7 @@ in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the r
 
 usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
 """
-import argparse, collections, csv, glob, math, os, sys, time
+import argparse, collections, csv, glob, math, os, re, sys, threading, time
 
 import mujoco
 import numpy as np
@@ -23,6 +23,7 @@ from beni_sim import Sim, DT, DECIMATION, use_scene
 from twin_view import TwinSource
 from beni_firmware import FirmwareSource, BoardSource
 import hud
+import netdecode
 
 STEP = DT * DECIMATION
 NEUTRAL = [1000, 1000, 1000, 2015, 32, 546]
@@ -288,6 +289,114 @@ def show_boxes(m, geoms, on):
 KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 294, 295, 296, 297, 298, 299, 301
 
 
+def _rows(t, direction, length, decoded):
+    """A packet's rows for the network log: (time, direction, length, protocol, what it says). A packet that
+    carries several messages gives a row for each; the length is on the first."""
+    return [(t, direction, str(length) if i == 0 else "", proto, text) for i, (proto, text) in enumerate(decoded)]
+
+
+def _parse_usb(ln):
+    """An x5emu run/a350dev.log line -> rows. The X5's bus fragments over USB, and the relay's connection notes."""
+    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+\[md_usb\]\s+ch(\d)\s+(OUT|IN)\s+(\d+)\s*B:\s*((?:[0-9a-fA-F]{2})*)$", ln)
+    if m:
+        t, ch, dirn, length, hexs = m.groups()
+        # md_usb OUT = X5 -> host (from the robot, RX); IN = host -> X5 (TX)
+        return _rows(t, "RX" if dirn == "OUT" else "TX", length, netdecode.xchip(bytes.fromhex(hexs)))
+    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+udp relay:\s*(.*)", ln)
+    if m:
+        return [(m.group(1), "--", "", "RELAY", m.group(2).strip())]
+    return []
+
+
+def _parse_applink(ln, link):
+    """An x5emu run/applink.log line (the relay's tap: 'TIME TX|RX LENGTH HEX') -> rows, decoded by `link`
+    (a netdecode.AppLink, which remembers the session's declarations)."""
+    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+(TX|RX)\s+(\d+)\s+((?:[0-9a-fA-F]{2})*)$", ln.strip())
+    if not m:
+        return []
+    t, dirn, length, hexs = m.groups()
+    return _rows(t, dirn, length, link.decode(dirn, bytes.fromhex(hexs)))
+
+
+class NetLog:
+    """Tails the emulator's network logs and keeps a scrollable list of packet lines for the Network tab.
+    Read-only, so it never disturbs the board. Prefers x5emu's run/applink.log (the app link's UDP datagrams both
+    ways, once the relay's tap is on); otherwise run/a350dev.log (the X5<->A350 USB frames, robot->host). Point
+    $X5_RUN at the run directory; the default is the x5emu checkout beside bobot."""
+    CAP = 4000
+
+    def __init__(self, run_dir=None):
+        run = run_dir or os.environ.get("X5_RUN") or os.path.expanduser("~/Developer/beni-re/x5emu/run")
+        self.applink, self.usb = os.path.join(run, "applink.log"), os.path.join(run, "a350dev.log")
+        self.rows = collections.deque(maxlen=self.CAP)
+        self.lock = threading.Lock()
+        self.source = None
+        self.back = 0       # rows between the newest packet and the bottom of the view; 0 follows new packets
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        pos = {}
+        while True:
+            try:
+                self.poll(pos)
+            except Exception as e:                   # one bad line must not end the log
+                print(f"network log: {type(e).__name__}: {e}", flush=True)
+            time.sleep(0.25)
+
+    def poll(self, pos):
+        """Read what the log file has gained since the last call. pos carries the place in each file and the app
+        link's decoder between calls."""
+        path = self.applink if os.path.exists(self.applink) else self.usb
+        try:
+            sz = os.path.getsize(path)
+        except OSError:
+            return
+        start = pos.get(path)
+        if start is None or start > sz:          # first read, or the file was started again: from its beginning,
+            start = 0                            # since later packets are read by what earlier ones declared
+            pos["link"] = netdecode.AppLink()    # one decoder for the file: it carries the session's state
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                data = f.read()
+        except OSError:
+            return
+        text = data.decode("latin1", "replace")
+        rows = text.split("\n")
+        if not text.endswith("\n"):              # keep a partial last line for next time
+            rows, tail = rows[:-1], rows[-1]
+            pos[path] = start + len(data) - len(tail.encode("latin1"))
+        else:
+            pos[path] = start + len(data)
+        if path == self.applink:
+            got = [p for r in rows for p in _parse_applink(r, pos["link"])]
+        else:
+            got = [p for r in rows for p in _parse_usb(r)]
+        if got:
+            with self.lock:
+                self.source = "app link" if path == self.applink else "a350dev USB"
+                self.rows.extend(got)
+                if self.back:                    # scrolled back: the view stays on the packets it shows
+                    self.back = min(len(self.rows), self.back + len(got))
+
+    def scroll(self, rows):
+        """Move the view: positive towards older packets. At the newest it follows new ones again."""
+        with self.lock:
+            self.back = max(0, min(len(self.rows), self.back + rows))
+
+    def view(self, n):
+        """The n rows in view, and a status line."""
+        with self.lock:
+            total = len(self.rows)
+            self.back = min(self.back, max(0, total - n))
+            end = total - self.back
+            rows = list(self.rows)[max(0, end - n):end]
+            where = "live" if not self.back else f"{end} of {total}, scroll down for newer"
+            return rows, f"{self.source or 'waiting for packets'}   {total} packets   {where}"
+
+
 class Overlay:
     """The normal view's UI layer: HUD, head-camera inset, history chart, scene tabs.
     Uses only the stock viewer's overlay API."""
@@ -295,6 +404,8 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
+        # The bus panel's tabs: 0 the firmware bus, 1 the network log (self.net, a NetLog). chose(i) is told of a click.
+        self.bus_tab, self.net, self.chose, self.scrolled = 0, None, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
         self.inset = mujoco.Renderer(sim.m, self.INSET_H, self.INSET_W)
         self.speed = collections.deque(maxlen=STRIP)
@@ -357,6 +468,7 @@ class Overlay:
         edge = 8
         low = edge + tabs.h + edge          # the chart and the camera picture sit above the tabs
         # state card top left, status top middle, tabs along the bottom, chart bottom left, head camera bottom right
+        regions = []
         items = {
             "card": (card, lambda W, H, w, h: (edge, H - h - edge)),
             "note": (note, lambda W, H, w, h: ((W - w) / 2, H - h - edge)),
@@ -366,9 +478,31 @@ class Overlay:
         }
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups, lines = src.bus()
-            items["bus"] = (hud.bus("firmware bus", progs, groups, lines, k),
-                            lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
-        self.glass.show(items)
+            names = ["firmware bus", "network log"]
+            if self.bus_tab == 1 and self.net:
+                rows, status = self.net.view(hud.NET_ROWS)
+                panel = hud.netlog(names, 1, status, rows, k)
+                regions.append(("bus", panel.body, "scroll", self.scroll))
+            else:
+                panel = hud.bus(names, 0, progs, groups, lines, k)
+            items["bus"] = (panel, lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
+            regions += [("bus", r, "click", lambda i=i: self.pick(i)) for i, r in enumerate(panel.tab_rects)]
+        self.glass.show(items, regions)
+
+    def pick(self, i):
+        """Main thread: a tab of the bus panel was clicked."""
+        self.bus_tab, self.next_ui = i, 0.
+        if self.chose:
+            self.chose(i)
+
+    def scroll(self, points):
+        """Main thread: a scroll over the network log, in points, up positive (towards older packets)."""
+        self.scrolled += points / 14          # a row is 14 points
+        rows = int(self.scrolled)
+        if rows:
+            self.scrolled -= rows
+            self.net.scroll(rows)
+            self.next_ui = 0.
 
 
 PREFS = os.path.expanduser("~/Library/Application Support/beni_view/prefs.json")   # the Beni menu's toggles
@@ -505,10 +639,10 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")))
+              window=window_frame(prefs.get("window")), bus_tab=1 if prefs.get("bus_tab") == 1 else 0)
 
     def keep():
-        save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window")})
+        save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
 
     def keep_window():
         """Main thread, once the viewer's window exists: put it where it was when the sim last ran, and from then on
@@ -583,6 +717,15 @@ def run(a, ui):
         bar.addItem_(top)
         show_toggles()
     overlay = Overlay(sim) if ui else None
+    if ui:      # the bus panel's second tab: the network log, tailed read-only from x5emu's run/ logs
+        overlay.net = NetLog()
+        overlay.net.start()
+        overlay.bus_tab = st["bus_tab"]
+
+        def chose(i):                        # main thread: a tab was clicked; remembered for the next launch
+            st["bus_tab"] = i
+            keep()
+        overlay.chose = chose
 
     def posture():                       # sit / stand
         names = [c[0] for c in cols]

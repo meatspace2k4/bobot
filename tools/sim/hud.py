@@ -122,15 +122,33 @@ def table(title, sub, groups, dots):
     return p
 
 
+NET_ROWS = 16     # packet rows the network-log tab shows at once
+
+
+def tab_row(p, pad, names, chosen):
+    """The bus panel's title row as tab labels, the chosen one boxed. Leaves their rectangles (x, y, w, h from the
+    panel's top left) in p.tab_rects, for the Glass window to take clicks on. Returns where the row ends."""
+    x, p.tab_rects = pad, []
+    for i, n in enumerate(names):
+        nw = width(n, 13, bold=True)
+        if i == chosen:
+            p.box(x - 6, pad - 5, nw + 12, 22, (36, 58, 96), 5)
+        p.text(x, pad - 2, n, 13, INK if i == chosen else DIM, bold=True)
+        p.tab_rects.append((x - 6, pad - 5, nw + 12, 22))
+        x += nw + 18
+    return x
+
+
 @kept
-def bus(title, sub, groups, lines, dots):
-    """The firmware's bus: groups of (heading, [(topic, rate, what it carries)]) and the firmware's last log lines."""
+def bus(names, chosen, sub, groups, lines, dots):
+    """The firmware's bus: groups of (heading, [(topic, rate, what it carries)]) and the firmware's last log lines.
+    names/chosen: the panel's tabs (see tab_row)."""
     row, pad, w = 16, 12, 610
     h = pad + 20 + sum(26 + row * max(1, len(rows)) for _, rows in groups) + (10 + 14 * len(lines) if lines else 0) + pad - 4
     p = Panel(w, h, dots)
     with p:
-        x = pad + p.text(pad, pad - 2, title, 13, bold=True)
-        p.text(x + 8, pad, sub, 11, DIM)
+        x = tab_row(p, pad, names, chosen)
+        p.text(x, pad, sub, 11, DIM)
         y = pad + 20
         for head, rows in groups:
             p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
@@ -147,6 +165,36 @@ def bus(title, sub, groups, lines, dots):
             for s in lines:
                 p.text(pad, y, s, 9, FAINT, mono=True)
                 y += 14
+    return p
+
+
+@kept
+def netlog(names, chosen, sub, rows, dots):
+    """The bus panel's other tab: the network log. rows of (time, direction, length, protocol, what the packet says), newest
+    last, NET_ROWS of them at most. Same width and title row as bus(); five columns."""
+    row, pad, w = 14, 12, 610
+    x_dir, x_len, x_sum, x_pay = pad + 78, pad + 132, pad + 142, pad + 188
+    h = pad + 20 + 26 + row * NET_ROWS + pad - 4
+    p = Panel(w, h, dots)
+    with p:
+        x = tab_row(p, pad, names, chosen)
+        p.text(x, pad, sub, 11, DIM)
+        y = pad + 20
+        p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
+        for label, xx, right in (("TIME", pad, False), ("DIR", x_dir, False), ("LEN", x_len, True),
+                                 ("PROTO", x_sum, False), ("WHAT IT SAYS", x_pay, False)):
+            p.text(xx, y + 9, label, 10, FAINT, bold=True, right=right)
+        y += 26
+        p.body = (0, y, w, row * NET_ROWS)      # where a scroll moves through the packets
+        if not rows:
+            p.text(pad, y + 1, "no packets yet", 10, FAINT, mono=True)
+        for t, d, length, summary, payload in rows:
+            p.text(pad, y + 1, t, 9, DIM, mono=True)
+            p.text(x_dir, y + 1, d, 9, GREEN if d == "TX" else BLUE if d == "RX" else AMBER, mono=True, bold=True)
+            p.text(x_len, y + 1, length, 9, FAINT, mono=True, right=True)
+            p.text(x_sum, y + 1, summary, 9, DIM, mono=True)
+            p.text(x_pay, y + 1, payload if len(payload) <= 74 else payload[:73] + "…", 9, INK, mono=True)
+            y += row
     return p
 
 
@@ -218,8 +266,60 @@ class Picture:
                                           Quartz.CGDataProviderCreateWithCFData(rgb.tobytes()), None, True, Quartz.kCGRenderingIntentDefault)
 
 
+VIEW = []
+
+
+def glass_view():
+    """The Glass window's view (made once, on first use). A click or scroll on one of glass.hot is taken here;
+    every other mouse event is handed to the viewer's own view unchanged."""
+    if VIEW:
+        return VIEW[0]
+
+    class GlassView(AppKit.NSView):
+        glass = objc.ivar()
+
+        def acceptsFirstMouse_(self, e):
+            return True
+
+        @objc.python_method       # a helper, not an Objective-C method
+        def over(self, e, kind):
+            pt = self.convertPoint_fromView_(e.locationInWindow(), None)
+            return next((call for rect, k, call in self.glass.hot if k == kind and AppKit.NSPointInRect(pt, rect)), None)
+
+        @objc.python_method       # a helper, not an Objective-C method
+        def under(self):
+            return self.glass.parent.contentView()
+
+        def mouseDown_(self, e):
+            self.glass.parent.makeKeyWindow()      # this window cannot be key: the viewer's keeps the keyboard
+            call = self.over(e, "click")
+            if call:
+                call()
+            else:
+                self.under().mouseDown_(e)
+
+        def scrollWheel_(self, e):
+            call = self.over(e, "scroll")
+            if call:
+                call(e.scrollingDeltaY() * (1 if e.hasPreciseScrollingDeltas() else 10))
+            else:
+                self.under().scrollWheel_(e)
+
+        def mouseDragged_(self, e): self.under().mouseDragged_(e)
+        def mouseUp_(self, e): self.under().mouseUp_(e)
+        def rightMouseDown_(self, e): self.under().rightMouseDown_(e)
+        def rightMouseDragged_(self, e): self.under().rightMouseDragged_(e)
+        def rightMouseUp_(self, e): self.under().rightMouseUp_(e)
+        def otherMouseDown_(self, e): self.under().otherMouseDown_(e)
+        def otherMouseDragged_(self, e): self.under().otherMouseDragged_(e)
+        def otherMouseUp_(self, e): self.under().otherMouseUp_(e)
+
+    VIEW.append(GlassView)
+    return GlassView
+
+
 class Glass:
-    """A see-through window kept over the viewer's window, holding the panels as layers. The window system puts
+    """A window kept over the viewer's window, holding the panels as layers. The window system puts
     it on the screen; nothing here runs per screen frame. Its work is done on the application's main thread."""
 
     def __init__(self):
@@ -227,11 +327,14 @@ class Glass:
         self.next, self.queued = None, False
         self.parent = self.win = None
         self.layers = {}
+        self.hot = []       # [(rect in the window, "click" | "scroll", callback)], main thread only
 
-    def show(self, items):
-        """items: name -> (panel, place), place(W, H, w, h) -> the panel's bottom left corner in the window (points)."""
+    def show(self, items, regions=()):
+        """items: name -> (panel, place), place(W, H, w, h) -> the panel's bottom left corner in the window (points).
+        regions: (item name, (x, y, w, h) from that panel's top left, "click" | "scroll", callback). A click there
+        calls callback(); a scroll calls callback(points, up positive). Both on the main thread."""
         with self.lock:
-            self.next = items
+            self.next = (items, regions)
             if self.queued:
                 return
             self.queued = True
@@ -242,7 +345,7 @@ class Glass:
 
     def put(self):
         with self.lock:
-            items, self.queued = self.next, False
+            (items, regions), self.queued = self.next, False
         if self.win is None:
             self.parent = next((w for w in AppKit.NSApplication.sharedApplication().windows() if w.isVisible() and str(w.title()).startswith("MuJoCo")), None)
             if self.parent is None:      # the viewer's window is not on the screen yet: the next update finds it
@@ -253,7 +356,12 @@ class Glass:
             self.win.setOpaque_(False)
             self.win.setBackgroundColor_(AppKit.NSColor.clearColor())
             self.win.setHasShadow_(False)
-            self.win.setIgnoresMouseEvents_(True)
+            # The window takes the mouse (its panels have things to click). What is not on one of self.hot goes on
+            # to the viewer's own view, which then orbits, pans and zooms the camera as it always did.
+            self.win.setIgnoresMouseEvents_(False)
+            view = glass_view().alloc().initWithFrame_(self.win.contentView().frame())
+            view.glass = self
+            self.win.setContentView_(view)
             self.win.contentView().setWantsLayer_(True)
             self.parent.addChildWindow_ordered_(self.win, AppKit.NSWindowAbove)
         frame = self.parent.contentRectForFrameRect_(self.parent.frame())
@@ -272,6 +380,13 @@ class Glass:
                 layer.setContents_(panel.image)
             x, y = place(W, H, panel.w, panel.h)
             layer.setFrame_(((x, y), (panel.w, panel.h)))
+            panel.at = (x, y)
+        hot = []
+        for name, (rx, ry, rw, rh), kind, call in regions:
+            panel = items[name][0]
+            x, y = panel.at                       # the panel's rectangles are from its top left, the window's from its bottom left
+            hot.append((AppKit.NSMakeRect(x + rx, y + panel.h - ry - rh, rw, rh), kind, call))
+        self.hot = hot
         for name, layer in self.layers.items():
             layer.setHidden_(name not in items)
         Quartz.CATransaction.commit()
