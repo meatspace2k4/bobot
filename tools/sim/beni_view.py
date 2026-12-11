@@ -1379,6 +1379,43 @@ def window_frame(f):
     return [float(x) for x in f] if f[2] >= 200 and f[3] >= 150 else None
 
 
+PLACE = {"frame": None, "hooked": False}
+
+
+def open_window_at(frame):
+    """Have the viewer's window come up where and as large as it was left, from its first appearance. MuJoCo's
+    viewer makes its window (a GLFWWindow) at a size of its own and shows it; put in place only afterwards it was
+    seen at that size, then moving, then resizing. Here the window is given its frame as it is first ordered onto
+    the screen, before it is drawn there. frame: (x, y, w, h) in screen points, or None to leave the window alone."""
+    import AppKit, objc
+    PLACE["frame"] = frame
+    if PLACE["hooked"] or frame is None:
+        return
+    PLACE["hooked"] = True
+    shows = {}
+
+    def place(win):
+        fr, PLACE["frame"] = PLACE["frame"], None           # once: the first GLFW window shown
+        if fr is not None and str(win.className()) == "GLFWWindow":
+            rect = AppKit.NSMakeRect(*fr)
+            if any(AppKit.NSIntersectsRect(rect, sc.frame()) for sc in AppKit.NSScreen.screens()):   # that display is still there
+                win.setFrame_display_(rect, False)
+        elif fr is not None:
+            PLACE["frame"] = fr                              # another window (a panel of ours): keep it for the viewer's
+
+    for name in ("orderFront:", "makeKeyAndOrderFront:"):
+        shows[name] = AppKit.NSWindow.instanceMethodForSelector_(name)      # AppKit's own, called after placing
+
+    class NSWindow(objc.Category(AppKit.NSWindow)):
+        def orderFront_(self, sender):
+            place(self)
+            shows["orderFront:"](self, sender)
+
+        def makeKeyAndOrderFront_(self, sender):
+            place(self)
+            shows["makeKeyAndOrderFront:"](self, sender)
+
+
 def save_prefs(p):
     import json
     os.makedirs(os.path.dirname(PREFS), exist_ok=True)
@@ -1536,10 +1573,10 @@ def run(a, ui):
         if not wins:
             return
         win = max(wins, key=lambda w: w.frame().size.width * w.frame().size.height)
-        if st["window"]:
+        if st["window"]:                 # it was opened there already (open_window_at); this only catches a miss
             x, y, w, h = st["window"]
             fr = AppKit.NSMakeRect(x, y, w, h)
-            if any(AppKit.NSIntersectsRect(fr, sc.frame()) for sc in AppKit.NSScreen.screens()):   # that display is still there
+            if not AppKit.NSEqualRects(fr, win.frame()) and any(AppKit.NSIntersectsRect(fr, sc.frame()) for sc in AppKit.NSScreen.screens()):
                 win.setFrame_display_(fr, True)
 
         def moved(note):
@@ -1748,6 +1785,7 @@ def run(a, ui):
     st["front"] = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()   # who has the keyboard now
     with objc.autorelease_pool():       # queued before the window exists: no key reaches the viewer untaken
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(take_keys)
+    open_window_at(st["window"])        # the window comes up where it was left, not at the viewer's own size first
     v = mjviewer.launch_passive(m, d, key_callback=key, show_left_ui=not ui, show_right_ui=not ui)
     # Event monitors belong to the main thread. The pool lets go of this thread's hold on the queued block now:
     # left in the thread's own pool it is released as the thread exits, after Python has shut down (a crash on quit).
