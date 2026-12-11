@@ -354,16 +354,38 @@ class PacketLog:
         self.seen = 0       # rows read since the viewer started (the rows kept are the last CAP of them)
         self.group, self.label = 0, ("",) * self.LABEL
 
+    # A tab's source is read only while its tab is the one showing (the viewer calls use() as it draws it): a tab
+    # not looked at reads, parses and decodes nothing, and holds no socket. When it is shown again it goes on from
+    # where it stopped (a file), or from now (the monitor socket).
+    AWAKE = 1.0         # seconds after the last use() for which the source is still read
+
+    def use(self):
+        self.used = time.monotonic()
+
+    def awake(self):
+        return time.monotonic() - getattr(self, "used", -1e9) < self.AWAKE
+
     def start(self):
+        self.reading = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         while True:
+            if self.awake():
+                self.catch_up()
+            time.sleep(0.25)
+
+    def catch_up(self):
+        """Read what the source has now. Also called for a tab not showing by what asks for its rows (the console's
+        tail and grep)."""
+        with getattr(self, "reading", threading.Lock()):
             try:
                 self.poll()
             except Exception as e:                   # one bad packet must not end the log
                 print(f"{self.SOURCE}: {type(e).__name__}: {e}", flush=True)
-            time.sleep(0.25)
+
+    def poll(self):
+        pass
 
     def add(self, got):
         if not got:
@@ -642,7 +664,7 @@ def viewer_commands(console, v):
             return [f"{'*' if i == o.bus_tab else ' '} {n}" for n, i in TABS.items()]
         if args[0] not in TABS:
             return "Usage:  tab [" + "|".join(TABS) + "]"
-        o.bus_tab, o.next_ui = TABS[args[0]], 0.
+        o.bus_tab, o.next_ui, o.rows_next = TABS[args[0]], 0., 0.
         if o.chose:
             o.chose(o.bus_tab)
         return f"tab: {args[0]}"
@@ -650,7 +672,11 @@ def viewer_commands(console, v):
     def rows_of(name):
         o = v["overlay"]
         net = o.nets.get(TABS.get(name)) if o is not None else None
-        return net if hasattr(net, "last") else None
+        if not hasattr(net, "last"):
+            return None
+        if hasattr(net, "catch_up"):
+            net.catch_up()                   # a tab not showing has not been read: read it now
+        return net
 
     def show(rows):
         return [" ".join(x for x in (f"{r[0]:<13}", f"{r[1]:<2}" if r[1] else "", f"{r[2]:>5}" if r[2] else "", f"{r[3]:<8}", r[4]) if x) for r in rows] or ["(nothing)"]
@@ -866,12 +892,12 @@ class SysLog(TextLog):
                 return rows, f"{len(self.counts)} tags   {len(self.hidden)} hidden   click TAG to go back"
             if not self.rows:
                 return [], self.WAITING
-            shown = [x for x in self.rows if self.keeps(x[1])]
+            shown = self.rows if self.one is None and not self.hidden else [x for x in self.rows if self.keeps(x[1])]
             total = len(shown)
             self.back = max(0, min(self.back, max(0, total - n)))
             end = total - self.back
             rows, last, self.on_rows = [], None, []
-            for group, label, rest in shown[max(0, end - n):end]:
+            for group, label, rest in itertools.islice(shown, max(0, end - n), end):
                 rows.append((label if group != last else ("",) * self.LABEL) + rest)
                 self.on_rows.append(label[3])
                 last = group
@@ -1079,13 +1105,19 @@ class BlackboxLog:
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
 
+    def use(self):
+        self.used = time.monotonic()
+
     def _run(self):
         while True:
-            try:
-                self.poll()
-            except Exception as e:
-                print(f"blackbox: {type(e).__name__}: {e}", flush=True)
-            time.sleep(3)
+            if time.monotonic() - getattr(self, "used", -1e9) < 3.5:     # only while its tab is showing
+                try:
+                    self.poll()
+                except Exception as e:
+                    print(f"blackbox: {type(e).__name__}: {e}", flush=True)
+                time.sleep(3)
+            else:
+                time.sleep(0.25)
 
     def poll(self):
         """Index the newest recording if it is new or has changed."""
@@ -1246,7 +1278,9 @@ class A350Log(PacketLog):
         self.buf, self.link = bytearray(), netdecode.AppLink()
 
     def poll(self):
-        """Attach if not attached, then read until the model goes away."""
+        """Attach, then read for as long as the tab is showing and the model is there. The socket is let go when
+        the tab is left: the model sends every frame it carries, and reading them is work the viewer only does for
+        a tab that is looked at."""
         if not hasattr(socket, "AF_UNIX"):
             return
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1256,13 +1290,21 @@ class A350Log(PacketLog):
             s.close()
             return
         self.buf, self.link = bytearray(), netdecode.AppLink()       # a new stream: nothing carries over
+        s.settimeout(0.25)
         try:
-            while True:
-                data = s.recv(1 << 16)
+            while self.awake():
+                try:
+                    data = s.recv(1 << 16)
+                except socket.timeout:
+                    continue
                 if not data or not self.feed(data):
                     return
         finally:
             s.close()
+
+    def catch_up(self):
+        if not getattr(self, "reading", threading.Lock()).locked():      # its own thread is in poll() while the tab shows
+            super().catch_up()
 
     def feed(self, data):
         """Bytes from the socket -> rows. False if the stream is not what it should be (the caller reattaches)."""
@@ -1295,6 +1337,7 @@ class Overlay:
         # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults, 7 serial (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
+        self.rows_next, self.rows_for, self.rows_made = 0., None, ([], "")
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
         self.inset = mujoco.Renderer(sim.m, self.INSET_H, self.INSET_W)
         self.speed = collections.deque(maxlen=STRIP)
@@ -1374,17 +1417,24 @@ class Overlay:
                 self.nets[0] = LinkLog(link)
             names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox", "faults", "serial"]
             names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
-            if self.bus_tab == 0 or self.bus_tab not in self.nets:        # the firmware bus: its values, then its log
-                rows, status = [], ""
-                if 0 in self.nets:
-                    self.nets[0].take()
-                    rows, status = self.nets[0].view(hud.BUS_ROWS)
+            tab = self.bus_tab if self.bus_tab in self.nets else 0
+            net = self.nets.get(tab)
+            if net is not None and hasattr(net, "use"):
+                net.use()                    # the one tab showing: only its source is read
+            # The list is made again five times a second (or at once after a click or a scroll), not on each of the
+            # HUD's thirty frames: making and drawing it is work on the sim's own thread.
+            if net is not None and (now >= self.rows_next or self.rows_for != (tab, id(net))):
+                if tab == 0:
+                    net.take()
+                self.rows_next, self.rows_for = now + 0.2, (tab, id(net))
+                self.rows_made = net.view(hud.BUS_ROWS if tab == 0 else hud.NET_ROWS)
+            if tab == 0:                     # the firmware bus: its values, then its log
+                rows, status = self.rows_made if net is not None else ([], "")
                 panel = hud.bus(names, 0, progs, groups, rows, status, k)
                 if 0 in self.nets:
                     regions.append(("bus", panel.body, "scroll", self.scroll))
             else:
-                rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
-                net = self.nets[self.bus_tab]
+                rows, status = self.rows_made
                 if self.bus_tab == 5:        # blackbox: a time, the topic, the message
                     heads = ("COUNT" if net.listing else "TIME", "", "", "TOPIC \u25be", "SCHEMA" if net.listing else "MESSAGE")
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD))
@@ -1409,7 +1459,7 @@ class Overlay:
         showing: its list goes to the newest row and follows from there."""
         if i == self.bus_tab and i in self.nets:
             self.nets[i].scroll(-len(self.nets[i].rows))
-        self.bus_tab, self.next_ui, self.scrolled = i, 0., 0.
+        self.bus_tab, self.next_ui, self.scrolled, self.rows_next = i, 0., 0., 0.
         if self.chose:
             self.chose(i)
 
@@ -1419,7 +1469,7 @@ class Overlay:
             net.click_head(x)
         else:
             net.click(int(y // 14), x)      # a row is 14 points
-        self.next_ui = 0.
+        self.next_ui = self.rows_next = 0.
 
     def scroll(self, points):
         """Main thread: a scroll over a packet tab, in points, up positive (towards older packets)."""
@@ -1428,7 +1478,7 @@ class Overlay:
         if rows:
             self.scrolled -= rows
             self.nets[self.bus_tab].scroll(rows)
-            self.next_ui = 0.
+            self.next_ui = self.rows_next = 0.
 
 
 PREFS = os.path.expanduser("~/Library/Application Support/beni_view/prefs.json")   # the Beni menu's toggles

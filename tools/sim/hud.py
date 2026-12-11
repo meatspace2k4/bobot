@@ -222,16 +222,34 @@ TEXT_AT = (66, 66, 66, 150)       # the columns of a tab of lines: a time, who w
 PACKET_AT = (78, 132, 142, 188)   # the columns of a tab of packets: time, direction, length, protocol, what it says
 
 
+def fitted(text, size, room, **kind):
+    """text, or its beginning and an ellipsis, in no more than `room` points."""
+    if width(text, size, **kind) <= room:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:                               # the most characters that fit with the ellipsis
+        mid = (lo + hi + 1) // 2
+        if width(text[:mid] + "…", size, **kind) <= room:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "…"
+
+
+STATUS_H = 16     # the status line of a tab that is all content, between its title row and its headings
+
+
 @kept
 def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=PACKET_AT):
-    """A tab that is all content (monitor, wifi, console, emulator, blackbox, log): the title row, then one content
-    section of NET_ROWS rows, with the tab's status (sub) at the right of its headings. Same width and title row as
-    bus(). heads, at: see content()."""
+    """A tab that is all content (monitor, wifi, console, emulator, blackbox, faults, serial): the title row, the
+    tab's status (sub) on a line of its own, cut to the panel's width, then one content section of NET_ROWS rows.
+    Same width and title row as bus(). heads, at: see content()."""
     pad = PANEL_PAD
-    p = Panel(PANEL_W, pad + 20 + content_height(NET_ROWS) + pad - 4, dots)
+    p = Panel(PANEL_W, pad + 20 + STATUS_H + content_height(NET_ROWS) + pad - 4, dots)
     with p:
         tab_row(p, pad, names, chosen)
-        content(p, pad + 20, rows, NET_ROWS, heads, at, None, sub)
+        p.text(pad, pad + 21, fitted(sub, 11, PANEL_W - 2 * pad), 11, DIM)
+        content(p, pad + 20 + STATUS_H, rows, NET_ROWS, heads, at)
     return p
 
 

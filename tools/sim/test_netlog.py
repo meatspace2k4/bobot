@@ -1,6 +1,6 @@
 """The network-log tab: its packet decoding (netdecode) and its scrolling view.
   .venv-sim/bin/python -m unittest tools/sim/test_netlog.py -v"""
-import base64, collections, json, os, shutil, socket, struct, sys, tempfile, threading, unittest
+import base64, collections, json, os, shutil, socket, struct, sys, tempfile, threading, time, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beni_view as bv
 import netdecode as nd
@@ -218,6 +218,7 @@ class Monitor(unittest.TestCase):
                 c, _ = srv.accept()
                 c.sendall(frame(2, self.BUS)); c.close()
             threading.Thread(target=model, daemon=True).start()
+            net.use()                                 # its tab is showing
             net.poll()                                # returns when the model closes
             self.assertEqual(net.view(16)[0][0][3:], ("XCHIP", "/rpc/hms/report/req  seq 18  5 B: 0101000000"))
             srv.close()
@@ -540,6 +541,63 @@ class Blackbox(unittest.TestCase):
         self.assertEqual(self.box.view(4), ([("5.500", "", "", "/new", "a=1")], "sortie_0003   1 messages, 1 topics"))
 
 
+class OnlyTheTabShowing(unittest.TestCase):
+    """A tab that is not the one showing reads nothing, parses nothing and holds no socket."""
+
+    def wait(self, what, seconds=3.):
+        end = time.time() + seconds
+        while time.time() < end and not what():
+            time.sleep(0.05)
+        return what()
+
+    def test_a_file_tab_reads_only_while_it_is_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "uart0.log"), "w") as f:
+                f.write("[    1.000000] one\n")
+            log = bv.ConsoleLog(run=d)
+            log.start()
+            time.sleep(0.7)
+            self.assertEqual((len(log.rows), log.at), (0, None))          # never shown: the file was not opened
+            log.use()
+            self.assertTrue(self.wait(lambda: len(log.rows) == 1))
+            time.sleep(bv.PacketLog.AWAKE + 0.4)                          # the tab was left
+            with open(os.path.join(d, "uart0.log"), "a") as f:
+                f.write("[    2.000000] two\n")
+            time.sleep(0.7)
+            self.assertEqual(len(log.rows), 1)                            # not read while it is not showing
+            log.use()                                                     # shown again: it goes on from where it stopped
+            self.assertTrue(self.wait(lambda: [r[2][0] for r in log.rows] == ["one", "two"]))
+
+    def test_the_monitor_lets_its_socket_go_when_its_tab_is_left(self):
+        d = tempfile.mkdtemp(dir="/tmp")
+        try:
+            srv = socket.socket(socket.AF_UNIX)
+            srv.bind(os.path.join(d, "a350mon.sock")); srv.listen(2)
+            srv.settimeout(0.6)
+            net = bv.A350Log(run=d)
+            net.start()
+            with self.assertRaises(socket.timeout):                       # never shown: it does not attach
+                srv.accept()
+            net.use()
+            srv.settimeout(3)
+            c, _ = srv.accept()                                           # shown: it attaches
+            c.sendall(frame(2, bytes.fromhex(Usb.FRAME)))
+            self.assertTrue(self.wait(lambda: len(net.rows) == 1))
+            c.settimeout(bv.PacketLog.AWAKE + 2)                          # not used any more: it closes its end
+            self.assertEqual(c.recv(1), b"")
+            c.close(); srv.close()
+        finally:
+            shutil.rmtree(d)
+
+    def test_the_console_can_still_read_a_tab_that_is_not_showing(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "uart0.log"), "w") as f:
+                f.write("[    1.000000] one\n")
+            log = bv.ConsoleLog(run=d)
+            log.catch_up()                                                # what tail and grep call first
+            self.assertEqual(len(log.last(5)), 1)
+
+
 class Width(unittest.TestCase):
     """No row runs past the panel's right edge: lines are wrapped, and packets cut, to what the column holds."""
 
@@ -683,6 +741,17 @@ class Panels(unittest.TestCase):
         self.assertEqual(a.h, c.h)                    # the panel does not change size with what it shows
         self.assertLess(a.tab_rects[-1][0] + a.tab_rects[-1][2], 610)      # the tabs fit the title row
 
+    def test_a_long_status_is_cut_to_the_panel_and_kept_off_the_headings(self):
+        import hud
+        long = "active: " + ", ".join(f"control::pnc_motor_offline joint({i}) (Fatal)" for i in range(9)) + "  |  md_hmsd   305 events"
+        cut = hud.fitted(long, 11, hud.PANEL_W - 2 * hud.PANEL_PAD)
+        self.assertTrue(cut.endswith("…") and long.startswith(cut[:-1]))
+        self.assertLessEqual(hud.width(cut, 11), hud.PANEL_W - 2 * hud.PANEL_PAD)
+        self.assertGreater(hud.width(long[:len(cut) + 1] + "…", 11), hud.PANEL_W - 2 * hud.PANEL_PAD)     # as much as fits
+        self.assertEqual(hud.fitted("short", 11, 500), "short")
+        p = hud.netlog(self.NAMES, 6, long, [], 2)
+        self.assertGreaterEqual(p.head[1], 12 + 20 + hud.STATUS_H)                 # the headings start below the status line
+
     def test_a_star_on_a_tab_moves_nothing(self):
         import hud
         plain = hud.netlog(self.NAMES, 1, "status", [], 2)
@@ -711,6 +780,7 @@ class Panels(unittest.TestCase):
         self.assertEqual(p.head[1] + p.head[3], p.body[1])            # the headings sit on the rows, as in the other tabs
         self.assertEqual(other.head[1] + other.head[3], other.body[1])
         self.assertEqual(p.head[1], 12 + 20 + 26 + 16 * 2)            # and the section starts where the values end
+        self.assertEqual(other.head[1], 12 + 20 + hud.STATUS_H)       # the other tabs: under their status line
         empty = hud.bus(self.NAMES, 0, "sub", groups, [], "", 2)
         self.assertEqual(empty.h, p.h)                                # the panel does not change size with its log
 
