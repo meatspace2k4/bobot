@@ -159,5 +159,37 @@ class Watchdog(unittest.TestCase):
         self.assertFalse(br.watchdog_tripped(1e6, None))
 
 
+class StateFrameSurvivesThePhysics(unittest.TestCase):
+    """23:22:42 in the sim log: MuJoCo reported "Nan, Inf or huge value in QACC" while the robot was being pulled,
+    the next state frame's position did not fit its field, the two leg lines' threads raised and never answered
+    again. The body was then reset but the robot could not stand."""
+    def body(self, q, qd=0., tq=0.):
+        b = br.Body.__new__(br.Body)
+        b.motor = {"l_hip": {"ratio": 9.0, "kt": 1.0}}
+        b.snap = {"l_hip": (q, qd, tq)}
+        return b
+
+    def position(self, frame):
+        import struct
+        i = bytes(frame).index(bytes([0x41]))          # ident 1 | 1 << 6, the frame's first payload byte
+        return struct.unpack_from("<i", frame, i + 1)[0]
+
+    def test_an_ordinary_position_is_its_count(self):
+        self.assertEqual(self.position(self.body(1.0).state("l_hip", 1)), round(1.0 * 9.0 * br.COUNTS))
+
+    def test_a_position_past_the_field_wraps_and_the_frame_is_still_made(self):
+        q = 1e9                                         # far past 2**31 counts
+        want = (round(q * 9.0 * br.COUNTS) + 2**31) % 2**32 - 2**31
+        self.assertEqual(self.position(self.body(q).state("l_hip", 1)), want)
+
+    def test_no_number_repeats_the_last_count(self):
+        b = self.body(1.0)
+        first = self.position(b.state("l_hip", 1))
+        b.snap = {"l_hip": (float("nan"), float("nan"), float("nan"))}
+        self.assertEqual(self.position(b.state("l_hip", 1)), first)
+        b.snap = {"l_hip": (float("inf"), 0., 0.)}
+        self.assertEqual(self.position(b.state("l_hip", 1)), first)
+
+
 if __name__ == "__main__":
     unittest.main()
