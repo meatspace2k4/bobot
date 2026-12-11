@@ -241,7 +241,7 @@ STATUS_H = 16     # the status line of a tab that is all content, between its ti
 
 @kept
 def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=PACKET_AT):
-    """A tab that is all content (monitor, wifi, console, emulator, blackbox, faults, serial): the title row, the
+    """A tab that is all content (monitor, wifi, console, emulator, blackbox, faults): the title row, the
     tab's status (sub) on a line of its own, cut to the panel's width, then one content section of NET_ROWS rows.
     Same width and title row as bus(). heads, at: see content()."""
     pad = PANEL_PAD
