@@ -16,7 +16,6 @@ import numpy as np
 INK, DIM, FAINT = (232, 235, 240), (150, 157, 168), (104, 111, 123)
 PANEL, RULE = (17, 19, 23), (52, 57, 66)
 SHADE = .82       # how solid a panel is over the scene
-STUCK = (30, 34, 48)      # a row held at the top of a scrolling list (the oracle tree's --sticky, #1e2230)
 GREEN, AMBER, BLUE = (96, 211, 148), (240, 173, 78), (110, 168, 254)
 
 
@@ -170,14 +169,11 @@ def bus(names, chosen, sub, groups, lines, dots):
 
 
 @kept
-def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=(78, 132, 142, 188), cut=74, stuck=0):
+def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=(78, 132, 142, 188), cut=74):
     """The bus panel's packet tabs (monitor, wifi). rows of (time, direction, length, protocol, what the packet says), newest
     last, NET_ROWS of them at most. Same width and title row as bus(); five columns. heads names them, at places the last four (the
     third ends there, the others start there), cut is how many characters of the last column fit. The console tab uses
-    the same panel with two of the columns empty and the rest moved left.
-    stuck: how many of the first rows are held there while their own rows scroll under them (a packet's or a line's
-    first row, which carries its time and source). They are drawn as the oracle tree draws its stuck headers
-    (~/ov-wt/oracle/oracle/web/oracle.css .hdr.stuck / .stuck-bottom): a lighter band, a rule and a shadow under the last."""
+    the same panel with two of the columns empty and the rest moved left."""
     row, pad, w = 14, 12, 610
     x_dir, x_len, x_sum, x_pay = (pad + x for x in at)
     h = pad + 20 + 26 + row * NET_ROWS + pad - 4
@@ -193,11 +189,6 @@ def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO",
         p.body = (0, y, w, row * NET_ROWS)      # where a scroll moves through the packets
         if not rows:
             p.text(pad, y + 1, "no packets yet", 10, FAINT, mono=True)
-        if stuck:
-            p.box(0, y - 1, w, row * stuck + 1, STUCK)
-            for i, a in enumerate((.30, .18, .08)):                 # the shadow under the last stuck row
-                p.box(0, y + row * stuck + i, w, 1, (0, 0, 0), 0, a)
-            p.line([(0, y + row * stuck - .5), (w, y + row * stuck - .5)], RULE)
         for t, d, length, summary, payload in rows:
             p.text(pad, y + 1, t, 9, DIM, mono=True)
             p.text(x_dir, y + 1, d, 9, GREEN if d == "TX" else BLUE if d == "RX" else AMBER, mono=True, bold=True)

@@ -159,7 +159,7 @@ class Wifi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             net = bv.WifiLog(run=d)
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.WifiLog.WAITING, 0))
+            self.assertEqual(net.view(16), ([], bv.WifiLog.WAITING))
             with open(os.path.join(d, "wlan.log"), "w") as f:
                 f.write("21:00:00.123 RX mgmt 2 b000\n21:00:01.000 RX mgmt 2 b0")      # the second line unfinished
             net.poll()
@@ -210,7 +210,7 @@ class Monitor(unittest.TestCase):
         try:
             net = bv.A350Log(run=d)
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.A350Log.WAITING, 0))
+            self.assertEqual(net.view(16), ([], bv.A350Log.WAITING))
             srv = socket.socket(socket.AF_UNIX)
             srv.bind(os.path.join(d, "a350mon.sock")); srv.listen(1)
 
@@ -260,7 +260,7 @@ class Console(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             net, path = bv.ConsoleLog(run=d), os.path.join(d, "uart0.log")
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.ConsoleLog.WAITING, 0))
+            self.assertEqual(net.view(16), ([], bv.ConsoleLog.WAITING))
             net.FIRST = 40
             with open(path, "w") as f:
                 f.write("[    1.000000] old line that is far back\n[    2.000000] cut in the mid" + "dle\n[    3.000000] last\n[    4.0")
@@ -294,7 +294,7 @@ class Emulator(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             net = bv.EmulatorLog(run=d)
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.EmulatorLog.WAITING, 0))
+            self.assertEqual(net.view(16), ([], bv.EmulatorLog.WAITING))
             with open(os.path.join(d, "qemu.out"), "w") as f:
                 f.write("hv_gic_set_spi(115, 1) took 20 ms\nx5 BL2: slot a\rpartial")
             net.poll()
@@ -330,31 +330,51 @@ class View(unittest.TestCase):
         net.scroll(5)
         self.assertEqual(len(net.view(16)[0]), 3)
 
-    def test_a_first_row_is_held_over_its_own_rows(self):
-        """Scrolled into the middle of a long line, its first row (time, source) stays on top."""
-        net = bv.PacketLog()
+    def test_a_groups_label_stays_on_the_top_row(self):
+        """Lines that share a time and source are one group: the label shows once, and stays on the top row while
+        the group's lines scroll through it, until the next group's first line reaches the top."""
+        net = bv.TextLog()
         net.add(bv.console_rows("[    1.000000] before"))
-        net.add(bv.console_rows("[    2.000000] " + "a" * 82 + "b" * 82 + "c" * 82 + "d" * 82))       # rows 1..4
-        net.add([(str(i), "", "", "kernel", "after") for i in range(3)])                                 # rows 5..7
-        rows, _, stuck = net.view(4)                # rows 4..7: begins on the line's last row
-        self.assertEqual((stuck, rows[0][0], rows[0][4]), (1, "2.000", "a" * 82))
-        self.assertEqual([r[4] for r in rows[1:]], ["after"] * 3)
-        net.scroll(2)                               # rows 2..5: begins on its second row
-        rows, _, stuck = net.view(4)
-        self.assertEqual((stuck, rows[0][0]), (1, "2.000"))
-        self.assertEqual([r[4][0] for r in rows[1:]], ["c", "d", "a"])
-        net.scroll(1)                               # rows 1..4: the line's own first row is the top row
-        self.assertEqual(net.view(4)[2], 0)
-        net.scroll(-3)
-        net.scroll(-10)                             # back at the newest: begins on a row of its own
-        self.assertEqual(net.view(3)[2], 0)
+        for i in range(4):
+            net.add(bv.console_rows(f"[   16.403000] line {i}"))            # one group of four
+        net.add(bv.console_rows("no time of its own"))                      # belongs to the label before it
+        net.add(bv.console_rows("[   17.000000] after"))
+        label = lambda r: r[:4]
+        rows, _ = net.view(16)
+        self.assertEqual([label(r) for r in rows],
+                         [("1.000", "", "", "kernel"), ("16.403", "", "", "kernel")] + [("", "", "", "")] * 4 + [("17.000", "", "", "kernel")])
+        self.assertEqual([r[4] for r in rows], ["before", "line 0", "line 1", "line 2", "line 3", "no time of its own", "after"])
+        for back, top_text in ((0, "line 2"), (1, "line 1"), (2, "line 0")):        # three views inside the group
+            net.back = back
+            rows, _ = net.view(4)
+            self.assertEqual((rows[0][4], label(rows[0])), (top_text, ("16.403", "", "", "kernel")))     # no line is hidden
+            self.assertEqual([label(r) for r in rows[1:3 - back]], [("", "", "", "")] * (2 - back))
+        net.back = 0
+        rows, _ = net.view(2)                       # the group's last line on top, then the next group
+        self.assertEqual([(label(r), r[4]) for r in rows],
+                         [(("16.403", "", "", "kernel"), "no time of its own"), (("17.000", "", "", "kernel"), "after")])
+        rows, _ = net.view(1)                       # the next group's first line has reached the top: its label now
+        self.assertEqual(label(rows[0]), ("17.000", "", "", "kernel"))
 
-    def test_a_packets_first_message_is_held_over_its_others(self):
+    def test_a_long_lines_label_stays_while_its_rows_scroll(self):
+        net = bv.TextLog()
+        net.add(bv.console_rows("[    2.000000] " + "a" * 82 + "b" * 82 + "c" * 82))
+        net.add(bv.console_rows("[    3.000000] next"))
+        net.back = 1
+        rows, _ = net.view(1)
+        self.assertEqual(rows, [("2.000", "", "", "kernel", "c" * 82)])
+        self.assertEqual([r[0] for r in net.view(16)[0]], ["2.000", "", "", "3.000"])
+
+    def test_a_packets_label_stays_over_its_messages(self):
+        """A packet's time, direction and length are its label; the protocol is each message's own."""
         net = bv.PacketLog()
         net.add(bv._rows("21:00:00.000", "RX", 90, [("ZENOH", "declare #1 = a"), ("ZENOH", "declare #2 = b"), ("CMD", "c")]))
-        rows, _, stuck = net.view(1)
-        self.assertEqual((stuck, rows), (1, [("21:00:00.000", "RX", "90", "ZENOH", "declare #1 = a")]))
-        self.assertEqual(net.view(3)[2], 0)
+        net.add(bv._rows("21:00:00.000", "RX", 90, [("UCP", "another packet, same time and size")]))
+        rows, _ = net.view(16)
+        self.assertEqual([r[:3] for r in rows], [("21:00:00.000", "RX", "90"), ("", "", ""), ("", "", ""), ("21:00:00.000", "RX", "90")])
+        net.back = 1
+        rows, _ = net.view(1)
+        self.assertEqual(rows, [("21:00:00.000", "RX", "90", "CMD", "c")])
 
     def test_the_count_is_of_all_packets_read_not_only_those_kept(self):
         net = self.log(bv.PacketLog.CAP + 10)
@@ -369,8 +389,8 @@ class Panels(unittest.TestCase):
     def test_the_packet_and_text_panels(self):
         import hud
         rows = bv._rows("21:00:00.000", "RX", 90, [("ZENOH", "declare #1 = a"), ("CMD", "c" * 200)])
-        a = hud.netlog(self.NAMES, 1, "status", rows, 2, ("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), (78, 132, 142, 188), 74, 1)
-        b = hud.netlog(self.NAMES, 3, "status", bv.console_rows("[    1.000000] 电机 line"), 2, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82, 0)
+        a = hud.netlog(self.NAMES, 1, "status", rows, 2)
+        b = hud.netlog(self.NAMES, 3, "status", bv.console_rows("[    1.000000] 电机 line"), 2, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82)
         c = hud.netlog(self.NAMES, 2, "waiting", [], 2)
         for p in (a, b, c):
             self.assertEqual((p.w, len(p.tab_rects)), (610, 5))

@@ -290,8 +290,8 @@ KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 294, 295, 296, 297, 2
 
 
 class More(tuple):
-    """A row that continues the one before it (a packet's further messages, the rest of a long line). When such rows
-    are at the top of the view, the row they belong to is held above them."""
+    """A row that continues the one before it (a packet's further messages, the rest of a long line): it is in
+    that row's group."""
 
 
 def _rows(t, direction, length, decoded):
@@ -330,16 +330,25 @@ def run_dir():
 
 
 class PacketLog:
-    """The packets of one of the bus panel's tabs: rows of (time, direction, length, protocol, what it says),
-    newest last, and the place the view is scrolled to. A subclass's thread reads its source and add()s rows."""
+    """The rows of one of the bus panel's tabs, newest last, and the place the view is scrolled to. A subclass's
+    thread reads its source and add()s rows of (time, direction, length, protocol or source, text).
+
+    Rows are kept in groups, the way the oracle project's tree (~/ov-wt/oracle/oracle/web) keeps rows under a
+    heading: a group's first columns (LABEL of them: its time and where it came from) are its label, shown once, on
+    the group's first row. While a group's rows scroll through the top of the view its label stays on the top row,
+    as a heading of that tree stays at the top until its own rows have gone by and the next heading takes its place.
+    A group is a packet with all its messages, or (JOIN) a run of lines with the same label; a line with no label
+    of its own belongs to the label before it."""
     CAP = 4000          # lines kept per tab; older ones are dropped
     SOURCE, WAITING, UNIT = "packets", "waiting for packets", "packets"
+    LABEL, JOIN = 3, False
 
     def __init__(self):
-        self.rows = collections.deque(maxlen=self.CAP)
+        self.rows = collections.deque(maxlen=self.CAP)      # (group number, the group's label, the row's other columns)
         self.lock = threading.Lock()
         self.back = 0       # rows between the newest packet and the bottom of the view; 0 follows new packets
-        self.seen = 0       # packets read since the viewer started (the rows kept are the last CAP of them)
+        self.seen = 0       # rows read since the viewer started (the rows kept are the last CAP of them)
+        self.group, self.label = 0, ("",) * self.LABEL
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -353,35 +362,36 @@ class PacketLog:
             time.sleep(0.25)
 
     def add(self, got):
-        if got:
-            with self.lock:
-                self.rows.extend(got)
-                self.seen += len(got)
-                if self.back:                    # scrolled back: the view stays on the packets it shows
-                    self.back = min(len(self.rows), self.back + len(got))
+        if not got:
+            return
+        with self.lock:
+            for r in got:
+                label = tuple(r[:self.LABEL])
+                if not (isinstance(r, More) or (self.JOIN and (label == self.label or not any(label)))):
+                    self.group, self.label = self.group + 1, label
+                self.rows.append((self.group, self.label, tuple(r[self.LABEL:])))
+            self.seen += len(got)
+            if self.back:                    # scrolled back: the view stays on the rows it shows
+                self.back = min(len(self.rows), self.back + len(got))
 
     def scroll(self, rows):
-        """Move the view: positive towards older packets. At the newest it follows new ones again."""
+        """Move the view: positive towards older rows. At the newest it follows new ones again."""
         with self.lock:
             self.back = max(0, min(len(self.rows), self.back + rows))
 
     def view(self, n):
-        """The n rows in view, a status line, and how many of the first rows are held there (0 or 1): when the view
-        begins part-way through a packet or a long line, its first row (time, source) takes the top row and the rest
-        scroll under it, as the headers of the oracle tree do."""
+        """The n rows in view and a status line. A row shows its group's label if it is the group's first row in
+        view; the others leave those columns empty. So the top row always carries the label of the group there."""
         with self.lock:
             total = len(self.rows)
             self.back = min(self.back, max(0, total - n))
             end = total - self.back
-            start = max(0, end - n)
-            rows, stuck = list(itertools.islice(self.rows, start, end)), 0
-            if rows and isinstance(rows[0], More):
-                head = start
-                while head > 0 and isinstance(self.rows[head], More):
-                    head -= 1
-                rows[0], stuck = self.rows[head], 1
+            rows, last = [], None
+            for group, label, rest in itertools.islice(self.rows, max(0, end - n), end):
+                rows.append((label if group != last else ("",) * self.LABEL) + rest)
+                last = group
             where = "live" if not self.back else f"{end} of {total}, scroll down for newer"
-            return rows, (f"{self.SOURCE}   {max(self.seen, total)} {self.UNIT}   {where}" if total else self.WAITING), stuck
+            return rows, f"{self.SOURCE}   {max(self.seen, total)} {self.UNIT}   {where}" if total else self.WAITING
 
 
 class WifiLog(PacketLog):
@@ -484,6 +494,7 @@ class TextLog(PacketLog):
     starts (not a whole run's output), then line by line, and from the beginning when the file is started again."""
     FILE, ROWS = "", staticmethod(lambda line: [])
     UNIT = "lines"
+    LABEL, JOIN = 4, True       # a line's label is its time and who wrote it; lines that share it are one group
     FIRST = 200000          # bytes of the file read at the start
 
     def __init__(self, run=None):
@@ -661,12 +672,12 @@ class Overlay:
             progs, groups, lines = src.bus()
             names = ["firmware bus", "monitor", "wifi", "console", "emulator"]
             if self.bus_tab in self.nets:
-                rows, status, stuck = self.nets[self.bus_tab].view(hud.NET_ROWS)
+                rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
                 if self.bus_tab >= 3:        # console, emulator: a time, who or what kind, the line
                     heads = ("TIME", "", "", "FROM" if self.bus_tab == 3 else "KIND", "LINE")
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82, stuck)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82)
                 else:
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), (78, 132, 142, 188), 74, stuck)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k)
                 regions.append(("bus", panel.body, "scroll", self.scroll))
             else:
                 panel = hud.bus(names, 0, progs, groups, lines, k)
