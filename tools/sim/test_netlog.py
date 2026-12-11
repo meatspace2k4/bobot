@@ -133,6 +133,15 @@ class Wifi(unittest.TestCase):
         for ln in ("", "21:00:00 TX 3 aabbcc", "21:00:00 TX ctrl 1 00", "21:00:00 RX data 1 zz"):
             self.assertEqual(bv._parse_wlan(ln, nd.AppLink()), [], ln)
 
+    def test_the_models_log_format(self):
+        """x5emu fbfcb73: TIME DIR KIND LENGTH HEX, arrows and 0/1, the whole frame."""
+        self.assertEqual(bv._parse_wlan("21:06:26.123 < 1 30 " + mgmt(11, struct.pack("<HHH", 0, 1, 0)).hex(), nd.AppLink()),
+                         [("21:06:26.123", "TX", "30", "802.11", "authentication  02:00:00:be:71:01 -> 9c:12:34:56:78:01  algorithm 0 step 1 status 0")])
+        f = eth(STA, AP, 0x0800, udp((192, 168, 7, 1), 9007, (192, 168, 7, 2), 50000, b"ucp:ack"))
+        self.assertEqual(bv._parse_wlan(f"21:06:27.000 > 0 {len(f)} {f.hex()}", nd.AppLink()),
+                         [("21:06:27.000", "RX", str(len(f)), "UCP", "handshake: ack")])
+        self.assertEqual(bv._parse_wlan("21:06:27.000 > 2 1 00", nd.AppLink()), [])
+
     def test_the_models_own_log_lines(self):
         """x5_lz110.c aic_wlan_log: no time, direction as an arrow, the first 48 bytes."""
         auth = mgmt(11, struct.pack("<HHH", 0, 2, 0))

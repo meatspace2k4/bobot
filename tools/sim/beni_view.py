@@ -296,22 +296,23 @@ def _rows(t, direction, length, decoded):
 
 
 def _parse_wlan(ln, link):
-    """An x5emu run/wlan.log line (the Wi-Fi station's tap: 'TIME TX|RX data|mgmt LENGTH HEX') -> rows. TX is the
-    station to the X5's access point, RX the other way; data is an 802.3 frame, mgmt an 802.11 management frame."""
-    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+(TX|RX)\s+(data|mgmt)\s+(\d+)\s+((?:[0-9a-fA-F]{2})*)$", ln.strip())
+    """A line of x5emu's run/wlan.log (the Wi-Fi model's frame log, x5_lz110.c aic_wlan_log) -> rows:
+        TIME DIR KIND LENGTH HEX     DIR: '>' the model to the station (from the X5, shown RX), '<' the station to the
+                                     model (TX); KIND: 0 an 802.3 data frame, 1 an 802.11 management frame.
+    TX/RX and data/mgmt are read as well. The model's first format, '> kind=K len=N HEX' with no time and the frame cut
+    to 48 bytes, is still read (a board started before the format changed writes it): its time is when it was read here."""
+    ln = ln.strip()
+    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+(TX|RX|<|>)\s+(data|mgmt|0|1)\s+(\d+)\s+((?:[0-9a-fA-F]{2})*)$", ln)
     if m:
         t, dirn, kind, length, hexs = m.groups()
     else:
-        # The Wi-Fi model's own log (x5_lz110.c aic_wlan_log): '> kind=K len=N HEX', no time, the first 48 bytes
-        # of the frame. '>' is the model to the station (from the X5), '<' the station to the model; kind 1 is
-        # management. The time shown is when the line was read here.
-        m = re.search(r"^([<>]) kind=([01]) len=(\d+) ((?:[0-9a-fA-F]{2})*)$", ln.strip())
+        m = re.search(r"^([<>]) kind=([01]) len=(\d+) ((?:[0-9a-fA-F]{2})*)$", ln)
         if not m:
             return []
-        t, dirn, kind = time.strftime("%H:%M:%S"), "RX" if m.group(1) == ">" else "TX", "mgmt" if m.group(2) == "1" else "data"
-        length, hexs = m.group(3), m.group(4)
+        t, (dirn, kind, length, hexs) = time.strftime("%H:%M:%S"), m.groups()
+    dirn = {">": "RX", "<": "TX"}.get(dirn, dirn)
     frame = bytes.fromhex(hexs)
-    rows = _rows(t, dirn, length, netdecode.mgmt(frame) if kind == "mgmt" else netdecode.ethernet(frame, link, dirn))
+    rows = _rows(t, dirn, length, netdecode.mgmt(frame) if kind in ("mgmt", "1") else netdecode.ethernet(frame, link, dirn))
     if len(frame) < int(length):             # a cut frame: what is decoded is from its start only
         rows = [r[:4] + (f"{r[4]}  (log has its first {len(frame)} B)",) for r in rows]
     return rows
