@@ -46,7 +46,8 @@ class BeniViewer:
         self.yaw = collections.deque(maxlen=STRIP)
         self.next_ui = 0.
         # Offscreen context first: creating it after the viewer is up hangs under mjpython.
-        self.inset = mujoco.Renderer(sim.m, INSET_H, INSET_W) if inset else None
+        from beni_sim import sized_renderer          # here, not at the top: beni_sim imports this module
+        self.inset = sized_renderer(sim.m, INSET_H, INSET_W) if inset else None
         self.v = mjviewer.launch_passive(sim.m, sim.d, key_callback=self._key,
                                          show_left_ui=False, show_right_ui=False)
         self.base = mujoco.mj_name2id(sim.m, mujoco.mjtObj.mjOBJ_BODY, "base_link")

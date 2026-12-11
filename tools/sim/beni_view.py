@@ -19,7 +19,7 @@ import mujoco
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from beni_sim import Sim, DT, DECIMATION, use_scene
+from beni_sim import Sim, DT, DECIMATION, use_scene, sized_renderer
 from twin_view import TwinSource
 from beni_firmware import FirmwareSource, BoardSource
 import devconsole
@@ -1216,7 +1216,7 @@ class Overlay:
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         self.rows_next, self.rows_for, self.rows_made = 0., None, ([], "")
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
-        self.inset = mujoco.Renderer(sim.m, self.INSET_H, self.INSET_W)
+        self.inset = sized_renderer(sim.m, self.INSET_H, self.INSET_W)
         self.speed = collections.deque(maxlen=STRIP)
         self.yaw = collections.deque(maxlen=STRIP)
         self.next_ui = 0.
