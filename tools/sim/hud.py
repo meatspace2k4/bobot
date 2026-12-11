@@ -126,17 +126,22 @@ NET_ROWS = 16     # packet rows the network-log tab shows at once
 
 
 def tab_row(p, pad, names, chosen):
-    """The bus panel's title row as tab labels, the chosen one boxed. Leaves their rectangles (x, y, w, h from the
-    panel's top left) in p.tab_rects, for the Glass window to take clicks on. Returns where the row ends."""
-    x, p.tab_rects = pad, []
+    """The bus panel's title row as tab labels, the chosen one boxed. A name ending in * is drawn with a star after
+    it (its list is scrolled away from the newest row); every tab has the room for one, so a star coming or going
+    moves nothing. Leaves the tabs' rectangles (x, y, w, h from the panel's top left) in p.tab_rects, for the Glass
+    window to take clicks on. Returns where the row ends."""
+    x, p.tab_rects, star = pad, [], width("*", 13, bold=True)
     for i, n in enumerate(names):
+        marked, n = n.endswith("*"), n.rstrip("*")
         nw = width(n, 13, bold=True)
         if i == chosen:
-            p.box(x - 6, pad - 5, nw + 12, 22, (36, 58, 96), 5)
+            p.box(x - 6, pad - 5, nw + star + 13, 22, (36, 58, 96), 5)
         p.text(x, pad - 2, n, 13, INK if i == chosen else DIM, bold=True)
-        p.tab_rects.append((x - 6, pad - 5, nw + 12, 22))
-        x += nw + 18
-    return x
+        if marked:
+            p.text(x + nw + 1, pad - 2, "*", 13, AMBER, bold=True)
+        p.tab_rects.append((x - 6, pad - 5, nw + star + 13, 22))
+        x += nw + star + 13
+    return x + 4
 
 
 @kept

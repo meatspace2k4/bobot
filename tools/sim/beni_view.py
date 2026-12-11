@@ -374,6 +374,8 @@ class PacketLog:
             if self.back:                    # scrolled back: the view stays on the rows it shows
                 self.back = min(len(self.rows), self.back + len(got))
 
+    following = property(lambda self: self.back == 0, doc="Whether the view is at the newest row and follows new ones.")
+
     def scroll(self, rows):
         """Move the view: positive towards older rows. At the newest it follows new ones again."""
         with self.lock:
@@ -650,9 +652,12 @@ class BlackboxLog:
         self.open, self.detail, self.up = None, [], []           # the opened message (an index into shown), its rows, their parents
         self.top, self.kept = 0, 0             # first row in view (an opened message's rows count); the place the list was opened from
         self.on_rows = []                      # what each row in view is: ("msg", index into shown), ("topic", name or None), or None
+        self.n = 16                            # rows the view was last asked for
         self.cache = {}
 
     rows = property(lambda self: range(self.total()))      # as PacketLog.rows, for its length
+    following = property(lambda self: self.listing or self.top >= self.total() - self.n,
+                         doc="Whether the view is at the recording's last rows.")
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -686,8 +691,9 @@ class BlackboxLog:
                 at += len(line)
         with self.lock:
             self.path, self.stamp, self.all, self.counts, self.first = path, (path, st.st_size, st.st_mtime), index, counts, first
-            self.topic, self.listing, self.open, self.detail, self.up, self.top = None, False, None, [], [], 0
+            self.topic, self.listing, self.open, self.detail, self.up = None, False, None, [], []
             self.shown, self.cache = index, {}
+            self.top = len(index)          # a recording opens at its end, as the live tabs open at the newest row (view() places it)
 
     def load(self, entry):
         """The message at an index entry, decoded. The last few hundred are kept: the view asks for the same rows
@@ -775,6 +781,7 @@ class BlackboxLog:
             if not self.all:
                 return [], self.WAITING
             name = os.path.basename(self.path).replace(".ndjson", "")
+            self.n = n
             self.top = max(0, min(self.top, max(0, self.total() - n)))
             rows, self.on_rows = [], []
             if self.listing:
@@ -944,6 +951,7 @@ class Overlay:
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups, lines = src.bus()
             names = ["firmware bus", "monitor", "wifi", "console", "emulator", "blackbox"]
+            names = [n + ("" if self.nets.get(i) is None or self.nets[i].following else "*") for i, n in enumerate(names)]     # * : scrolled away from the newest
             if self.bus_tab in self.nets:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
                 net = self.nets[self.bus_tab]

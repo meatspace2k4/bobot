@@ -412,6 +412,7 @@ class Blackbox(unittest.TestCase):
         self.write("sortie_0002.ndjson", lines)
         self.box = bv.BlackboxLog(run=self.dir.name)
         self.box.poll()
+        self.box.scroll(1000)                                # these tests start from the recording's first message
 
     def tearDown(self):
         self.dir.cleanup()
@@ -420,6 +421,17 @@ class Blackbox(unittest.TestCase):
         with open(os.path.join(self.dir.name, "blackbox", name), "w") as f:
             for o in objs:
                 f.write(json.dumps(o, separators=(",", ":")) + "\n")
+
+    def test_it_opens_at_the_end_and_is_starred_when_scrolled_away(self):
+        self.box = bv.BlackboxLog(run=self.dir.name)
+        self.box.poll()
+        self.assertEqual(self.box.view(4)[0][-1][0], "22.900")
+        self.assertTrue(self.box.following)
+        self.box.scroll(1)
+        self.box.view(4)
+        self.assertFalse(self.box.following)
+        self.box.click_head(100)                             # the list of topics is not a place in the recording
+        self.assertTrue(self.box.following)
 
     def test_the_newest_recording_one_line_a_message(self):
         rows, status = self.box.view(4)
@@ -542,6 +554,22 @@ class Panels(unittest.TestCase):
             self.assertIsNotNone(p.image)
         self.assertEqual(a.h, c.h)                    # the panel does not change size with what it shows
         self.assertLess(a.tab_rects[-1][0] + a.tab_rects[-1][2], 610)      # the tabs fit the title row
+
+    def test_a_star_on_a_tab_moves_nothing(self):
+        import hud
+        plain = hud.netlog(self.NAMES, 1, "status", [], 2)
+        starred = hud.netlog([n + "*" if i in (1, 3, 5) else n for i, n in enumerate(self.NAMES)], 1, "status", [], 2)
+        self.assertEqual(plain.tab_rects, starred.tab_rects)
+        self.assertNotEqual(plain.rep.TIFFRepresentation(), starred.rep.TIFFRepresentation())     # and it is drawn
+
+    def test_which_tabs_are_starred(self):
+        net = bv.PacketLog()
+        self.assertTrue(net.following)                       # nothing yet: nothing to be behind
+        net.add([(str(i), "RX", "1", "", "") for i in range(40)])
+        net.scroll(5)
+        self.assertFalse(net.following)
+        net.scroll(-5)
+        self.assertTrue(net.following)
 
     def test_the_firmware_bus_panel_keeps_its_tabs(self):
         import hud
