@@ -65,6 +65,8 @@ def watchdog_tripped(now, last):
 
 
 def i16(v):
+    if v != v:                   # no number from the physics for this step (see Body.counts): the field reads 0
+        return 0
     return max(-32768, min(32767, int(round(v))))
 
 
@@ -82,7 +84,9 @@ class Body:
         self.jq = {n: m.jnt_qposadr[m.joint(n).id] for n in JOINTS}
         self.jv = {n: m.jnt_dofadr[m.joint(n).id] for n in JOINTS}
         self.ja = {n: next(a for a in range(m.nu) if m.actuator_trnid[a, 0] == m.joint(n).id) for n in JOINTS}
-        self.lim = {n: beni_sim.MOTOR[n].get("sim_lim", beni_sim.MOTOR[n]["lim"]) for n in JOINTS}
+        self.lim = {n: beni_sim.MOTOR[n].get("sim_lim", beni_sim.MOTOR[n]["lim"]) for n in JOINTS}      # on the joint: motor and spring
+        self.motor_lim = {n: beni_sim.MOTOR[n]["lim"] for n in JOINTS}                                  # the motor's own
+        self.out = {n: 0. for n in JOINTS}          # the torque each motor is making, Nm: what its ESC's current reports
         self.spring = {n: beni_sim.MOTOR[n]["spring"] for n in JOINTS if beni_sim.MOTOR[n].get("spring")}
         self.motor = motor
         # the head turns against the friction the firmware's own head controller is tuned for
@@ -107,12 +111,17 @@ class Body:
         with self.lock:
             self.d.qpos[:], self.d.qvel[:] = qpos, qvel
             self.d.ctrl[:] = 0
+            self.out = {n: 0. for n in JOINTS}
             mujoco.mj_forward(self.m, self.d)
             self.snap = self.snapshot()
 
     def snapshot(self):
         d = self.d
-        return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(d.ctrl[self.ja[n]])) for n in JOINTS}
+        # The torque reported is the motor's (its ESC measures the motor's current), not the joint's: a knee also has
+        # the leg's parallel spring on it, which no ESC sees. md_control adds its own figure for that spring to the
+        # knee torque it is told (off_ground_detector, chassis_fsm pickup: the leg's support force from hip and knee
+        # torque); told the spring as well, it counted it twice and the support force never read as the leg hanging.
+        return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(self.out[n])) for n in JOINTS}
 
     def tick(self, dt, control=True):
         """Advance the body by dt s. control: this is md_control's command on the clock line (those are counted in
@@ -133,6 +142,7 @@ class Body:
                     if n in self.damp:                      # ESC mode 9, from the speed its state frame reports
                         c = self.motor[n]
                         t = mode9_current(i16(d.qvel[self.jv[n]] * c["ratio"] * SPEED)) * c["ratio"] / c["kt"]
+                    t = self.out[n] = max(-self.motor_lim[n], min(self.motor_lim[n], t))       # the motor's own torque
                     if n in self.spring:
                         a = d.qpos[self.jq[n]] - 1.0
                         t += self.spring[n] * (.22 * math.sin(a) + .15 * math.sin(2 * a))
@@ -236,6 +246,23 @@ class Body:
             elif wait < -.05:
                 nxt = time.monotonic()
 
+    def counts(self, n, q):
+        """Joint n's position as the frame's signed 32-bit count.
+
+        A position past the field's range wraps, as a 32-bit register does (ASSUMED of the ESC's counter; its
+        firmware's handling of overflow has not been read). One the physics cannot give a number for (MuJoCo went
+        unstable and has NaN for a step before it resets itself) repeats the last count: an encoder has no such
+        reading. Before this, either case raised in the line's thread and the leg's ESCs went silent for good, so
+        the robot could not stand again after the body was reset."""
+        c = self.motor[n]
+        last = self.__dict__.setdefault("last_counts", {})
+        x = (q - c.get("reset_pos", 0.)) * c["ratio"] * COUNTS
+        if x != x or x in (float("inf"), float("-inf")):
+            return last.get(n, 0)
+        v = (int(round(x)) + 0x80000000) % 0x100000000 - 0x80000000
+        last[n] = v
+        return v
+
     def state(self, n, ident, faults=0):
         """Type 0x12 state frame for joint n (ESC FUN_4a8c; field scales from md_control)."""
         import v1core
@@ -243,7 +270,7 @@ class Body:
         q, qd, tq = self.snap[n]
         f = bytearray(24)
         f[0] = ident | 1 << 6
-        struct.pack_into("<i", f, 1, int(round((q - c.get("reset_pos", 0.)) * c["ratio"] * COUNTS)))
+        struct.pack_into("<i", f, 1, self.counts(n, q))
         struct.pack_into("<h", f, 5, i16(qd * c["ratio"] * SPEED))
         struct.pack_into("<h", f, 7, i16(tq * c["kt"] / c["ratio"]))
         struct.pack_into("<H", f, 22, faults)
