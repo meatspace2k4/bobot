@@ -170,7 +170,7 @@ def bus(names, chosen, sub, groups, lines, dots):
 
 @kept
 def netlog(names, chosen, sub, rows, dots):
-    """The bus panel's other tab: the network log. rows of (time, direction, length, protocol, what the packet says), newest
+    """The bus panel's packet tabs (monitor, wifi). rows of (time, direction, length, protocol, what the packet says), newest
     last, NET_ROWS of them at most. Same width and title row as bus(); five columns."""
     row, pad, w = 14, 12, 610
     x_dir, x_len, x_sum, x_pay = pad + 78, pad + 132, pad + 142, pad + 188

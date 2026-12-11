@@ -1,13 +1,13 @@
-"""Turns the network log's raw packets into what they say, a line per message, the way a packet analyser does.
+"""Turns the bus panel's raw packets into what they say, a line per message, the way a packet analyser does.
 
-Three kinds of packet reach the viewer's bus panel (network log and wifi tabs):
+Three kinds of packet reach the viewer's bus panel (monitor and wifi tabs):
 
-  app link   UDP datagrams between the phone-app side and the X5 (x5emu's run/applink.log). Layers: UCP (reliable
+  app link   UDP datagrams between the phone-app side and the X5 (port 9007, on the A350 link or over wifi). Layers: UCP (reliable
              transport: handshake strings, then segments with ack and sequence numbers) -> zenoh link frames ->
              zenoh session and network messages (declarations, PUTs on app/... and device/... topics) -> the
              command's protobuf fields. Decoded with the SDK's own clean-room decoders (BeniBust-main/sdk/freewheel:
              transport, zenoh, zenoh_session, zenoh_pico, cmd_proto), the same ones its capture tool uses.
-  xchip      the X5's bus fragments to the camera board over USB (x5emu's run/a350dev.log). The 22-byte fragment
+  xchip      the X5's bus fragments to the camera board over USB (md_usb, from the camera-board model's monitor socket). The 22-byte fragment
              header is laid out in x5emu/xchip.md; the topic follows it, then the payload.
 
   wifi       frames between the X5's own access point (wlan1) and the host-side station, as x5emu's station script

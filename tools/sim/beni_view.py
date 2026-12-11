@@ -13,7 +13,7 @@ in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the r
 
 usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
 """
-import argparse, collections, csv, glob, math, os, re, sys, threading, time
+import argparse, collections, csv, glob, math, os, re, socket, struct, sys, threading, time
 
 import mujoco
 import numpy as np
@@ -290,42 +290,9 @@ KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 294, 295, 296, 297, 2
 
 
 def _rows(t, direction, length, decoded):
-    """A packet's rows for the network log: (time, direction, length, protocol, what it says). A packet that
+    """A packet's rows for a packet tab: (time, direction, length, protocol, what it says). A packet that
     carries several messages gives a row for each; the length is on the first."""
     return [(t, direction, str(length) if i == 0 else "", proto, text) for i, (proto, text) in enumerate(decoded)]
-
-
-def _parse_usb(ln):
-    """An x5emu run/a350dev.log line -> rows. The X5's bus fragments over USB, and the relay's connection notes."""
-    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+\[md_usb\]\s+ch(\d)\s+(OUT|IN)\s+(\d+)\s*B:\s*((?:[0-9a-fA-F]{2})*)$", ln)
-    if m:
-        t, ch, dirn, length, hexs = m.groups()
-        # md_usb OUT = X5 -> host (from the robot, RX); IN = host -> X5 (TX)
-        return _rows(t, "RX" if dirn == "OUT" else "TX", length, netdecode.xchip(bytes.fromhex(hexs)))
-    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+udp relay:\s*(.*)", ln)
-    if m:
-        return [(m.group(1), "--", "", "RELAY", m.group(2).strip())]
-    return []
-
-
-def _parse_mdusb(ln):
-    """An x5emu run/mdusb.log line (the camera-board model's tap of every USB bus fragment, whole:
-    'TIME TX|RX chN LENGTH HEX') -> rows. TX is to the X5, RX from it."""
-    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+(TX|RX)\s+ch\d\s+(\d+)\s+((?:[0-9a-fA-F]{2})*)$", ln.strip())
-    if not m:
-        return []
-    t, dirn, length, hexs = m.groups()
-    return _rows(t, dirn, length, netdecode.xchip(bytes.fromhex(hexs)))
-
-
-def _parse_applink(ln, link):
-    """An x5emu run/applink.log line (the relay's tap: 'TIME TX|RX LENGTH HEX') -> rows, decoded by `link`
-    (a netdecode.AppLink, which remembers the session's declarations)."""
-    m = re.search(r"^(\d\d:\d\d:\d\d(?:\.\d+)?)\s+(TX|RX)\s+(\d+)\s+((?:[0-9a-fA-F]{2})*)$", ln.strip())
-    if not m:
-        return []
-    t, dirn, length, hexs = m.groups()
-    return _rows(t, dirn, length, link.decode(dirn, bytes.fromhex(hexs)))
 
 
 def _parse_wlan(ln, link):
@@ -350,76 +317,39 @@ def _parse_wlan(ln, link):
     return rows
 
 
-class NetLog:
-    """Tails the emulator's network logs and keeps a scrollable list of packet lines for the Network tab.
-    Read-only, so it never disturbs the board. Prefers x5emu's run/applink.log (the app link's UDP datagrams both
-    ways, once the relay's tap is on); otherwise run/a350dev.log (the X5<->A350 USB frames, robot->host). Point
-    $X5_RUN at the run directory; the default is the x5emu checkout beside bobot."""
-    CAP = 4000
+def run_dir():
+    """x5emu's run directory, where the emulator's sockets and logs are ($X5_RUN, else the checkout beside bobot)."""
+    return os.environ.get("X5_RUN") or os.path.expanduser("~/Developer/beni-re/x5emu/run")
 
-    def __init__(self, run_dir=None, wifi=False):
-        """wifi: this is the wifi tab's log (run/wlan.log, the Wi-Fi station's frames) instead of the network log's."""
-        run = run_dir or os.environ.get("X5_RUN") or os.path.expanduser("~/Developer/beni-re/x5emu/run")
-        self.applink, self.usb = os.path.join(run, "applink.log"), os.path.join(run, "a350dev.log")
-        self.wlan = os.path.join(run, "wlan.log") if wifi else None
-        self.mdusb = os.path.join(run, "mdusb.log")
-        self.sources = set()
+
+class PacketLog:
+    """The packets of one of the bus panel's tabs: rows of (time, direction, length, protocol, what it says),
+    newest last, and the place the view is scrolled to. A subclass's thread reads its source and add()s rows."""
+    CAP = 4000
+    SOURCE, WAITING = "packets", "waiting for packets"
+
+    def __init__(self):
         self.rows = collections.deque(maxlen=self.CAP)
         self.lock = threading.Lock()
         self.back = 0       # rows between the newest packet and the bottom of the view; 0 follows new packets
+        self.seen = 0       # packets read since the viewer started (the rows kept are the last CAP of them)
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        pos = {}
         while True:
             try:
-                self.poll(pos)
-            except Exception as e:                   # one bad line must not end the log
-                print(f"network log: {type(e).__name__}: {e}", flush=True)
+                self.poll()
+            except Exception as e:                   # one bad packet must not end the log
+                print(f"{self.SOURCE}: {type(e).__name__}: {e}", flush=True)
             time.sleep(0.25)
 
-    def poll(self, pos):
-        """Read what the log files have gained since the last call. pos carries the place in each file and the app
-        link's decoder between calls. The network log reads all of its files; packets appear as they are read."""
-        if self.wlan:
-            return self.read(pos, self.wlan, "wifi station", lambda r: _parse_wlan(r, pos["link"]))
-        self.read(pos, self.applink, "app link", lambda r: _parse_applink(r, pos["link"]))
-        whole = os.path.exists(self.mdusb)
-        self.read(pos, self.mdusb, "usb bus", _parse_mdusb)
-        # a350dev.log has the first 20 fragments of a run, cut to 48 bytes: used for them only when the whole-frame
-        # tap is not there. The relay's notes are read from it either way.
-        self.read(pos, self.usb, "usb bus", lambda r: [x for x in _parse_usb(r) if not whole or x[3] == "RELAY"])
-
-    def read(self, pos, path, source, parse):
-        try:
-            sz = os.path.getsize(path)
-        except OSError:
-            return
-        start = pos.get(path)
-        if start is None or start > sz:          # first read, or the file was started again: from its beginning,
-            start = 0                            # since later packets are read by what earlier ones declared
-            if path in (self.applink, self.wlan):
-                pos["link"] = netdecode.AppLink()    # one decoder for the file: it carries the session's state
-        try:
-            with open(path, "rb") as f:
-                f.seek(start)
-                data = f.read()
-        except OSError:
-            return
-        text = data.decode("latin1", "replace")
-        rows = text.split("\n")
-        if not text.endswith("\n"):              # keep a partial last line for next time
-            rows, tail = rows[:-1], rows[-1]
-            pos[path] = start + len(data) - len(tail.encode("latin1"))
-        else:
-            pos[path] = start + len(data)
-        got = [p for r in rows for p in parse(r)]
+    def add(self, got):
         if got:
             with self.lock:
-                self.sources.add(source)
                 self.rows.extend(got)
+                self.seen += len(got)
                 if self.back:                    # scrolled back: the view stays on the packets it shows
                     self.back = min(len(self.rows), self.back + len(got))
 
@@ -436,8 +366,91 @@ class NetLog:
             end = total - self.back
             rows = list(self.rows)[max(0, end - n):end]
             where = "live" if not self.back else f"{end} of {total}, scroll down for newer"
-            waiting = "waiting for x5emu's run/wlan.log (the Wi-Fi station's tap)" if self.wlan else "waiting for packets"
-            return rows, f"{' + '.join(sorted(self.sources)) or 'packets'}   {total} packets   {where}" if total else waiting
+            return rows, f"{self.SOURCE}   {max(self.seen, total)} packets   {where}" if total else self.WAITING
+
+
+class WifiLog(PacketLog):
+    """The wifi tab: the frames between the X5's access point and the host-side station, tailed read-only from
+    x5emu's run/wlan.log (the Wi-Fi socket itself takes one client, the station)."""
+    SOURCE, WAITING = "wifi", "waiting for x5emu's run/wlan.log (the Wi-Fi model's frame log)"
+
+    def __init__(self, run=None):
+        super().__init__()
+        self.path, self.at, self.link = os.path.join(run or run_dir(), "wlan.log"), None, None
+
+    def poll(self):
+        """Read what the file has gained since the last call."""
+        try:
+            sz = os.path.getsize(self.path)
+        except OSError:
+            return
+        if self.at is None or self.at > sz:      # first read, or the file was started again: from its beginning,
+            self.at = 0                          # since later packets are read by what earlier ones declared
+            self.link = netdecode.AppLink()
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.at)
+                data = f.read()
+        except OSError:
+            return
+        text = data.decode("latin1", "replace")
+        lines = text.split("\n")
+        tail = "" if text.endswith("\n") else lines.pop()        # a partial last line waits for next time
+        self.at += len(data) - len(tail.encode("latin1"))
+        self.add([p for ln in lines for p in _parse_wlan(ln, self.link)])
+
+
+class A350Log(PacketLog):
+    """The monitor tab: every frame the emulator's camera-board model carries between the X5 and the A350,
+    read from its monitor socket (x5emu lab/a350dev.py, run/a350mon.sock; any number of viewers may attach and are
+    only written to). Stream: [u32 BE length][u8 kind][payload]. kind 0 / 1: an Ethernet frame from / to the X5 (the
+    RNDIS link, 192.168.123.x). kind 2, 3 / 4, 5: a bus fragment on md_usb channel 0, 1 from / to the X5."""
+    SOURCE, WAITING = "A350 link", "waiting for x5emu's run/a350mon.sock (the camera-board model's monitor socket)"
+    MAX = 1 << 24
+
+    def __init__(self, run=None):
+        super().__init__()
+        self.path, self.sock = os.path.join(run or run_dir(), "a350mon.sock"), None
+        self.buf, self.link = bytearray(), netdecode.AppLink()
+
+    def poll(self):
+        """Attach if not attached, then read until the model goes away."""
+        if not hasattr(socket, "AF_UNIX"):
+            return
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(self.path)
+        except OSError:
+            s.close()
+            return
+        self.buf, self.link = bytearray(), netdecode.AppLink()       # a new stream: nothing carries over
+        try:
+            while True:
+                data = s.recv(1 << 16)
+                if not data or not self.feed(data):
+                    return
+        finally:
+            s.close()
+
+    def feed(self, data):
+        """Bytes from the socket -> rows. False if the stream is not what it should be (the caller reattaches)."""
+        self.buf += data
+        got = []
+        while len(self.buf) >= 5:
+            n, kind = struct.unpack_from(">IB", self.buf)
+            if n > self.MAX or kind > 5:
+                self.add(got)
+                return False
+            if len(self.buf) < 5 + n:
+                break
+            payload = bytes(self.buf[5:5 + n])
+            del self.buf[:5 + n]
+            now = time.time()
+            t = f"{time.strftime('%H:%M:%S', time.localtime(now))}.{int(now * 1000) % 1000:03d}"
+            dirn = "RX" if kind in (0, 2, 3) else "TX"              # RX: from the X5, as in the other tabs
+            got += _rows(t, dirn, n, netdecode.ethernet(payload, self.link, dirn) if kind < 2 else netdecode.xchip(payload))
+        self.add(got)
+        return True
 
 
 class Overlay:
@@ -447,7 +460,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus, 1 the network log, 2 wifi (self.nets: tab -> its NetLog).
+        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -522,7 +535,7 @@ class Overlay:
         }
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups, lines = src.bus()
-            names = ["firmware bus", "network log", "wifi"]
+            names = ["firmware bus", "monitor", "wifi"]
             if self.bus_tab in self.nets:
                 rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
                 panel = hud.netlog(names, self.bus_tab, status, rows, k)
@@ -540,7 +553,7 @@ class Overlay:
             self.chose(i)
 
     def scroll(self, points):
-        """Main thread: a scroll over the network log, in points, up positive (towards older packets)."""
+        """Main thread: a scroll over a packet tab, in points, up positive (towards older packets)."""
         self.scrolled += points / 14          # a row is 14 points
         rows = int(self.scrolled)
         if rows:
@@ -761,8 +774,8 @@ def run(a, ui):
         bar.addItem_(top)
         show_toggles()
     overlay = Overlay(sim) if ui else None
-    if ui:      # the bus panel's other tabs: the network log and wifi, tailed read-only from x5emu's run/ logs
-        overlay.nets = {1: NetLog(), 2: NetLog(wifi=True)}
+    if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
+        overlay.nets = {1: A350Log(), 2: WifiLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]

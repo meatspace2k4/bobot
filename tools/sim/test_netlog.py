@@ -1,6 +1,6 @@
 """The network-log tab: its packet decoding (netdecode) and its scrolling view.
   .venv-sim/bin/python -m unittest tools/sim/test_netlog.py -v"""
-import os, struct, sys, tempfile, unittest
+import os, shutil, socket, struct, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beni_view as bv
 import netdecode as nd
@@ -13,14 +13,10 @@ SDK = unittest.skipIf(nd.transport is None, "the SDK's decoders are not on this 
 class Usb(unittest.TestCase):
     FRAME = "015043580100010001000000120000001300050000002f7270632f686d732f7265706f72742f7265710101000000"
 
-    def test_a_bus_fragment_from_the_robot(self):
-        self.assertEqual(bv._parse_usb(f"20:34:54   [md_usb] ch0 OUT 46 B: {self.FRAME}"),
-                         [("20:34:54", "RX", "46", "XCHIP", "/rpc/hms/report/req  seq 18  5 B: 0101000000")])
+    def test_a_bus_fragment(self):
+        self.assertEqual(nd.xchip(bytes.fromhex(self.FRAME)), [("XCHIP", "/rpc/hms/report/req  seq 18  5 B: 0101000000")])
 
-    def test_to_the_robot_is_tx(self):
-        self.assertEqual(bv._parse_usb(f"20:34:54.250   [md_usb] ch1 IN 46 B: {self.FRAME}")[0][:3], ("20:34:54.250", "TX", "46"))
-
-    def test_a_frame_the_log_cut_short_says_so(self):
+    def test_a_cut_frame_says_so(self):
         text = nd.xchip(bytes.fromhex(self.FRAME)[:30])[0][1]
         self.assertIn("log has its first 30 B", text)
         self.assertTrue(text.startswith("/rpc/hms…"), text)
@@ -32,19 +28,11 @@ class Usb(unittest.TestCase):
     def test_not_a_bus_fragment_stays_bytes(self):
         self.assertEqual(nd.xchip(b"\x00\x01\x02"), [("USB", "000102")])
 
-    def test_the_relay_note(self):
-        self.assertEqual(bv._parse_usb("19:40:02 udp relay: host program at port 51000"),
-                         [("19:40:02", "--", "", "RELAY", "host program at port 51000")])
-
-    def test_other_lines_are_not_packets(self):
-        for ln in ("", "19:40:41 a350: started", "20:35:03   [adbd] CNXN from host", "19:40:41 [md_usb] ch0 OUT 3 B: zz"):
-            self.assertEqual(bv._parse_usb(ln), [], ln)
-
 
 class AppLink(unittest.TestCase):
     def test_handshake_and_leave(self):
         link = nd.AppLink()
-        self.assertEqual(bv._parse_applink("20:33:55.672 TX 8 7563703a73796e63", link), [("20:33:55.672", "TX", "8", "UCP", "handshake: sync")])
+        self.assertEqual(link.decode("TX", b"ucp:sync"), [("UCP", "handshake: sync")])
         self.assertEqual(link.decode("RX", b"ucp:ack"), [("UCP", "handshake: ack")])
         self.assertEqual(link.decode("TX", b"ucp:leav"), [("UCP", "session closed (leave)")])
 
@@ -58,20 +46,18 @@ class AppLink(unittest.TestCase):
 
     @SDK
     def test_a_command_reads_as_its_fields(self):
-        """The whole of a real session: the parameter query for Ego (group 1, parameter 5) reads as that."""
+        """The whole of a real session (captured on the relay): the parameter query for Ego (group 1, parameter 5)
+        reads as that."""
         link, rows = nd.AppLink(), []
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "applink_session.log")) as f:
             for ln in f:
-                rows += bv._parse_applink(ln, link)
-        cmds = [r[4] for r in rows if r[3] == "CMD"]
-        self.assertEqual(cmds, ["app/cmd/parameter/query_req  seqNum=1 data={modeType=1 paramId=5}",
-                                "app/cmd/common/ping_req  seqNum=2 data={}"])
-        self.assertIn(("ZENOH", "keep-alive"), [r[3:] for r in rows])
-        self.assertEqual(rows[-1][3:], ("UCP", "session closed (leave)"))
-
-    def test_other_lines_are_not_packets(self):
-        for ln in ("", "TX 8 00", "20:01:02 UP 3 aabbcc", "20:01:02 TX 3 zz", "20:01:02 TX 3 abc"):
-            self.assertEqual(bv._parse_applink(ln, nd.AppLink()), [], ln)
+                t, d, n, hx = ln.split()
+                rows += link.decode(d, bytes.fromhex(hx))
+        self.assertEqual([text for proto, text in rows if proto == "CMD"],
+                         ["app/cmd/parameter/query_req  seqNum=1 data={modeType=1 paramId=5}",
+                          "app/cmd/common/ping_req  seqNum=2 data={}"])
+        self.assertIn(("ZENOH", "keep-alive"), rows)
+        self.assertEqual(rows[-1], ("UCP", "session closed (leave)"))
 
 
 AP, STA = bytes.fromhex("9c1234567801"), bytes.fromhex("020000be7101")
@@ -162,21 +148,78 @@ class Wifi(unittest.TestCase):
 
     def test_the_wifi_tab_waits_for_its_file_then_follows_it(self):
         with tempfile.TemporaryDirectory() as d:
-            net, pos = bv.NetLog(run_dir=d, wifi=True), {}
-            with open(os.path.join(d, "applink.log"), "w") as f:          # the other tab's file is not this tab's
-                f.write("20:33:55.672 TX 8 7563703a73796e63\n")
-            net.poll(pos)
-            self.assertEqual(net.view(16), ([], "waiting for x5emu's run/wlan.log (the Wi-Fi station's tap)"))
+            net = bv.WifiLog(run=d)
+            net.poll()
+            self.assertEqual(net.view(16), ([], bv.WifiLog.WAITING))
             with open(os.path.join(d, "wlan.log"), "w") as f:
-                f.write("21:00:00.123 RX mgmt 2 b000\n")
-            net.poll(pos)
-            self.assertEqual(net.view(16)[1], "wifi station   1 packets   live")
+                f.write("21:00:00.123 RX mgmt 2 b000\n21:00:01.000 RX mgmt 2 b0")      # the second line unfinished
+            net.poll()
+            self.assertEqual(net.view(16)[1], "wifi   1 packets   live")
+            with open(os.path.join(d, "wlan.log"), "a") as f:
+                f.write("00\n")
+            net.poll()
+            net.poll()
+            self.assertEqual([r[0] for r in net.view(16)[0]], ["21:00:00.123", "21:00:01.000"])
+            with open(os.path.join(d, "wlan.log"), "w") as f:                          # started again: read again
+                f.write("21:05:00.000 TX mgmt 2 b000\n")
+            net.poll()
+            self.assertEqual(net.view(16)[0][-1][:2], ("21:05:00.000", "TX"))
+
+
+def frame(kind, payload):
+    return struct.pack(">IB", len(payload), kind) + payload
+
+
+class Monitor(unittest.TestCase):
+    """The monitor tab's reader of the camera-board model's socket stream."""
+    BUS = bytes.fromhex(Usb.FRAME)
+
+    def test_frames_become_rows_with_their_direction(self):
+        net = bv.A350Log(run="/nonexistent")
+        ping = eth(AP, STA, 0x0800, udp((192, 168, 123, 2), 40000, (192, 168, 123, 1), 9007, b"ucp:sync"))
+        self.assertTrue(net.feed(frame(2, self.BUS) + frame(4, self.BUS) + frame(1, ping) + frame(0, ping)))
+        rows = net.view(16)[0]
+        self.assertEqual([(r[1], r[2], r[3]) for r in rows],
+                         [("RX", "46", "XCHIP"), ("TX", "46", "XCHIP"), ("TX", str(len(ping)), "UCP"), ("RX", str(len(ping)), "UCP")])
+        self.assertRegex(rows[0][0], r"^\d\d:\d\d:\d\d\.\d{3}$")
+        self.assertEqual(net.view(16)[1], "A350 link   4 packets   live")
+
+    def test_a_frame_split_across_reads(self):
+        net, data = bv.A350Log(run="/nonexistent"), frame(3, self.BUS) + frame(5, self.BUS)
+        for i in range(0, len(data), 7):
+            self.assertTrue(net.feed(data[i:i + 7]))
+        self.assertEqual([r[1] for r in net.view(16)[0]], ["RX", "TX"])
+
+    def test_a_stream_that_is_not_the_monitors_is_given_up(self):
+        net = bv.A350Log(run="/nonexistent")
+        self.assertFalse(net.feed(frame(2, self.BUS) + b"\xff\xff\xff\xff\x00"))      # an impossible length
+        self.assertEqual(len(net.rows), 1)                                              # what came before it is kept
+        self.assertFalse(bv.A350Log(run="/nonexistent").feed(frame(9, b"x")))            # an unknown kind
+
+    def test_it_attaches_to_the_socket_and_waits_without_one(self):
+        d = tempfile.mkdtemp(dir="/tmp")              # a short path: unix socket names are limited in length
+        try:
+            net = bv.A350Log(run=d)
+            net.poll()
+            self.assertEqual(net.view(16), ([], bv.A350Log.WAITING))
+            srv = socket.socket(socket.AF_UNIX)
+            srv.bind(os.path.join(d, "a350mon.sock")); srv.listen(1)
+
+            def model():
+                c, _ = srv.accept()
+                c.sendall(frame(2, self.BUS)); c.close()
+            threading.Thread(target=model, daemon=True).start()
+            net.poll()                                # returns when the model closes
+            self.assertEqual(net.view(16)[0][0][3:], ("XCHIP", "/rpc/hms/report/req  seq 18  5 B: 0101000000"))
+            srv.close()
+        finally:
+            shutil.rmtree(d)
 
 
 class View(unittest.TestCase):
     def log(self, n):
-        net = bv.NetLog(run_dir="/nonexistent")
-        net.rows.extend((str(i), "RX", "1", "", "") for i in range(n))
+        net = bv.PacketLog()
+        net.add([(str(i), "RX", "1", "", "") for i in range(n)])
         return net
 
     def test_it_follows_the_newest(self):
@@ -188,10 +231,12 @@ class View(unittest.TestCase):
         net = self.log(40)
         net.scroll(10)
         self.assertEqual(net.view(16)[0][-1][0], "29")
+        net.add([("40", "RX", "1", "", "")])    # new packets do not move a scrolled-back view
+        self.assertEqual(net.view(16)[0][-1][0], "29")
         net.scroll(1000)                       # no further than the oldest
         self.assertEqual([r[0] for r in net.view(16)[0]], [str(i) for i in range(16)])
         net.scroll(-1000)                      # and back to following
-        self.assertEqual(net.view(16)[0][-1][0], "39")
+        self.assertEqual(net.view(16)[0][-1][0], "40")
         self.assertEqual(net.back, 0)
 
     def test_fewer_packets_than_rows(self):
@@ -199,55 +244,10 @@ class View(unittest.TestCase):
         net.scroll(5)
         self.assertEqual(len(net.view(16)[0]), 3)
 
-
-class Tail(unittest.TestCase):
-    """The reader that follows the emulator's log files."""
-
-    def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.net, self.pos = bv.NetLog(run_dir=self.dir.name), {}
-
-    def tearDown(self):
-        self.dir.cleanup()
-
-    def write(self, name, text, mode="a"):
-        with open(os.path.join(self.dir.name, name), mode) as f:
-            f.write(text)
-
-    def test_no_files_no_rows(self):
-        self.net.poll(self.pos)
-        self.assertEqual(len(self.net.rows), 0)
-
-    def test_usb_log_is_followed_line_by_line(self):
-        frame = Usb.FRAME
-        self.write("a350dev.log", f"20:34:54   [md_usb] ch0 OUT 46 B: {frame}\n20:34:55   [md_usb] ch0 OUT 46 B: {frame[:40]}")
-        self.net.poll(self.pos)
-        self.assertEqual(len(self.net.rows), 1)                    # the unfinished second line waits
-        self.write("a350dev.log", f"{frame[40:]}\n")
-        self.net.poll(self.pos)
-        self.assertEqual([r[0] for r in self.net.rows], ["20:34:54", "20:34:55"])
-        self.net.poll(self.pos)
-        self.assertEqual(len(self.net.rows), 2)                    # nothing new, nothing added
-
-    def test_both_logs_are_read_and_a_restarted_file_is_read_again(self):
-        self.write("a350dev.log", f"20:34:54   [md_usb] ch0 OUT 46 B: {Usb.FRAME}\n")
-        self.write("applink.log", "20:33:55.672 TX 8 7563703a73796e63\n")
-        self.net.poll(self.pos)
-        self.assertEqual(sorted(r[3] for r in self.net.rows), ["UCP", "XCHIP"])
-        self.assertEqual(self.net.view(16)[1].split("   ")[0], "app link + usb bus")
-        self.write("applink.log", "20:40:00.000 RX 7 7563703a61636b\n", "w")     # started again: a shorter file
-        self.net.poll(self.pos)
-        self.assertEqual(self.net.rows[-1][3:], ("UCP", "handshake: ack"))
-        self.write("a350dev.log", f"20:41:00   [md_usb] ch0 OUT 46 B: {Usb.FRAME}\n")   # the other file still followed
-        self.net.poll(self.pos)
-        self.assertEqual(self.net.rows[-1][0], "20:41:00")
-
-    def test_the_whole_frame_usb_tap_replaces_the_cut_frames(self):
-        self.write("a350dev.log", f"20:34:54   [md_usb] ch0 OUT 46 B: {Usb.FRAME}\n20:34:55 udp relay: host program at port 5\n")
-        self.write("mdusb.log", f"20:34:54.100 RX ch0 46 {Usb.FRAME}\n20:34:54.200 TX ch1 46 {Usb.FRAME}\nnot a packet\n")
-        self.net.poll(self.pos)
-        self.assertEqual([(r[0], r[1], r[3]) for r in self.net.rows],
-                         [("20:34:54.100", "RX", "XCHIP"), ("20:34:54.200", "TX", "XCHIP"), ("20:34:55", "--", "RELAY")])
+    def test_the_count_is_of_all_packets_read_not_only_those_kept(self):
+        net = self.log(bv.PacketLog.CAP + 10)
+        self.assertEqual(len(net.rows), bv.PacketLog.CAP)
+        self.assertIn(f"{bv.PacketLog.CAP + 10} packets", net.view(16)[1])
 
 
 if __name__ == "__main__":
