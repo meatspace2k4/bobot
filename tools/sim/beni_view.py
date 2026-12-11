@@ -1359,6 +1359,37 @@ PREFS = os.path.expanduser("~/Library/Application Support/beni_view/prefs.json")
 READY_S = 10.     # s of md_control driving the body before the Stand toggle's long press is sent
 
 
+class Stand:
+    """The stand flag. When it is set and the board is ready, the stand command (the remote's lock long press) is
+    sent, once, and the flag is cleared.
+      The Stand menu item, when checked, sets the flag at launch.
+      F11 sets the flag.
+    Ready: md_control driving the body (the link's control ticks advancing) for READY_S without a break; ticks
+    standing still for 2 s is the board gone."""
+
+    def __init__(self, flag):
+        self.flag = bool(flag)
+        self.ticks, self.moved, self.since = None, 0., None
+
+    def set(self):
+        self.flag = True
+
+    def step(self, ticks, now):
+        """The link's control ticks and the time. True when the stand command is to go out now."""
+        if self.ticks is None:
+            self.ticks = ticks                       # the link's first report
+        if ticks != self.ticks:
+            self.ticks, self.moved = ticks, now
+            if self.since is None:
+                self.since = now
+        elif self.since is not None and now - self.moved > 2.:
+            self.since = None
+        if self.flag and self.since is not None and now - self.since >= READY_S:
+            self.flag = False
+            return True
+        return False
+
+
 def load_prefs():
     import json
     try:
@@ -1796,8 +1827,8 @@ def run(a, ui):
         elif k == KEY_F10:
             st["toggle_head"] = True
             return
-        elif k == 300:                        # F11: the Stand toggle (the remote's lock long press, sent when ready)
-            toggle("stand")
+        elif k == 300:                        # F11: stand (the flag is set; the command goes out when the board is ready)
+            st["stand_now"] = True
             return
         elif k == KEY_F12:
             st["toggle_arm"] = True
@@ -1881,42 +1912,15 @@ def run(a, ui):
                 st["cam_pose"], cam["saved"] = cur, now
                 keep()
 
-    # Stand toggle. The remote's lock long press is stand OR stow, whichever the robot is not doing, so the toggle
-    # first looks at the robot: it is up while md_control commands current into a leg or wheel (all zero when stowed).
-    # A press goes out when the toggle and the robot disagree, at two moments only: the toggle was flipped, or the
-    # board became ready (md_control driving the body, the link's control ticks advancing, for READY_S without a
-    # break; ticks standing still for 2 s is the board gone, a reboot). Not continuously: a robot that fell or
-    # faulted is not pressed at again and again.
-    sd = dict(ticks=None, moved=0., since=None, ready=False, check=True, driven=-10., was=st["stand"])
+    standing = Stand(st["stand"])       # the Stand menu item, checked: the stand flag is set at launch
 
     def stand(now):
+        if st.pop("stand_now", False):  # F11
+            standing.set()
         lk = board_robot._links[0] if board_robot._links else None
-        if lk is None:
-            return
-        t = lk.b.ticks
-        if sd["ticks"] is None:
-            sd["ticks"] = t                                      # the link's first report
-        if t != sd["ticks"]:
-            sd["ticks"], sd["moved"] = t, now
-            if sd["since"] is None:
-                sd["since"] = now
-        elif sd["since"] is not None and now - sd["moved"] > 2.:
-            sd["since"], sd["ready"] = None, False
-        tq = (lk.body or {}).get("tq") or ()
-        if any(abs(x) > 1e-6 for name, x in zip(board_robot.JOINTS, tq) if "head" not in name):
-            sd["driven"] = now
-        up = now - sd["driven"] < 1.
-        ready = sd["since"] is not None and now - sd["since"] >= READY_S
-        if ready and not sd["ready"]:
-            sd["check"] = True                                   # the board has just become ready
-        if st["stand"] != sd["was"]:
-            sd["check"] = True                                   # the toggle was flipped
-        sd["ready"], sd["was"] = ready, st["stand"]
-        if ready and sd["check"]:
-            sd["check"] = False
-            if st["stand"] != up:
-                print(f"stand toggle {'on' if st['stand'] else 'off'}, robot {'up' if up else 'down'}: lock long press", flush=True)
-                board_robot.press_lock()
+        if lk is not None and standing.step(lk.b.ticks, now):
+            print("stand: lock long press", flush=True)
+            board_robot.press_lock()
 
     n = lambda x: max(-1., min(1., (x - 1000) / 999))
     last_ch4, last_ch5, src, ch, vx, wz = 32, None, None, list(NEUTRAL), 0., 0.
