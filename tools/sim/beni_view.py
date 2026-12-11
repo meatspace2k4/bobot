@@ -1076,10 +1076,17 @@ def save_prefs(p):
 
 
 class FollowCamera:
-    """Stock-view camera: MuJoCo's tracking camera on Beni, turned with Beni's heading.
-    Mouse orbit/zoom are kept as an offset on top of the heading, so they keep following.
-    Align (MuJoCo resets to a free camera at the model center) brings back the default follow;
-    choosing Free from the camera list keeps a free camera."""
+    """The viewer's cameras. F10 goes through CYCLE one at a time:
+      body          MuJoCo's tracking camera on Beni, turned with Beni's heading. Mouse orbit/zoom are kept as an
+                    offset on top of the heading, so they keep following.
+      head          the same, turned with the head (body heading + head yaw).
+      head camera   through the head's own camera.
+      fixed         stays where it is in the room: the view as it was when F10 reached it, no longer following.
+    A two-finger click and drag on the trackpad (a right-button drag, which pans) leaves the cycle for a free camera:
+    the view comes loose from Beni where it is and the drag moves it. F10 from the free camera starts the cycle again
+    at its first camera, so the order is always the same.
+    Align (MuJoCo resets to a free camera at the model center) brings back the default body follow."""
+    CYCLE = ("body", "head", "head camera", "fixed")
 
     def __init__(self, v, m, base, d, distance=1.1, elevation=-18., head_q=None, pov_cam=None):
         self.v, self.m, self.base = v, m, base
@@ -1087,6 +1094,7 @@ class FollowCamera:
         self.head_q = head_q          # qpos index of the head yaw joint
         self.pov_cam = pov_cam        # camera id to look through (head_cam)
         self.head = False             # follow the head (body heading + head yaw) instead of the body
+        self.mode = "body"            # one of CYCLE, or "free"
         self.h = self.ref(d)
         self.reset()
 
@@ -1096,24 +1104,45 @@ class FollowCamera:
             h += math.degrees(d.qpos[self.head_q])
         return h
 
-    def toggle_head(self, d):
-        """Cycle body follow -> head follow -> through the head camera -> body follow. Switching body/head
-        keeps the view angle (the offset absorbs the reference change)."""
+    def cameras(self):
+        """The cycle for this model: without a head joint or a head camera those two are left out."""
+        return [k for k in self.CYCLE if not (k == "head" and self.head_q is None) and not (k == "head camera" and self.pov_cam is None)]
+
+    def cycle(self, d):
+        """F10: the next camera of the cycle; from the free camera, the first. Returns its name."""
+        order = self.cameras()
+        self.set(order[0] if self.mode not in order else order[(order.index(self.mode) + 1) % len(order)], d)
+        return self.mode
+
+    def loose(self, d):
+        """The view as it is, no longer tied to Beni: a free camera looking at where the followed point is now."""
         c = self.v.cam
-        if c.type == mujoco.mjtCamera.mjCAMERA_FIXED:          # pov -> body follow
-            self.head = False
+        if c.type != mujoco.mjtCamera.mjCAMERA_FREE:
+            c.lookat[:] = d.subtree_com[self.base]       # what the tracking camera looks at
+            c.type = mujoco.mjtCamera.mjCAMERA_FREE
+
+    def free(self, d):
+        """A two-finger drag began: the free camera, from the view as it is."""
+        self.loose(d)
+        self.mode = "free"
+
+    def set(self, mode, d):
+        c = self.v.cam
+        if mode == "fixed":
+            self.loose(d)
+        elif mode == "head camera":
+            c.type, c.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, self.pov_cam
+        elif mode == "head" and self.mode == "body" and c.type == mujoco.mjtCamera.mjCAMERA_TRACKING:
+            old = self.h                                   # body -> head keeps the view angle (the offset absorbs
+            self.head = True                               # the change of reference)
+            new = self.ref(d)
+            self.h = old + ((new - old + 180) % 360 - 180)
+            self.offset -= self.h - old
+        else:                                              # body, or head from anywhere else: the default view of it
+            self.head = mode == "head"
             self.h = self.ref(d)
             self.reset()
-            return "body"
-        if self.head and self.pov_cam is not None:            # head follow -> pov
-            c.type, c.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, self.pov_cam
-            return "head camera"
-        old = self.h
-        self.head = True                                       # body -> head follow
-        new = self.ref(d)
-        self.h = old + ((new - old + 180) % 360 - 180)
-        self.offset -= self.h - old
-        return "head"
+        self.mode = mode
 
     def reset(self):
         c = self.v.cam
@@ -1127,7 +1156,11 @@ class FollowCamera:
         c = self.v.cam
         h = self.ref(d)
         self.h += (h - self.h + 180) % 360 - 180  # unwrapped: a spin never flips direction
+        if self.mode in ("fixed", "free"):
+            return      # these stay where they are (and where the mouse puts them)
         if c.type == mujoco.mjtCamera.mjCAMERA_FREE and np.allclose(c.lookat, self.m.stat.center):
+            self.head, self.mode = False, "body"
+            self.h = h
             self.reset()  # Align
             return
         if c.type != mujoco.mjtCamera.mjCAMERA_TRACKING:
@@ -1265,6 +1298,7 @@ def run(a, ui):
             st["bus_tab"] = i
             keep()
         overlay.chose = chose
+        overlay.glass.on_pan = lambda: st.__setitem__("free_cam", True)     # main thread; taken in the sim loop
 
     def posture():                       # sit / stand
         names = [c[0] for c in cols]
@@ -1406,7 +1440,7 @@ def run(a, ui):
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
         v.cam.type, v.cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, a.camera)
-    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam, F11 stand toggle (lock long press, sent when the board is ready), live scene: F7 drive / F6 watch", flush=True)
+    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam/fixed (two-finger drag: free camera), F11 stand toggle (lock long press, sent when the board is ready), live scene: F7 drive / F6 watch", flush=True)
     import board_robot
     board_robot.set_mute(st["mute"])
     FREE, FIXED = mujoco.mjtCamera.mjCAMERA_FREE, mujoco.mjtCamera.mjCAMERA_FIXED
@@ -1418,7 +1452,8 @@ def run(a, ui):
         if c.type == FIXED:
             return {"type": "fixed", "id": int(c.fixedcamid)}
         if c.type == FREE:
-            return {"type": "free", "azimuth": round(float(c.azimuth), 1), "elevation": round(float(c.elevation), 1),
+            return {"type": "free", "mode": "fixed" if follow.mode == "fixed" else "free",
+                    "azimuth": round(float(c.azimuth), 1), "elevation": round(float(c.elevation), 1),
                     "distance": round(float(c.distance), 3), "lookat": [round(float(x), 3) for x in c.lookat]}
         return {"type": "follow", "head": bool(follow.head), "offset": round(float(follow.offset), 1),
                 "elevation": round(float(c.elevation), 1), "distance": round(float(c.distance), 3)}
@@ -1433,12 +1468,15 @@ def run(a, ui):
             if st["cam_keep"] and p:
                 if p["type"] == "fixed":
                     c.type, c.fixedcamid = FIXED, p["id"]
+                    follow.mode = "head camera"
                 elif p["type"] == "free":
                     c.type = FREE
+                    follow.mode = "fixed" if p.get("mode") == "fixed" else "free"
                     c.azimuth, c.elevation, c.distance = p["azimuth"], p["elevation"], p["distance"]
                     c.lookat[:] = p["lookat"]
                 else:
                     follow.head = p["head"] and follow.head_q is not None
+                    follow.mode = "head" if follow.head else "body"
                     follow.h = follow.ref(d)
                     follow.reset()
                     c.elevation, c.distance, follow.offset = p["elevation"], p["distance"], p["offset"]
@@ -1499,8 +1537,12 @@ def run(a, ui):
             if st["toggle_head"]:
                 st["toggle_head"] = False
                 with v.lock():
-                    on = follow.toggle_head(d)
+                    on = follow.cycle(d)
                 print(f"camera: {on}", flush=True)
+            if st.pop("free_cam", False) and follow.mode != "free":      # a two-finger drag began
+                with v.lock():
+                    follow.free(d)
+                print("camera: free (F10: back to the cameras)", flush=True)
             if st["toggle_arm"]:
                 st["toggle_arm"] = False
                 if isinstance(src, TwinSource):

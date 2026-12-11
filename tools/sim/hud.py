@@ -295,6 +295,7 @@ def glass_view():
 
     class GlassView(AppKit.NSView):
         glass = objc.ivar()
+        panning = objc.ivar.bool()
 
         def acceptsFirstMouse_(self, e):
             return True
@@ -330,8 +331,19 @@ def glass_view():
 
         def mouseDragged_(self, e): self.under().mouseDragged_(e)
         def mouseUp_(self, e): self.under().mouseUp_(e)
-        def rightMouseDown_(self, e): self.under().rightMouseDown_(e)
-        def rightMouseDragged_(self, e): self.under().rightMouseDragged_(e)
+        def rightMouseDown_(self, e):
+            self.panning = False
+            self.under().rightMouseDown_(e)
+
+        def rightMouseDragged_(self, e):
+            # A two-finger click and drag on a trackpad (a right-button drag): the viewer pans its camera with it.
+            # glass.on_pan is told once as each such drag begins.
+            if not self.panning:
+                self.panning = True
+                if self.glass.on_pan:
+                    self.glass.on_pan()
+            self.under().rightMouseDragged_(e)
+
         def rightMouseUp_(self, e): self.under().rightMouseUp_(e)
         def otherMouseDown_(self, e): self.under().otherMouseDown_(e)
         def otherMouseDragged_(self, e): self.under().otherMouseDragged_(e)
@@ -351,6 +363,7 @@ class Glass:
         self.parent = self.win = None
         self.layers = {}
         self.hot = []       # [(rect in the window, "click" | "scroll", callback)], main thread only
+        self.on_pan = None  # called (main thread) as a right-button drag begins anywhere in the window
 
     def show(self, items, regions=()):
         """items: name -> (panel, place), place(W, H, w, h) -> the panel's bottom left corner in the window (points).
