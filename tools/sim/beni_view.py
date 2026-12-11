@@ -2116,6 +2116,21 @@ def run(a, ui):
                 time.sleep(max(0.001, 1 / 30 - (time.monotonic() - now)))
 
 
+def not_niced(start):
+    """Refuse to start the board scene at a lowered priority.
+
+    The board link's threads ask for priority 47 to answer md_control within its 1.25 ms period; a nice value
+    comes off that. zsh lowers its background jobs by 5 (BG_NICE), so `mjpython beni_view.py ... &` typed into
+    zsh ran them at 42: replies landed late whenever another app was busy, md_control lost a quarter of them and
+    dropped every motor (MotorOffline) about two minutes after standing. 2026-12-10, twice. A process cannot
+    raise itself back, so it says so and stops. Launch with tools/sim/launch.sh board from /bin/sh, e.g.
+      /bin/sh -c 'nohup tools/sim/launch.sh board >> sim.log 2>&1 &'"""
+    nice = os.getpriority(os.PRIO_PROCESS, 0)
+    if start == "board" and nice > 0:
+        sys.exit(f"beni_view: started at nice {nice}; the board link would answer the firmware late and the motors "
+                 "drop offline. Launch it un-niced: /bin/sh -c 'nohup tools/sim/launch.sh board >> sim.log 2>&1 &'")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True)
@@ -2143,6 +2158,7 @@ def main():
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=25)
     a = ap.parse_args()
+    not_niced(a.start)
     run(a, ui=not a.dev)
 
 

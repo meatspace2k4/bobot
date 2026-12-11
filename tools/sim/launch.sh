@@ -4,6 +4,8 @@
 #           own Ego mode from its firmware) in the furnished room with a seated person to look at
 #   dev     debugger view: MuJoCo's stock viewer and panels (for debugging)
 #   twin    normal view opened on the live scene: mirrors / drives the real Beni (tools/nav/run_teleop.py)
+#   board   normal view opened on the board scene: the x5emu board drives the body. Not from zsh with a bare &:
+#           zsh lowers a background job's priority and the viewer refuses to start (beni_view.not_niced)
 #   bench   headless bench Beni on udp 127.0.0.1:19007 for beni_bridge.py / the beni SDK
 # Needs: third_party/open-beni (git clone https://github.com/Mondo-Robotics/open-beni),
 #        .venv-sim (python3 -m venv .venv-sim && .venv-sim/bin/pip install mujoco onnxruntime numpy MNN),
@@ -22,6 +24,7 @@ case "${1:-viewer}" in
   viewer) exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --beni-firmware "$FW" --traces "$TR" $ROOM ;;
   dev)    exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --beni-firmware "$FW" --traces "$TR" $ROOM --dev ;;
   twin)   exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --beni-firmware "$FW" --traces "$TR" --start live ;;
+  board)  exec "$VENV/mjpython" "$ROOT/tools/sim/beni_view.py" --open-beni "$OB" --traces "$TR" $ROOM --start board ;;
   bench)  exec "$VENV/python" "$ROOT/tools/sim/beni_sim.py" --open-beni "$OB" --beni-firmware "$FW" ;;
-  *) echo "usage: $0 [viewer|dev|twin|bench]" >&2; exit 2 ;;
+  *) echo "usage: $0 [viewer|dev|twin|board|bench]" >&2; exit 2 ;;
 esac
