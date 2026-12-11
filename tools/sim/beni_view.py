@@ -1204,6 +1204,33 @@ class A350Log(PacketLog):
         return True
 
 
+class Cost:
+    """Where the viewer's own thread spends a frame: seconds summed under a name, printed as ms a frame every 10 s
+    ("cost: ..."). The viewer shares the Mac with the emulator, whose board must be answered in real time; this is
+    how its share is read without a profiler."""
+    t, n, at, mark = collections.defaultdict(float), 0, 0., 0.
+
+    @classmethod
+    def start(cls):
+        cls.mark = time.perf_counter()
+
+    @classmethod
+    def took(cls, name):
+        now = time.perf_counter()
+        cls.t[name] += now - cls.mark
+        cls.mark = now
+
+    @classmethod
+    def frame(cls, now):
+        cls.n += 1
+        if now >= cls.at:
+            if cls.at:
+                print("cost: " + ", ".join(f"{k} {v / cls.n * 1e3:.1f}" for k, v in cls.t.items())
+                      + f" ms a frame over {cls.n} frames", flush=True)
+            cls.t.clear()
+            cls.n, cls.at = 0, now + 10.
+
+
 class Overlay:
     """The normal view's UI layer: HUD, head-camera inset, history chart, scene tabs.
     Uses only the stock viewer's overlay API."""
@@ -1253,27 +1280,41 @@ class Overlay:
             sim.set_tilt(tilt_pitch)
         seen = getattr(src, "picture", None)
         if seen is None:            # a scene that does not render the head camera itself
-            self.inset.update_scene(d, camera=sim.cam)
-            seen = self.inset.render()
+            # Ten pictures a second, not one a frame: rendering it was 14.5 ms of every frame (measured, Cost), a
+            # third of a core taken from the emulator. The firmware takes it at CAMERA_HZ (5).
+            if now >= getattr(self, "inset_next", 0.) or self.seen is None:
+                self.inset_next = now + 0.1
+                self.inset.update_scene(d, camera=sim.cam)
+                seen = self.inset.render()
+            else:
+                seen = self.seen
+        Cost.took("hud:head-camera render")
         if hasattr(src, "camera"):  # the firmware gets the head camera's picture
             src.camera(seen)
+        Cost.took("hud:picture to firmware")
         if seen is not self.seen:   # (the bench renders the head camera once, for the video; that picture is shown)
             self.seen, self.cam = seen, hud.Picture(seen, self.INSET_W / 2, self.INSET_H / 2)
         act = self.last_action if self.last_action and now - self.last_action_t < 2 else ""
         k = self.dots
-        card = hud.table(src.name, cols[col][0], [
-            [("throttle", "ch0", f"{ch[0]}"), ("yaw", "ch1", f"{ch[1]}"), ("head pan", "ch2", f"{ch[2]}"),
-             ("head tilt", "ch3", f"{ch[3] & 0x3F}"), ("action", "ch4", f"{ch[4]}  {act}".strip()), ("mode", "ch5", f"{ch[5]}")],
-            [("cmd speed", "", f"{vx:+.2f} m/s"), ("cmd turn", "", f"{wz:+.2f} rad/s")],
-            [("speed", "", f"{spd:+.2f} m/s"), ("yaw rate", "", f"{d.qvel[5]:+.2f} rad/s"),
-             ("heading", "", f"{math.degrees(hdg):+.0f}°"), ("height", "", f"{d.qpos[2]:.3f} m"),
-             ("head yaw", "", "waiting for centre" if sim.head.q is None
-              else f"{math.degrees(d.qpos[sim.jq['head_yaw_joint']]):+.0f}°")]], k)
-        note = hud.note(src.status(), k)
-        tabs = hud.tabs([("F8 F9", "collection", [n for n, _ in cols], col),
-                         ("F6 F7", "scene", [x.name for x in cols[col][1]], cur)], k)
-        near = lambda xs: [round(x, 2) + 0. for x in xs]      # to less than a dot of the chart, so a still Beni draws once
-        chart = hud.chart([("speed", "m/s", near(self.speed), hud.GREEN), ("yaw rate", "rad/s", near(self.yaw), hud.AMBER)], STRIP / 30, 3., k)
+        key = (src.name, col, cur)
+        if now < getattr(self, "panels_next", 0.) and getattr(self, "panels_for", None) == key:
+            card, note, tabs, chart = self.panels       # made ten times a second: 6.4 ms of every frame (measured)
+        else:
+            card = hud.table(src.name, cols[col][0], [
+                [("throttle", "ch0", f"{ch[0]}"), ("yaw", "ch1", f"{ch[1]}"), ("head pan", "ch2", f"{ch[2]}"),
+                 ("head tilt", "ch3", f"{ch[3] & 0x3F}"), ("action", "ch4", f"{ch[4]}  {act}".strip()), ("mode", "ch5", f"{ch[5]}")],
+                [("cmd speed", "", f"{vx:+.2f} m/s"), ("cmd turn", "", f"{wz:+.2f} rad/s")],
+                [("speed", "", f"{spd:+.2f} m/s"), ("yaw rate", "", f"{d.qvel[5]:+.2f} rad/s"),
+                 ("heading", "", f"{math.degrees(hdg):+.0f}°"), ("height", "", f"{d.qpos[2]:.3f} m"),
+                 ("head yaw", "", "waiting for centre" if sim.head.q is None
+                  else f"{math.degrees(d.qpos[sim.jq['head_yaw_joint']]):+.0f}°")]], k)
+            note = hud.note(src.status(), k)
+            tabs = hud.tabs([("F8 F9", "collection", [n for n, _ in cols], col),
+                             ("F6 F7", "scene", [x.name for x in cols[col][1]], cur)], k)
+            near = lambda xs: [round(x, 2) + 0. for x in xs]      # to less than a dot of the chart, so a still Beni draws once
+            chart = hud.chart([("speed", "m/s", near(self.speed), hud.GREEN), ("yaw rate", "rad/s", near(self.yaw), hud.AMBER)], STRIP / 30, 3., k)
+            self.panels, self.panels_next, self.panels_for = (card, note, tabs, chart), now + 0.1, key
+        Cost.took("hud:card, tabs, chart")
         edge = 8
         low = edge + tabs.h + edge          # the chart and the camera picture sit above the tabs
         # state card top left, status top middle, tabs along the bottom, chart bottom left, head camera bottom right
@@ -1326,7 +1367,9 @@ class Overlay:
                 regions.append(("bus", panel.body, "scroll", self.scroll))
             items["bus"] = (panel, lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
             regions += [("bus", r, "click", lambda i=i: self.pick(i)) for i, r in enumerate(panel.tab_rects)]
+        Cost.took("hud:bus panel")
         self.glass.show(items, regions)
+        Cost.took("hud:glass")
 
     def pick(self, i):
         """Main thread: a tab of the bus panel was clicked. Another tab: it comes up where it was left. The tab already
@@ -2065,6 +2108,7 @@ def run(a, ui):
                 if overlay:
                     overlay.reset()   # the camera keeps the user's view
                 print(f"{cols[st['col']][0]} / {src.name}", flush=True)
+            Cost.start()
             with v.lock():
                 while acc >= STEP:
                     acc -= STEP
@@ -2093,6 +2137,7 @@ def run(a, ui):
                         src.drive(ch, STEP)
                     else:
                         sim.step(vx, wz, sim.head.step(head_rate, STEP))
+            Cost.took("step")
             if isinstance(src, TwinSource):
                 src.draw(v, m, d)
             if overlay:
@@ -2108,7 +2153,10 @@ def run(a, ui):
                     label_next = now + 0.25
                     v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
                                  f"{cols[st['col']][0]}  /  {src.name}", src.status()))
+            Cost.took("hud")
             v.sync()  # one render per loop; the physics above catches up to wall time
+            Cost.took("sync")
+            Cost.frame(now)
             # One loop per 1/30 s, and the wait is spent holding the viewer's lock: its render loop takes that lock for
             # every frame, so it draws one frame per loop here and no more. Left to itself it draws a frame for every
             # refresh of the display (120 a second on this one), and drawing the frames is what the window costs.
