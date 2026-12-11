@@ -376,16 +376,18 @@ class View(unittest.TestCase):
         rows, _ = net.view(1)
         self.assertEqual(rows, [("21:00:00.000", "RX", "90", "CMD", "c")])
 
-    def test_clicking_a_tab_goes_to_the_newest_row(self):
+    def test_a_tab_keeps_its_place_and_a_click_on_the_showing_tab_goes_to_the_newest(self):
         o = bv.Overlay.__new__(bv.Overlay)                 # the click handler alone, without a window
         o.nets, o.chose, o.bus_tab, o.scrolled, o.next_ui = {1: self.log(40), 3: self.log(40)}, None, 1, 0.4, 9.
         o.nets[1].scroll(10); o.nets[3].scroll(25)
-        o.pick(3)
-        self.assertEqual((o.bus_tab, o.nets[3].back, o.scrolled), (3, 0, 0.))
-        self.assertEqual(o.nets[1].back, 10)               # the tab left behind keeps its place
+        o.pick(3)                                          # switching: both keep their places (and their stars)
+        self.assertEqual((o.bus_tab, o.nets[3].back, o.nets[1].back, o.scrolled), (3, 25, 10, 0.))
+        o.pick(3)                                          # the tab already showing: to the newest
+        self.assertEqual((o.nets[3].back, o.nets[3].following, o.nets[1].back), (0, True, 10))
         o.pick(1)
-        self.assertEqual(o.nets[1].back, 0)
+        self.assertEqual(o.nets[1].back, 10)
         o.pick(0)                                          # the firmware bus has no list
+        o.pick(0)
         self.assertEqual(o.bus_tab, 0)
 
     def test_the_count_is_of_all_packets_read_not_only_those_kept(self):

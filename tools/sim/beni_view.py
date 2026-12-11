@@ -973,11 +973,11 @@ class Overlay:
         self.glass.show(items, regions)
 
     def pick(self, i):
-        """Main thread: a tab of the bus panel was clicked. Its list goes to the newest row and follows from there
-        (also when the tab clicked is the one already showing)."""
-        self.bus_tab, self.next_ui, self.scrolled = i, 0., 0.
-        if i in self.nets:
+        """Main thread: a tab of the bus panel was clicked. Another tab: it comes up where it was left. The tab already
+        showing: its list goes to the newest row and follows from there."""
+        if i == self.bus_tab and i in self.nets:
             self.nets[i].scroll(-len(self.nets[i].rows))
+        self.bus_tab, self.next_ui, self.scrolled = i, 0., 0.
         if self.chose:
             self.chose(i)
 
