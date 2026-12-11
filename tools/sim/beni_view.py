@@ -13,7 +13,7 @@ in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the r
 
 usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
 """
-import argparse, collections, csv, glob, math, os, re, socket, struct, sys, threading, time
+import argparse, collections, csv, glob, itertools, math, os, re, socket, struct, sys, threading, time, unicodedata
 
 import mujoco
 import numpy as np
@@ -289,10 +289,16 @@ def show_boxes(m, geoms, on):
 KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F12 = 294, 295, 296, 297, 298, 299, 301
 
 
+class More(tuple):
+    """A row that continues the one before it (a packet's further messages, the rest of a long line). When such rows
+    are at the top of the view, the row they belong to is held above them."""
+
+
 def _rows(t, direction, length, decoded):
     """A packet's rows for a packet tab: (time, direction, length, protocol, what it says). A packet that
     carries several messages gives a row for each; the length is on the first."""
-    return [(t, direction, str(length) if i == 0 else "", proto, text) for i, (proto, text) in enumerate(decoded)]
+    rows = [(t, direction, str(length) if i == 0 else "", proto, text) for i, (proto, text) in enumerate(decoded)]
+    return rows[:1] + [More(r) for r in rows[1:]]
 
 
 def _parse_wlan(ln, link):
@@ -327,7 +333,7 @@ class PacketLog:
     """The packets of one of the bus panel's tabs: rows of (time, direction, length, protocol, what it says),
     newest last, and the place the view is scrolled to. A subclass's thread reads its source and add()s rows."""
     CAP = 4000          # lines kept per tab; older ones are dropped
-    SOURCE, WAITING = "packets", "waiting for packets"
+    SOURCE, WAITING, UNIT = "packets", "waiting for packets", "packets"
 
     def __init__(self):
         self.rows = collections.deque(maxlen=self.CAP)
@@ -360,14 +366,22 @@ class PacketLog:
             self.back = max(0, min(len(self.rows), self.back + rows))
 
     def view(self, n):
-        """The n rows in view, and a status line."""
+        """The n rows in view, a status line, and how many of the first rows are held there (0 or 1): when the view
+        begins part-way through a packet or a long line, its first row (time, source) takes the top row and the rest
+        scroll under it, as the headers of the oracle tree do."""
         with self.lock:
             total = len(self.rows)
             self.back = min(self.back, max(0, total - n))
             end = total - self.back
-            rows = list(self.rows)[max(0, end - n):end]
+            start = max(0, end - n)
+            rows, stuck = list(itertools.islice(self.rows, start, end)), 0
+            if rows and isinstance(rows[0], More):
+                head = start
+                while head > 0 and isinstance(self.rows[head], More):
+                    head -= 1
+                rows[0], stuck = self.rows[head], 1
             where = "live" if not self.back else f"{end} of {total}, scroll down for newer"
-            return rows, f"{self.SOURCE}   {max(self.seen, total)} packets   {where}" if total else self.WAITING
+            return rows, (f"{self.SOURCE}   {max(self.seen, total)} {self.UNIT}   {where}" if total else self.WAITING), stuck
 
 
 class WifiLog(PacketLog):
@@ -402,13 +416,53 @@ class WifiLog(PacketLog):
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]")
+
+
+def clean(line):
+    """A line of terminal output as plain text: colour codes and control characters out, tabs as spaces. (A control
+    character left in, a carriage return for one, is drawn as a line break and runs the text out of its row.)"""
+    return CONTROL.sub("", ANSI.sub("", line)).replace("\t", "    ").rstrip()
+
+
+def wrap(text, wide):
+    """text in pieces that each fit `wide` columns of the fixed-width font; a full-width character (the firmware's
+    Chinese messages) takes two."""
+    parts, part, used = [], "", 0
+    for c in text:
+        w = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if used + w > wide:
+            parts.append(part)
+            part, used = "", 0
+        part, used = part + c, used + w
+    return parts + [part] if part or not parts else parts
+
+
+def text_lines(data):
+    """Bytes of terminal output -> its lines. A carriage return ends a line as a line feed does."""
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def emulator_rows(line, wide=82):
+    """One line of the emulator's own output (x5emu run/qemu.out) -> rows (time read, "", "", kind, text) for the
+    emulator tab. kind: stall for its timing reports (an interrupt taken late, a slow callback, a blocked hypervisor
+    call, the lock held long), model for what a device model says it does not model, else qemu."""
+    text = clean(line)
+    if not text.strip():
+        return []
+    kind = ("stall" if re.match(r"^(dma |slow |hv_gic|bql |vcpu )", text) else
+            "model" if re.search(r"ZERO-FILL|unmodelled|not modelled|never written", text) else "qemu")
+    text = text.strip()
+    parts = wrap(text, wide)
+    rows = [(time.strftime("%H:%M:%S") if i == 0 else "", "", "", kind if i == 0 else "", part) for i, part in enumerate(parts)]
+    return rows[:1] + [More(r) for r in rows[1:]]
 
 
 def console_rows(line, wide=82):
     """One line of the board's serial console -> rows (time, "", "", from, text) for the console tab. The time is
     the kernel's, in seconds since boot. A line from one of the robot's own programs (its log line has a level and a
     module) is shown as from that program, the rest as from the kernel. A long line continues on further rows."""
-    line = ANSI.sub("", line).replace("\0", "").rstrip()
+    line = clean(line)
     if not line.strip():
         return []
     t, who, text = "", "", line
@@ -420,19 +474,21 @@ def console_rows(line, wide=82):
             level, who, text = p.group(1), p.group(2).split("::")[0], p.group(3)
             if level != "INFO":
                 text = f"{level} {text}"
-    parts = [text[i:i + wide] for i in range(0, len(text), wide)] or [""]
-    return [(t if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
+    parts = wrap(text, wide)
+    rows = [(t if i == 0 else "", "", "", who if i == 0 else "", part) for i, part in enumerate(parts)]
+    return rows[:1] + [More(r) for r in rows[1:]]
 
 
-class ConsoleLog(PacketLog):
-    """The console tab: the board's serial console (uart0: the kernel's and the robot's programs' log), tailed
-    read-only from x5emu's run/uart0.log. The viewer starts from the file's last part, not a whole run's output."""
-    SOURCE, WAITING = "uart0", "waiting for x5emu's run/uart0.log (the board's serial console)"
+class TextLog(PacketLog):
+    """A tab that follows a text file of x5emu's run directory, read-only: from the file's last part when the viewer
+    starts (not a whole run's output), then line by line, and from the beginning when the file is started again."""
+    FILE, ROWS = "", staticmethod(lambda line: [])
+    UNIT = "lines"
     FIRST = 200000          # bytes of the file read at the start
 
     def __init__(self, run=None):
         super().__init__()
-        self.path, self.at = os.path.join(run or run_dir(), "uart0.log"), None
+        self.path, self.at = os.path.join(run or run_dir(), self.FILE), None
 
     def poll(self):
         try:
@@ -448,12 +504,24 @@ class ConsoleLog(PacketLog):
                 data = f.read()
         except OSError:
             return
-        cut = data.rfind(b"\n") + 1              # whole lines only: the rest waits for next time
-        lines = data[:cut].decode("utf-8", "replace").split("\n")
+        cut = max(data.rfind(b"\n"), data.rfind(b"\r")) + 1      # whole lines only: the rest waits for next time
+        lines = text_lines(data[:cut])
         if first and self.at:
             lines = lines[1:]                    # the read began inside a line
         self.at += cut
-        self.add([r for ln in lines for r in console_rows(ln)])
+        self.add([r for ln in lines for r in self.ROWS(ln)])
+
+
+class ConsoleLog(TextLog):
+    """The console tab: the board's serial console (uart0: the kernel's and the robot's programs' log)."""
+    SOURCE, WAITING = "uart0", "waiting for x5emu's run/uart0.log (the board's serial console)"
+    FILE, ROWS = "uart0.log", staticmethod(console_rows)
+
+
+class EmulatorLog(TextLog):
+    """The emulator tab: QEMU's own output, with its stall reports and what the device models say they leave out."""
+    SOURCE, WAITING = "qemu.out", "waiting for x5emu's run/qemu.out (the emulator's own output)"
+    FILE, ROWS = "qemu.out", staticmethod(emulator_rows)
 
 
 class A350Log(PacketLog):
@@ -516,7 +584,7 @@ class Overlay:
 
     def __init__(self, sim):
         self.sim = sim
-        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi, 3 console (self.nets: tab -> its PacketLog).
+        # The bus panel's tabs: 0 the firmware bus, 1 monitor, 2 wifi, 3 console, 4 emulator (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
@@ -591,13 +659,14 @@ class Overlay:
         }
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups, lines = src.bus()
-            names = ["firmware bus", "monitor", "wifi", "console"]
+            names = ["firmware bus", "monitor", "wifi", "console", "emulator"]
             if self.bus_tab in self.nets:
-                rows, status = self.nets[self.bus_tab].view(hud.NET_ROWS)
-                if self.bus_tab == 3:        # the console: a time, who wrote the line, the line
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, ("TIME", "", "", "FROM", "LINE"), (66, 66, 66, 150), 82)
+                rows, status, stuck = self.nets[self.bus_tab].view(hud.NET_ROWS)
+                if self.bus_tab >= 3:        # console, emulator: a time, who or what kind, the line
+                    heads = ("TIME", "", "", "FROM" if self.bus_tab == 3 else "KIND", "LINE")
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, 150), 82, stuck)
                 else:
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, stuck=stuck)
                 regions.append(("bus", panel.body, "scroll", self.scroll))
             else:
                 panel = hud.bus(names, 0, progs, groups, lines, k)
@@ -755,7 +824,7 @@ def run(a, ui):
     pose = prefs.get("cam_pose")
     st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
-              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3) else 0)
+              window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4) else 0)
 
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
@@ -834,7 +903,7 @@ def run(a, ui):
         show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
-        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog()}
+        overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog()}
         for net in overlay.nets.values():
             net.start()
         overlay.bus_tab = st["bus_tab"]

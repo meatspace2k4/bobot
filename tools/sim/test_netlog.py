@@ -159,7 +159,7 @@ class Wifi(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             net = bv.WifiLog(run=d)
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.WifiLog.WAITING))
+            self.assertEqual(net.view(16), ([], bv.WifiLog.WAITING, 0))
             with open(os.path.join(d, "wlan.log"), "w") as f:
                 f.write("21:00:00.123 RX mgmt 2 b000\n21:00:01.000 RX mgmt 2 b0")      # the second line unfinished
             net.poll()
@@ -210,7 +210,7 @@ class Monitor(unittest.TestCase):
         try:
             net = bv.A350Log(run=d)
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.A350Log.WAITING))
+            self.assertEqual(net.view(16), ([], bv.A350Log.WAITING, 0))
             srv = socket.socket(socket.AF_UNIX)
             srv.bind(os.path.join(d, "a350mon.sock")); srv.listen(1)
 
@@ -241,6 +241,16 @@ class Console(unittest.TestCase):
         self.assertEqual(bv.console_rows("  \r"), [])
         self.assertEqual(bv.console_rows("login: "), [("", "", "", "", "login:")])
 
+    def test_full_width_text_wraps_by_what_it_takes_up(self):
+        self.assertEqual(bv.wrap("电机在" * 4, 10), ["电机在电机", "在电机在电", "机在"])
+        self.assertEqual(bv.wrap("abcdef", 4), ["abcd", "ef"])
+        self.assertEqual(bv.wrap("", 4), [""])
+
+    def test_no_control_character_reaches_a_row(self):
+        """A carriage return inside a row was drawn as a line break, below the panel's last row."""
+        self.assertEqual(bv.console_rows("[    1.000000] a\x08b\tc\x0b\u2028d")[0][4], "ab    cd")
+        self.assertEqual(bv.text_lines(b"one\r\ntwo\rINIT: no more processes\n"), ["one", "two", "INIT: no more processes", ""])
+
     def test_a_long_line_continues_on_more_rows(self):
         rows = bv.console_rows("[    2.000000] " + "x" * 200, wide=82)
         self.assertEqual([len(r[4]) for r in rows], [82, 82, 36])
@@ -250,7 +260,7 @@ class Console(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             net, path = bv.ConsoleLog(run=d), os.path.join(d, "uart0.log")
             net.poll()
-            self.assertEqual(net.view(16), ([], bv.ConsoleLog.WAITING))
+            self.assertEqual(net.view(16), ([], bv.ConsoleLog.WAITING, 0))
             net.FIRST = 40
             with open(path, "w") as f:
                 f.write("[    1.000000] old line that is far back\n[    2.000000] cut in the mid" + "dle\n[    3.000000] last\n[    4.0")
@@ -264,6 +274,32 @@ class Console(unittest.TestCase):
                 f.write("[    0.100000] boot\n")
             net.poll()
             self.assertEqual(net.view(16)[0][-1][4], "boot")
+
+
+class Emulator(unittest.TestCase):
+    def test_kinds(self):
+        for line, kind in (("dma 0x7932d74000 ch2: the guest took the interrupt 32 ms after it was raised", "stall"),
+                           ("hv_gic_set_spi(115, 1) took 20 ms", "stall"),
+                           ("slow timer callback 17 ms (on cpu <= 0 ms, asleep for the BQL 0 ms): x5_axi_pace", "stall"),
+                           ("\x1b[1;97;41m ZERO-FILL \x1b[0m md_usb ch0 OUT with no A350 md_relay attached", "model"),
+                           ("            1  regs 0x20550118: unmodelled register, never written, read as 0", "model"),
+                           ("x5 BL2: AB_SELECT: Attempting slot b", "qemu")):
+            (row,) = bv.emulator_rows(line)
+            self.assertEqual(row[3], kind, line)
+            self.assertRegex(row[0], r"^\d\d:\d\d:\d\d$")
+        self.assertEqual(bv.emulator_rows("hv_gic_set_spi(115, 1) took 20 ms")[0][4], "hv_gic_set_spi(115, 1) took 20 ms")
+        self.assertEqual(bv.emulator_rows(" \r"), [])
+
+    def test_the_file_is_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            net = bv.EmulatorLog(run=d)
+            net.poll()
+            self.assertEqual(net.view(16), ([], bv.EmulatorLog.WAITING, 0))
+            with open(os.path.join(d, "qemu.out"), "w") as f:
+                f.write("hv_gic_set_spi(115, 1) took 20 ms\nx5 BL2: slot a\rpartial")
+            net.poll()
+            self.assertEqual([r[3] for r in net.view(16)[0]], ["stall", "qemu"])
+            self.assertEqual(net.view(16)[1], "qemu.out   2 lines   live")
 
 
 class View(unittest.TestCase):
@@ -293,6 +329,32 @@ class View(unittest.TestCase):
         net = self.log(3)
         net.scroll(5)
         self.assertEqual(len(net.view(16)[0]), 3)
+
+    def test_a_first_row_is_held_over_its_own_rows(self):
+        """Scrolled into the middle of a long line, its first row (time, source) stays on top."""
+        net = bv.PacketLog()
+        net.add(bv.console_rows("[    1.000000] before"))
+        net.add(bv.console_rows("[    2.000000] " + "a" * 82 + "b" * 82 + "c" * 82 + "d" * 82))       # rows 1..4
+        net.add([(str(i), "", "", "kernel", "after") for i in range(3)])                                 # rows 5..7
+        rows, _, stuck = net.view(4)                # rows 4..7: begins on the line's last row
+        self.assertEqual((stuck, rows[0][0], rows[0][4]), (1, "2.000", "a" * 82))
+        self.assertEqual([r[4] for r in rows[1:]], ["after"] * 3)
+        net.scroll(2)                               # rows 2..5: begins on its second row
+        rows, _, stuck = net.view(4)
+        self.assertEqual((stuck, rows[0][0]), (1, "2.000"))
+        self.assertEqual([r[4][0] for r in rows[1:]], ["c", "d", "a"])
+        net.scroll(1)                               # rows 1..4: the line's own first row is the top row
+        self.assertEqual(net.view(4)[2], 0)
+        net.scroll(-3)
+        net.scroll(-10)                             # back at the newest: begins on a row of its own
+        self.assertEqual(net.view(3)[2], 0)
+
+    def test_a_packets_first_message_is_held_over_its_others(self):
+        net = bv.PacketLog()
+        net.add(bv._rows("21:00:00.000", "RX", 90, [("ZENOH", "declare #1 = a"), ("ZENOH", "declare #2 = b"), ("CMD", "c")]))
+        rows, _, stuck = net.view(1)
+        self.assertEqual((stuck, rows), (1, [("21:00:00.000", "RX", "90", "ZENOH", "declare #1 = a")]))
+        self.assertEqual(net.view(3)[2], 0)
 
     def test_the_count_is_of_all_packets_read_not_only_those_kept(self):
         net = self.log(bv.PacketLog.CAP + 10)
