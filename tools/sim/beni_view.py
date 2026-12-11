@@ -486,17 +486,17 @@ def run(a, ui):
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
     st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False,
               ego_key=None, knock=False)
-    # The Beni menu's toggles, kept across launches: mute (the board's speaker), cam_lock (the camera stays exactly
-    # where it was when locked; cam_pose is that place), stand (F11: the remote's lock long press is sent once the
-    # board is ready, also when it was switched on before the board booted).
+    # The Beni menu's toggles, kept across launches: mute (the board's speaker), cam_keep (Persist Camera: the view
+    # the user set, cam_pose, is kept as it changes and put back at the next launch; the camera itself works as
+    # always), stand (F11: the remote's lock long press is sent once the board is ready, also when it was switched on
+    # before the board booted).
     prefs = load_prefs()
-    st.update(mute=bool(prefs.get("mute")), cam_lock=bool(prefs.get("cam_lock")), stand=bool(prefs.get("stand")),
-              cam_pose=prefs.get("cam_pose"), cam_cmd=None, items={})
-    if st["cam_lock"] and st["cam_pose"] is None:
-        st["cam_cmd"] = "lock"
+    pose = prefs.get("cam_pose")
+    st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
+              cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={})
 
     def keep():
-        save_prefs({k: st[k] for k in ("mute", "cam_lock", "stand", "cam_pose")})
+        save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose")})
 
     def show_toggles():                  # main thread: the menu's check marks follow the toggles
         for k, it in st["items"].items():
@@ -508,14 +508,12 @@ def run(a, ui):
         st[k] = not st[k]
         if k == "mute":
             board_robot.set_mute(st[k])
-        elif k == "cam_lock":
-            st["cam_cmd"] = "lock" if st[k] else "unlock"      # taken in the sim loop, under the viewer's lock
         keep()
         print(f"{k}: {'on' if st[k] else 'off'}", flush=True)
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(show_toggles)
 
     def add_menu():
-        """A "Beni" menu in the application's menu bar: Mute, Lock Camera, Stand (F11)."""
+        """A "Beni" menu in the application's menu bar: Mute, Persist Camera, Stand (F11)."""
         import AppKit
         global _MenuTarget
         try:
@@ -535,7 +533,7 @@ def run(a, ui):
         top = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Beni", None, "")
         menu = AppKit.NSMenu.alloc().initWithTitle_("Beni")
         menu.setAutoenablesItems_(False)
-        for k, title in (("mute", "Mute"), ("cam_lock", "Lock Camera"), ("stand", "Stand (F11)")):
+        for k, title in (("mute", "Mute"), ("cam_keep", "Persist Camera"), ("stand", "Stand (F11)")):
             it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, "toggle:", "")
             it.setTarget_(tgt)
             it.setRepresentedObject_(k)
@@ -689,33 +687,45 @@ def run(a, ui):
     import board_robot
     board_robot.set_mute(st["mute"])
     FREE, FIXED = mujoco.mjtCamera.mjCAMERA_FREE, mujoco.mjtCamera.mjCAMERA_FIXED
+    cam = dict(restored=False, saved=0.)
 
-    def camera(d):
-        """The camera for this frame (under the viewer's lock): the follow camera, or, locked, the place it was
-        locked at, put back every frame so neither Beni's heading nor the mouse moves it."""
+    def view():
+        """The view as the user set it: which camera, and what the mouse did to it."""
         c = v.cam
-        if st["cam_cmd"] == "lock":
-            if c.type == FIXED:
-                st["cam_pose"] = {"fixed": int(c.fixedcamid)}
-            else:                                               # a tracking camera looks at its body's centre of mass
-                look = c.lookat if c.type == FREE else d.subtree_com[base]
-                st["cam_pose"] = {"azimuth": float(c.azimuth), "elevation": float(c.elevation),
-                                  "distance": float(c.distance), "lookat": [float(x) for x in look]}
-            keep()
-        elif st["cam_cmd"] == "unlock":
-            follow.head = False
-            follow.h = follow.ref(d)
-            follow.reset()
-        st["cam_cmd"] = None
-        p = st["cam_pose"] if st["cam_lock"] else None
-        if p is None:
-            follow.update(d)
-        elif "fixed" in p:
-            c.type, c.fixedcamid = FIXED, p["fixed"]
-        else:
-            c.type = FREE
-            c.azimuth, c.elevation, c.distance = p["azimuth"], p["elevation"], p["distance"]
-            c.lookat[:] = p["lookat"]
+        if c.type == FIXED:
+            return {"type": "fixed", "id": int(c.fixedcamid)}
+        if c.type == FREE:
+            return {"type": "free", "azimuth": round(float(c.azimuth), 1), "elevation": round(float(c.elevation), 1),
+                    "distance": round(float(c.distance), 3), "lookat": [round(float(x), 3) for x in c.lookat]}
+        return {"type": "follow", "head": bool(follow.head), "offset": round(float(follow.offset), 1),
+                "elevation": round(float(c.elevation), 1), "distance": round(float(c.distance), 3)}
+
+    def camera(d, now):
+        """The follow camera for this frame (under the viewer's lock). With Persist Camera on, the kept view is put
+        back once at launch, and the view is kept whenever it has changed (at most once a second)."""
+        c = v.cam
+        p = st["cam_pose"]
+        if not cam["restored"]:
+            cam["restored"] = True
+            if st["cam_keep"] and p:
+                if p["type"] == "fixed":
+                    c.type, c.fixedcamid = FIXED, p["id"]
+                elif p["type"] == "free":
+                    c.type = FREE
+                    c.azimuth, c.elevation, c.distance = p["azimuth"], p["elevation"], p["distance"]
+                    c.lookat[:] = p["lookat"]
+                else:
+                    follow.head = p["head"] and follow.head_q is not None
+                    follow.h = follow.ref(d)
+                    follow.reset()
+                    c.elevation, c.distance, follow.offset = p["elevation"], p["distance"], p["offset"]
+                    c.azimuth = follow.set_az = follow.h + follow.offset
+        follow.update(d)
+        if st["cam_keep"] and now - cam["saved"] >= 1.:
+            cur = view()
+            if cur != p:
+                st["cam_pose"], cam["saved"] = cur, now
+                keep()
 
     # Stand toggle. The remote's lock long press is stand OR stow, whichever the robot is not doing, so the toggle
     # first looks at the robot: it is up while md_control commands current into a leg or wheel (all zero when stowed).
@@ -763,8 +773,6 @@ def run(a, ui):
         with objc.autorelease_pool():
             now = time.monotonic()
             stand(now)
-            if st["toggle_head"] and st["cam_lock"]:
-                st["toggle_head"] = False                    # F10 changes the camera: not while it is locked
             if st["toggle_head"]:
                 st["toggle_head"] = False
                 with v.lock():
@@ -853,13 +861,13 @@ def run(a, ui):
                 src.draw(v, m, d)
             if overlay:
                 with v.lock():
-                    camera(d)
+                    camera(d, now)
                 overlay.draw(v, cols, st["col"], st["cur"], src, ch, vx, wz,
                              None if isinstance(src, TwinSource) else (((ch[3] & 0x3F) - 31) / 31) * a.tilt_max)
             else:
                 # Stock view: follow camera; corner label names collection, scene and time.
                 with v.lock():
-                    camera(d)
+                    camera(d, now)
                 if now >= label_next:
                     label_next = now + 0.25
                     v.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
