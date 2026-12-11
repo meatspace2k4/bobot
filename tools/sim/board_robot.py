@@ -40,7 +40,28 @@ LINES = {"right_serial": ("R1", "R2", "RW"), "left_serial": ("L1", "L2", "LW"), 
 CONFIG = {"L1": "joint_l1", "L2": "joint_l2", "LW": "joint_lw", "R1": "joint_r1", "R2": "joint_r2", "RW": "joint_rw",
           "head_yaw_joint": "joint_gimy"}
 JOINTS = ("L1", "L2", "LW", "R1", "R2", "RW", "head_yaw_joint")
-WATCHDOG = 0.5            # ESC: 500 loop ticks without a 0x03, at an assumed 1 kHz
+# ESC firmware, read from its decompilation (esc_decomp.c; x5emu esc_firmware.md):
+#  - FUN_7ff4, called from the control-loop interrupt (FUN_8d04) in every motor state, counts loop ticks since the
+#    last type 0x03 or 0x02 frame (FUN_86e6 clears the count) and trips at 500. The loop timer (0x40010600) is loaded
+#    with 48000 from a 96 MHz core clock: 2 kHz, so 250 ms. (That the timer's zero divider field means /1 is the
+#    chip's, not read from code.)
+#  - The trip sets control mode 9 and fault bit 0. It does NOT switch the PWM off. Mode 9 (FUN_76c2 case 9) is
+#    velocity damping with the current loop running: current target = (-speed * gain) >> 10, limited to +-limit,
+#    gain 2460 and limit 2000 by default (tables 0x20001748 / 0x200017e0). speed is the state frame's speed field,
+#    the target is on the scale of a 0x03 current. It is applied only while the motor is enabled (state 6).
+#  - Nothing times out after that; the next 0x03 gives the mode back.
+WATCHDOG = 500 / 2000.    # s
+M9_GAIN, M9_LIMIT = 2460, 2000
+
+
+def mode9_current(speed):
+    """ESC control mode 9: the current target for a speed (both in the ESC's own units, see above)."""
+    return max(-M9_LIMIT, min(M9_LIMIT, (-int(speed) * M9_GAIN) >> 10))
+
+
+def watchdog_tripped(now, last):
+    """True when an ESC whose last 0x03/0x02 came at `last` (None: none since power-on) has tripped by `now`."""
+    return last is not None and now - last > WATCHDOG
 
 
 def i16(v):
@@ -76,6 +97,7 @@ class Body:
                 elif name in ("LW_Link", "RW_Link"):
                     m.geom_contype[g], m.geom_conaffinity[g] = 4, 5
         self.cmd = {n: 0. for n in JOINTS}          # torque asked of each joint, Nm
+        self.damp = set()                           # joints whose ESC is in mode 9 (its watchdog tripped)
         self.lock = threading.Lock()                # held by physics while stepping, and by the viewer's sync
         self.snap = self.snapshot()
         self.steps, self.ticks = 0, 0
@@ -92,8 +114,11 @@ class Body:
         d = self.d
         return {n: (float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]]), float(d.ctrl[self.ja[n]])) for n in JOINTS}
 
-    def tick(self, dt):
-        """Advance the body by dt s, the time since md_control's last command on the clock line: the body runs in
+    def tick(self, dt, control=True):
+        """Advance the body by dt s. control: this is md_control's command on the clock line (those are counted in
+        ticks); otherwise the body going on by itself while that line is silent: a body does not stop because the
+        board has. Its motors then do what their ESCs do by themselves (self.damp: joints whose ESC is in mode 9).
+        dt is the time since md_control's last command on the clock line: the body runs in
         the board's time (the guest's clock is the host's), as the real robot's does in its controller's. Stepped
         by a fixed period per command (1 ms) it ran at md_control's loop rate over 1 kHz: at the board's 530 Hz,
         half speed, and the balance controller, tuned for the real plant, overdrove it and it fell on standing."""
@@ -105,6 +130,9 @@ class Body:
             for _ in range(steps):
                 for n in JOINTS:
                     t = self.cmd[n]
+                    if n in self.damp:                      # ESC mode 9, from the speed its state frame reports
+                        c = self.motor[n]
+                        t = mode9_current(i16(d.qvel[self.jv[n]] * c["ratio"] * SPEED)) * c["ratio"] / c["kt"]
                     if n in self.spring:
                         a = d.qpos[self.jq[n]] - 1.0
                         t += self.spring[n] * (.22 * math.sin(a) + .15 * math.sin(2 * a))
@@ -112,7 +140,7 @@ class Body:
                 mujoco.mj_step(m, d)
                 self.steps += 1
             self.snap = self.snapshot()
-            self.ticks += 1
+            self.ticks += 1 if control else 0
             self.imu_sample()
 
     def imus(self, x5emu, log):
@@ -233,6 +261,7 @@ class Line:
         for h, e in self.v1.esc.items():
             self.esc[joints[0] if h == 0x023F else joints[h & 0xF]] = e
         self.last03, self.n03, self.gap_max, self.held = None, 0, 0., False
+        self.clock_t, self.clock_lock = None, threading.Lock()   # clock line: the time the body has been advanced to
         self.tick03 = None                            # body tick of this line's last 0x03 (lockstep watchdog)
         self.clock, self.dt = False, 0.001            # set in main: the line whose 0x03 advances the body
         self.seen = set()
@@ -265,7 +294,8 @@ class Line:
             self.last03, self.n03 = now, self.n03 + 1
             if self.held:
                 self.held = False
-                log(f"[ttyS{self.port}] 0x03 again: ESCs leave hold (mode 9), fault bit 0 cleared")
+                self.body.damp.difference_update(self.joints)
+                log(f"[ttyS{self.port}] 0x03 again: ESCs leave mode 9, fault bit 0 cleared")
             for e in self.esc.values():
                 e.faults &= ~1
             cur = struct.unpack_from("<3h", pl)
@@ -276,8 +306,9 @@ class Line:
                 c = self.body.motor[j]
                 self.body.cmd[j] = cur[k] * c["ratio"] / c["kt"] if on else 0.
             if self.clock:
-                prev, self.clock_t = getattr(self, "clock_t", None), now
-                self.body.tick(min(now - prev, 0.1) if prev is not None else self.dt)
+                with self.clock_lock:
+                    prev, self.clock_t = self.clock_t, now
+                    self.body.tick(min(now - prev, 0.1) if prev is not None else self.dt)
             self.tick03 = self.body.ticks
             return self.chain(0)
         if t == 0x12 and pl:
@@ -285,6 +316,7 @@ class Line:
             return self.chain(k)[:29] if k < len(self.joints) else None
         if t == 0x02 and len(pl) >= 20:
             self.note(fr, "type 0x02 control-mode targets (ESC position/speed loops not modelled; currents kept)")
+            self.last03 = time.monotonic()                   # FUN_86e6: a 0x02 clears the watchdog count as well
             return self.chain(0)
         return self.note(fr, "not handled")
 
@@ -295,16 +327,27 @@ class Line:
         return None
 
     def watchdog(self):
+        """The ESCs' watchdog, in their own time (they have their own clock: it runs whatever the X5 is doing), and,
+        on the clock line, the body going on in real time while md_control is not commanding it."""
         while True:
-            time.sleep(0.05)
-            if self.joints and self.tick03 is not None and not self.held and \
-                    (self.body.ticks - self.tick03) * self.dt > WATCHDOG:
+            time.sleep(0.005 if self.clock else 0.02)
+            now = time.monotonic()
+            if self.clock:
+                with self.clock_lock:
+                    if self.clock_t is None:
+                        self.clock_t = now                   # before the board's first command
+                    elif now - self.clock_t > 0.02:          # the clock line is silent: the body is not
+                        self.body.tick(now - self.clock_t, control=False)
+                        self.clock_t = now
+            if self.joints and not self.held and watchdog_tripped(now, self.last03):
                 self.held = True
                 for j in self.joints:
                     self.body.cmd[j] = 0.
+                    if self.esc[j].enabled if j in self.esc else True:
+                        self.body.damp.add(j)                # enabled: mode 9 damps; not enabled: PWM off already
                 for e in self.esc.values():
                     e.faults |= 1
-                log(f"[ttyS{self.port}] no 0x03 for {WATCHDOG / self.dt:.0f} control ticks: ESCs to hold (mode 9), fault bit 0, no torque")
+                log(f"[ttyS{self.port}] no 0x03 for {WATCHDOG * 1000:.0f} ms: ESCs to mode 9 (velocity damping), fault bit 0")
 
     def serve(self):
         import v1core
