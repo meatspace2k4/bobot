@@ -191,10 +191,11 @@ class StateFrameSurvivesThePhysics(unittest.TestCase):
         self.assertEqual(self.position(b.state("l_hip", 1)), first)
 
 
-class AnswerBeforeStep(unittest.TestCase):
-    """The clock line answers md_control's 0x03 before the body is stepped: an answer that waits behind the physics
-    reaches md_control a period late, two land in one read and it throws both away ("Queue accumulation > 104")."""
-    def test_the_answer_is_sent_before_the_step(self):
+class StepBeforeAnswer(unittest.TestCase):
+    """The clock line steps the body under md_control's 0x03 before answering it: the state it gets back is the one
+    its command produced. Answered first, every state was a control period older than the command, and the robot
+    went over under JointPosCtrl (reset_verify grav_z -0.138 on entering NetControl)."""
+    def test_the_step_comes_before_the_answer(self):
         import socket, struct, threading
         order = []
 
@@ -207,7 +208,7 @@ class AnswerBeforeStep(unittest.TestCase):
 
         ln = br.Line.__new__(br.Line)
         ln.port, ln.joints, ln.body, ln.esc, ln.uwb, ln.held, ln.seen = 3, ("A", "B", "C"), FakeBody(), {}, None, False, set()
-        ln.last03, ln.n03, ln.gap_max, ln.tick03, ln.step_due = None, 0, 0., None, None
+        ln.last03, ln.n03, ln.gap_max, ln.tick03 = None, 0, 0., None
         ln.clock, ln.dt, ln.clock_t, ln.clock_lock, ln.wlock = True, 0.001, None, threading.Lock(), threading.Lock()
         ln.path, ln.sock = "", None
         sent = []
@@ -220,7 +221,7 @@ class AnswerBeforeStep(unittest.TestCase):
                 pass
         ln.v1 = None
         ln.serve_once(S())
-        self.assertEqual(order, ["answer", "step"])
+        self.assertEqual(order, ["step", "answer"])
         self.assertEqual(len(sent[0]), 87)
 
 

@@ -287,7 +287,6 @@ class Line:
         self.last03, self.n03, self.gap_max, self.held = None, 0, 0., False
         self.clock_t, self.clock_lock = None, threading.Lock()   # clock line: the time the body has been advanced to
         self.tick03 = None                            # body tick of this line's last 0x03 (lockstep watchdog)
-        self.step_due = None                          # clock line: the step to take once the answer has gone (s)
         self.booted = None                            # clock line: called when the board comes back after a loss
         self.was_up = False
         self.clock, self.dt = False, 0.001            # set in main: the line whose 0x03 advances the body
@@ -344,11 +343,11 @@ class Line:
                 c = self.body.motor[j]
                 self.body.cmd[j] = cur[k] * c["ratio"] / c["kt"] if on else 0.
             if self.clock:
-                # the step is taken after the answer has gone (serve): an answer never waits behind the physics,
-                # here or on the other lines, which wait for the body's lock while it steps
+                # the body moves under this command before it is answered: the state md_control gets back is the
+                # one its command produced, as an ESC answers after its control period
                 with self.clock_lock:
                     prev, self.clock_t = self.clock_t, now
-                    self.step_due = min(now - prev, 0.1) if prev is not None else self.dt
+                    self.body.tick(min(now - prev, 0.1) if prev is not None else self.dt)
             self.tick03 = self.body.ticks
             return self.chain(0)
         if t == 0x12 and pl:
@@ -484,9 +483,6 @@ class Line:
                         s.sendall(b"".join(out))
                 except OSError:
                     break
-            if self.step_due is not None:
-                dt, self.step_due = self.step_due, None
-                self.body.tick(dt)
 
     def serve(self):
         import v1core
