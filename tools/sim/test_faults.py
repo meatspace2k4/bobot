@@ -35,6 +35,14 @@ class Event(unittest.TestCase):
         e = bv.fault_event(KNEE_DOWN)
         self.assertEqual((e[1], e[2]), (False, "control::pnc_motor_offline l_knee(1)"))
 
+    def test_a_line_with_the_kernels_spelled_out_bytes(self):
+        # as the board's kernel writes a /dev/kmsg record to the console: colour codes and UTF-8 as \\xNN text
+        line = ("[  935.720805] \\x1b[2m2026-12-12T20:39:02.240378Z\\x1b[0m \\x1b[32m INFO\\x1b[0m "
+                "\\x1b[2mmd_hmsd::router\\x1b[0m\\x1b[2m:\\x1b[0m ASSERT control::pnc_rc_lost("
+                "\\xe5\\xa4\\xb1\\xe6\\x8e\\xa7 (ctrl_cmd \\xe6\\x96\\xad\\xe6\\xb5\\x81)) inst=rc(0) sev=Info\r")
+        self.assertEqual(bv.fault_event(line), ("935.721", True, "control::pnc_rc_lost rc(0)", "control::pnc_rc_lost",
+                                                "rc(0)", "失控 (ctrl_cmd 断流)", "Info"))
+
     def test_other_lines_are_not_faults(self):
         for line in NOT_FAULTS:
             self.assertIsNone(bv.fault_event(line), line)

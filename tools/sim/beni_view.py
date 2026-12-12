@@ -481,10 +481,21 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]")
 
 
+KMSG_ESCAPE = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
+
+
+def kmsg_text(line):
+    """A kernel log line as its writer wrote it: the kernel spells out every byte of a /dev/kmsg record outside
+    printable ASCII as \\xNN text, colour codes and UTF-8 alike (`\\x1b[2m`, `\\xe5\\xa4\\xb1`). Those runs back to bytes,
+    read as UTF-8."""
+    return KMSG_ESCAPE.sub(lambda m: bytes.fromhex(m.group(0).replace("\\x", "")).decode("utf-8", "replace"), line)
+
+
 def clean(line):
-    """A line of terminal output as plain text: colour codes and control characters out, tabs as spaces. (A control
-    character left in, a carriage return for one, is drawn as a line break and runs the text out of its row.)"""
-    return CONTROL.sub("", ANSI.sub("", line)).replace("\t", "    ").rstrip()
+    """A line of terminal output as plain text: the kernel's spelled-out bytes decoded, colour codes and control
+    characters out, tabs as spaces. (A control character left in, a carriage return for one, is drawn as a line break
+    and runs the text out of its row.)"""
+    return CONTROL.sub("", ANSI.sub("", kmsg_text(line))).replace("\t", "    ").rstrip()
 
 
 def wrap(text, wide):
