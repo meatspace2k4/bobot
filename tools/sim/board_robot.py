@@ -730,11 +730,14 @@ def rc_frame(ch0, ch1, flags=0, dev=0):
     """The remote's joystick report as md_sys reads it on ttyS7 (uwb_serial_handler.c, V0 cmd 0x33 -> uwb_rc_handler.c
     FUN_0049ed60): [0x55][len][0x00][0x33] payload CRC-8 (the V1 table, seed 0x99) over everything before it.
     payload[0] flags: jump bits 0-2, speed bits 3-4, lock bit 5, camera bit 6, game bit 7; [1] dev << 5 (| chg bit 1,
-    midk bit 2); [2] 0; [3] ch0, [4] ch1, signed percent (-100..100); [5..9] the remote's IMU (0 here); then the UWB
+    midk bit 2); [2] battery percent; [3] ch0, [4] ch1, signed percent (-100..100); [5..9] the remote's IMU (0 here); then the UWB
     range fields, 0. md_sys needs more than 0x17 bytes after the header. `flags`: payload[0] in its low byte, the low
     five bits of payload[1] above it (see K_JUMP ... K_MIDK)."""
     import v1proto
-    pl = bytes([flags & 0xFF, (dev & 7) << 5 | (flags >> 8) & 0x1F, 0, ch0 & 0xFF, ch1 & 0xFF]) + bytes(0x18 - 5)
+    # payload[2] is the remote's battery level. Its stick MCU (image lz110_0702) reports 100 for its first 3 s and
+    # then 25/50/75/100 from the cell voltage (100 above 3945 mV); a 0 was never a value it sends.
+    # LAB assumption: a full cell, not charging (payload[1] bit 1 clear).
+    pl = bytes([flags & 0xFF, (dev & 7) << 5 | (flags >> 8) & 0x1F, 100, ch0 & 0xFF, ch1 & 0xFF]) + bytes(0x18 - 5)
     b = bytes([0x55, 4 + len(pl) + 1, 0x00, 0x33]) + pl
     return b + bytes([v1proto.crc8(b)])
 
