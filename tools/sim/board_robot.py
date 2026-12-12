@@ -288,6 +288,8 @@ class Line:
         self.clock_t, self.clock_lock = None, threading.Lock()   # clock line: the time the body has been advanced to
         self.tick03 = None                            # body tick of this line's last 0x03 (lockstep watchdog)
         self.step_due = None                          # clock line: the step to take once the answer has gone (s)
+        self.booted = None                            # clock line: called when the board comes back after a loss
+        self.was_up = False
         self.clock, self.dt = False, 0.001            # set in main: the line whose 0x03 advances the body
         self.seen = set()
         self.sock, self.wlock = None, threading.Lock()
@@ -502,6 +504,9 @@ class Line:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
             self.sock = s
             log(f"[ttyS{self.port}] connected: {', '.join(self.joints) or ', '.join(n for n, _ in self.v1.devs.values())}")
+            if self.was_up and self.booted:
+                self.booted()
+            self.was_up = True
             self.serve_once(s)
             self.sock = None
             s.close()
@@ -852,6 +857,8 @@ class LocalLink:
         sys.setswitchinterval(1e-4)
         for ln in self.lines:
             ln.dt, ln.clock = dt, ln.port == clock
+            if ln.clock:
+                ln.booted = lambda: self.set_down(start)
             ln.v1.log = lambda s, p=ln.port: self.note(f"[ttyS{p}] {s}")
             threading.Thread(target=_interactive(ln.serve), daemon=True).start()
         threading.Thread(target=_interactive(self._publish), daemon=True).start()
@@ -860,6 +867,13 @@ class LocalLink:
         self.eyes = None             # the latest 14 (r, g, b) from SPI5, when the board offers run/spi5.sock
         threading.Thread(target=self._eyes, args=(os.path.join(x5emu, "run/spi5.sock"),), daemon=True).start()
         threading.Thread(target=self._speaker, args=(os.path.join(x5emu, "run/i2s0.sock"),), daemon=True).start()
+
+    def set_down(self, start):
+        """The board has been off and is booting again: the robot is set down where it starts, sitting upright, as
+        someone puts a robot down before switching it on. A body left where it fell (on its side, grav_z 0.37) made
+        the next stand's homing run against the floor and time out (JointResetTimeout)."""
+        self.b.place(start["qpos"], start["qvel"])
+        log("board: back after a loss; the robot is set down at its start pose")
 
     def _eyes(self, path):
         """The eye LED chain on SPI5 (eye_leds.md): one chip-select transaction is one frame. Board records:

@@ -224,5 +224,31 @@ class AnswerBeforeStep(unittest.TestCase):
         self.assertEqual(len(sent[0]), 87)
 
 
+
+class SetDownOnBoardBoot(unittest.TestCase):
+    """A board that goes away and comes back has been switched off and on: the body is set down at its start, not
+    left where it fell. Not on the link's first connection (the board was already running)."""
+    def test_the_second_connection_sets_it_down(self):
+        import os, socket, tempfile, threading, time
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "uart3.sock")
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(path)
+        srv.listen(1)
+        ln = br.Line.__new__(br.Line)
+        ln.port, ln.joints, ln.button, ln.path, ln.sock = 3, (), None, path, None
+        ln.v1 = type("V", (), {"devs": {}})()
+        ln.was_up, calls = False, []
+        ln.booted = lambda: calls.append(1)
+        ln.serve_once = lambda s: None                  # the board closes at once
+        threading.Thread(target=ln.serve, daemon=True).start()
+        c, _ = srv.accept(); c.close()
+        time.sleep(0.2)
+        self.assertEqual(calls, [])
+        c, _ = srv.accept(); c.close()
+        time.sleep(0.2)
+        self.assertEqual(calls, [1])
+
+
 if __name__ == "__main__":
     unittest.main()
