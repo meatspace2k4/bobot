@@ -116,11 +116,17 @@ def use_firmware(fw):
 class Net:
     """A Beni policy: obs (1, 40) and memory (1, 1, 512) -> 7 actions and the next memory. .onnx through
     onnxruntime (open-beni's `actions`, or the firmware's real_rl actor, whose `action_mean` is its action);
-    .mnn, the robot's own format, through MNN."""
+    .mnn, the robot's own format, through MNN. The file is loaded on the first step, not when the Net is made: a
+    scene that never steps the sim's body (the board scene, where the board's firmware drives the robot) loads no
+    policy."""
 
     def __init__(self, path, ins=("obs", "h_in"), outs=("actions", "h_out")):
         self.path = Path(path)
         self.ins, self.mnn_outs = ins, outs
+        self.loaded = False
+
+    def _load(self):
+        outs = self.mnn_outs
         if self.path.suffix == ".mnn":
             import MNN
             self.M, self.it = MNN, MNN.Interpreter(str(self.path))
@@ -131,8 +137,11 @@ class Net:
             self.s = ort.InferenceSession(str(self.path), so, providers=["CPUExecutionProvider"])
             outs = [o.name for o in self.s.get_outputs()]
             self.outs = ["action_mean" if "action_mean" in outs else "actions", "h_out"]
+        self.loaded = True
 
     def __call__(self, obs, h):
+        if not self.loaded:
+            self._load()
         if self.path.suffix != ".mnn":
             a, h = self.s.run(self.outs, {"obs": obs, "h_in": h})
             return a[0].astype(np.float32), h

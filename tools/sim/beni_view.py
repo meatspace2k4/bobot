@@ -402,10 +402,13 @@ class PacketLog:
     def poll(self):
         pass
 
-    def add(self, got):
+    def add(self, got, also=None):
+        """also: called under the same lock (a subclass's record kept beside the rows)."""
         if not got:
             return
         with self.lock:
+            if also:
+                also()
             for r in got:
                 label = tuple(r[:self.LABEL])
                 if not (isinstance(r, More) or (self.JOIN and (label == self.label or not any(label)))):
@@ -416,6 +419,9 @@ class PacketLog:
                 self.back = min(len(self.rows), self.back + len(got))
 
     following = property(lambda self: self.back == 0, doc="Whether the view is at the newest row and follows new ones.")
+
+    def viewed(self, start, end):
+        """Called by view(), under the lock, with the rows it gives (indices into self.rows)."""
 
     def last(self, n, has=None):
         """The newest n rows, whole (each with its group's label), oldest first; with `has`, the newest n whose text
@@ -442,6 +448,7 @@ class PacketLog:
             for group, label, rest in itertools.islice(self.rows, max(0, end - n), end):
                 rows.append((label if group != last else ("",) * self.LABEL) + rest)
                 last = group
+            self.viewed(max(0, end - n), end)
             where = "live" if not self.back else f"{end} of {total}, scroll down for newer"
             return rows, f"{self.SOURCE}   {max(self.seen, total)} {self.UNIT}   {where}" if total else self.WAITING
 
@@ -477,25 +484,9 @@ class WifiLog(PacketLog):
         self.add([p for ln in lines for p in _parse_wlan(ln, self.link)])
 
 
-ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]")
-
-
-KMSG_ESCAPE = re.compile(r"(?:\\x[0-9a-fA-F]{2})+")
-
-
-def kmsg_text(line):
-    """A kernel log line as its writer wrote it: the kernel spells out every byte of a /dev/kmsg record outside
-    printable ASCII as \\xNN text, colour codes and UTF-8 alike (`\\x1b[2m`, `\\xe5\\xa4\\xb1`). Those runs back to bytes,
-    read as UTF-8."""
-    return KMSG_ESCAPE.sub(lambda m: bytes.fromhex(m.group(0).replace("\\x", "")).decode("utf-8", "replace"), line)
-
-
-def clean(line):
-    """A line of terminal output as plain text: the kernel's spelled-out bytes decoded, colour codes and control
-    characters out, tabs as spaces. (A control character left in, a carriage return for one, is drawn as a line break
-    and runs the text out of its row.)"""
-    return CONTROL.sub("", ANSI.sub("", kmsg_text(line))).replace("\t", "    ").rstrip()
+# the console's line cleaner, shared with tools/sim/loglines.py (which prints the lines the copy button names)
+from loglines import ANSI, CONTROL, KMSG_ESCAPE, kmsg_text, clean
+import loglines
 
 
 def wrap(text, wide):
@@ -778,7 +769,9 @@ class LinkLog(PacketLog):
 
 class TextLog(PacketLog):
     """A tab that follows a text file of x5emu's run directory, read-only: from the file's last part when the viewer
-    starts (not a whole run's output), then line by line, and from the beginning when the file is started again."""
+    starts (not a whole run's output), then line by line, and from the beginning when the file is started again.
+    Each row keeps the number of the file's line it shows (loglines.py: the n-th line ending in a line feed; the
+    pieces a carriage return cuts a line into are rows of the same number), for the copy button's reference."""
     FILE, ROWS = "", staticmethod(lambda line: [])
     UNIT = "lines"
     LABEL, JOIN = 4, True       # a line's label is its time and who wrote it; lines that share it are one group
@@ -787,6 +780,9 @@ class TextLog(PacketLog):
     def __init__(self, run=None):
         super().__init__()
         self.path, self.at = os.path.join(run or run_dir(), self.FILE), None
+        self.nums = collections.deque(maxlen=self.CAP)       # the file line of each row in self.rows
+        self.line = 0                                        # line feeds before self.at
+        self.in_view = []                                    # the file lines of the rows view() last gave
 
     def poll(self):
         try:
@@ -796,6 +792,15 @@ class TextLog(PacketLog):
         first = self.at is None
         if first or self.at > sz:                # first read, or the file was started again (a board restart)
             self.at = max(0, sz - self.FIRST) if first else 0
+            self.line = 0
+            if self.at:
+                with open(self.path, "rb") as f:     # the lines before the part read: counted once, not shown
+                    left = self.at
+                    while left:
+                        b = f.read(min(left, 1 << 20))
+                        if not b:
+                            break
+                        self.line, left = self.line + b.count(b"\n"), left - len(b)
         try:
             with open(self.path, "rb") as f:
                 f.seek(self.at)
@@ -803,11 +808,28 @@ class TextLog(PacketLog):
         except OSError:
             return
         cut = max(data.rfind(b"\n"), data.rfind(b"\r")) + 1      # whole lines only: the rest waits for next time
-        lines = text_lines(data[:cut])
-        if first and self.at:
-            lines = lines[1:]                    # the read began inside a line
-        self.at += cut
-        self.add([r for ln in lines for r in self.ROWS(ln)])
+        segs = data[:cut].split(b"\n")          # the last: the start of a line not ended yet, up to a carriage return
+        start, self.at = self.at, self.at + cut
+        rows, nums = [], []
+        for i, seg in enumerate(segs):
+            ended = i < len(segs) - 1
+            if not ended and not seg:
+                break
+            num = self.line + 1                  # a line's pieces read before its line feed keep its number
+            self.line += ended
+            if first and start and i == 0:
+                continue                         # the read began inside a line
+            for part in loglines.parts(seg):
+                got = self.ROWS(part)
+                rows += got
+                nums += [num] * len(got)
+        self.add(rows, nums)
+
+    def add(self, got, nums=()):
+        super().add(got, lambda: self.nums.extend(nums))
+
+    def viewed(self, start, end):
+        self.in_view = list(itertools.islice(self.nums, start, end))
 
 
 class ConsoleLog(TextLog):
@@ -1268,6 +1290,7 @@ class Overlay:
         # The bus panel's tabs: 0 the firmware bus (its content, the link's log, is made when a scene with a link shows), 1 monitor, 2 wifi, 3 console, 4 emulator, 5 blackbox, 6 faults (self.nets: tab -> its PacketLog).
         # chose(i) is told of a click.
         self.bus_tab, self.nets, self.chose, self.scrolled = 0, {}, None, 0.
+        self.sel, self.anchor, self.copied = {}, None, 0.   # selected file lines per text tab (first, last); drag start; when copied
         self.rows_next, self.rows_for, self.rows_made = 0., None, ([], "")
         # Offscreen context before the viewer exists: creating it afterwards hangs under mjpython.
         self.inset = mujoco.Renderer(sim.m, self.INSET_H, self.INSET_W)
@@ -1385,13 +1408,20 @@ class Overlay:
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD))
                 elif self.bus_tab >= 3:      # console, emulator, faults: a time, who or what kind, the line
                     heads = ("TIME", "", "", {3: "FROM", 6: "SEV"}.get(self.bus_tab, "KIND"), "FAULT" if self.bus_tab == 6 else "LINE")
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, hud.TEXT_AT)
+                    a, b = self.sel.get(self.bus_tab, (0, -1))
+                    marked = tuple(i for i, n in enumerate(getattr(net, "in_view", ())) if a <= n <= b)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, hud.TEXT_AT, marked,
+                                       "copied" if now - self.copied < 1.5 else "copy selected" if marked or b >= a else "copy view")
                 else:
                     panel = hud.netlog(names, self.bus_tab, status, rows, k)
                 if hasattr(net, "click"):    # a tab whose rows and headings take clicks (\u25be marks the heading that does)
                     regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
                     regions.append(("bus", panel.head, "point", lambda x, y, net=net: self.clicked(net, x, None)))
                 regions.append(("bus", panel.body, "scroll", self.scroll))
+                if isinstance(net, TextLog):     # rows that can be selected, and the copy button
+                    regions.append(("bus", panel.body, "drag", lambda kind, x, y, net=net: self.select(net, kind, y)))
+                    if panel.copy_rect:
+                        regions.append(("bus", panel.copy_rect, "click", lambda net=net: self.copy(net)))
             items["bus"] = (panel, lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
             regions += [("bus", r, "click", lambda i=i: self.pick(i)) for i, r in enumerate(panel.tab_rects)]
         Cost.took("hud:bus panel")
@@ -1414,6 +1444,42 @@ class Overlay:
         else:
             net.click(int(y // 14), x)      # a row is 14 points
         self.next_ui = self.rows_next = 0.
+
+    def select(self, net, kind, y):
+        """Main thread: a press and drag over a text tab's rows selects the file lines they show. A press and release
+        on the one line already selected lets the selection go."""
+        rows = net.in_view
+        if not rows:
+            return
+        line = rows[max(0, min(len(rows) - 1, int(y // 14)))]     # a row is 14 points; past the edges: the end row
+        tab = self.bus_tab
+        if kind == "down":
+            self.anchor = line
+            self.dropped = self.sel.get(tab) == (line, line)
+            self.sel[tab] = (line, line)
+        elif self.anchor is not None:
+            self.sel[tab] = (min(self.anchor, line), max(self.anchor, line))
+            if kind == "up":
+                if self.dropped and self.sel[tab] == (line, line):
+                    self.sel.pop(tab)
+                self.anchor = None
+        self.next_ui = self.rows_next = 0.
+
+    def copy(self, net):
+        """Main thread: the copy button. On the clipboard goes a reference to the lines (the selected ones, or else the
+        ones in view), not the lines: tools/sim/loglines.py prints them (see AGENTS.md)."""
+        a, b = self.sel.get(self.bus_tab, (0, -1))
+        with net.lock:
+            nums = sorted({n for n in net.nums if a <= n <= b}) if b >= a else sorted(set(net.in_view))
+        text = loglines.reference(net.FILE, nums)
+        if not text:
+            return
+        import AppKit
+        pb = AppKit.NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+        self.copied, self.next_ui = time.monotonic(), 0.
+        print(f"copied: {text}", flush=True)
 
     def scroll(self, points):
         """Main thread: a scroll over a packet tab, in points, up positive (towards older packets)."""
@@ -2078,9 +2144,12 @@ def run(a, ui):
                     print("ARMED: arrow keys drive the real Beni" if on else "disarmed", flush=True)
             if st["knock"]:
                 st["knock"] = False
-                with v.lock():
-                    sim.knock()
-            if st.pop("fw_ego", False) and isinstance(src, FirmwareSource):
+                if on_board(src):
+                    print("knock: not in the board scene (the sim does not move the board's body)", flush=True)
+                else:
+                    with v.lock():
+                        sim.knock()
+            if st.pop("fw_ego", False) and isinstance(src, FirmwareSource) and not on_board(src):
                 src.ego(not src.ego_switch)
             if st["ego_key"] and isinstance(src, EgoSource):
                 c, st["ego_key"] = st["ego_key"], None
@@ -2136,17 +2205,17 @@ def run(a, ui):
                         print(f"  ch4 {ACTION_NAMES.get(code, code)}", flush=True)
                         if overlay:
                             overlay.action(code)
-                        if code == 1:
+                        if code == 1 and not on_board(src):     # on the board the jump goes out on the remote
                             sim.jump()
                     last_ch4 = ch[4]
-                    if len(ch) > 5 and ch[5] != last_ch5 and ch[5] in (554, 816):
+                    if len(ch) > 5 and ch[5] != last_ch5 and ch[5] in (554, 816) and not on_board(src):
                         sim.head.q = 0.0      # the real robot's posture command (sit 554 / stand 816) centres its head
                     last_ch5 = ch[5] if len(ch) > 5 else last_ch5
                     vx, wz = src.speeds(ch, n, a) if hasattr(src, "speeds") else (n(ch[0]) * a.vx_max, -n(ch[1]) * a.wz_max)
                     head_rate = -n(ch[2])
                     if isinstance(src, EgoSource):    # Ego acts at rest and gives way to the sticks
                         vx, wz, head_rate = src.ego.tick(vx, wz, head_rate, STEP)
-                    if isinstance(src, FirmwareSource):   # the firmware's own controller moves the body
+                    if isinstance(src, FirmwareSource):   # the firmware's own controller moves the body (board: the board's)
                         src.drive(ch, STEP)
                     else:
                         sim.step(vx, wz, sim.head.step(head_rate, STEP))
@@ -2175,6 +2244,12 @@ def run(a, ui):
             # refresh of the display (120 a second on this one), and drawing the frames is what the window costs.
             with v.lock():
                 time.sleep(max(0.001, 1 / 30 - (time.monotonic() - now)))
+
+
+def on_board(src):
+    """The board scene: the x5emu board's firmware is the robot's controller. The sim runs no policy of its own and
+    moves nothing of the body there: no sim.step, jump, knock or head centring; it shows the board link's body."""
+    return isinstance(src, BoardSource)
 
 
 def not_niced(start):

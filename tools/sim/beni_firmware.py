@@ -426,7 +426,22 @@ class BoardSource(FirmwareSource):
             self.link.b.place(sim.d.qpos, sim.d.qvel)
 
     def drive(self, ch, dt):
-        super().drive(ch, dt)
+        """One viewer step on the board: the body the board link reports is shown, and the viewer's keys go out as the
+        remote's sticks. Nothing of FirmwareSource.drive runs here: no fold switch, no stick topic, no detections
+        worked out from the sim's camera; the board's own programs decide everything."""
+        sim = self.sim
+        if self.link is not None and self.link.down:
+            print(f"board: {self.link.down}, attaching again", flush=True)
+            self.link = None
+            self.start(sim)
+        if self.link is None:
+            return
+        b = self.link.body
+        if b:
+            sim.d.qpos[:], sim.d.qvel[:] = b["q"], b["v"]
+            sim.head.q = float(sim.d.qpos[sim.jq["head_yaw_joint"]])
+            sim.update_rig()
+            mujoco.mj_forward(sim.m, sim.d)
         if self.link is not None:
             import board_robot
             pct = lambda v: max(-100, min(100, round((v - 1000) / 999 * 100)))

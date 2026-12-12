@@ -109,12 +109,8 @@ class BoardScene(unittest.TestCase):
         import types
         import beni_firmware as bf
         src = bf.BoardSource.__new__(bf.BoardSource)
-        src.link = types.SimpleNamespace(rc=None, eyes=None)
-        old, bf.FirmwareSource.drive = bf.FirmwareSource.drive, lambda self, ch, dt: None
-        try:
-            src.drive(ch, 0.02)
-        finally:
-            bf.FirmwareSource.drive = old
+        src.sim, src.link = None, types.SimpleNamespace(rc=None, eyes=None, down=None, body=None)
+        src.drive(ch, 0.02)
         return src.link.rc
 
     def test_space_is_the_jump_code_and_no_action_is_zero(self):

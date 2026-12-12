@@ -161,11 +161,12 @@ def chars(at, size=9):
 CHAR_W = {}
 
 
-def content(p, y, rows, n, heads, at, cut=None, note="", pad=12, row=14):
+def content(p, y, rows, n, heads, at, cut=None, note="", pad=12, row=14, marked=()):
     """A tab's content section, from y down: a rule, the column headings, then n rows of five columns (time,
     direction, length, protocol or source, text; a tab leaves the ones it has no use for empty). heads names the
     columns, at places the last four (the third ends there, the others start there), cut is how many characters of
-    the last column are drawn (as many as fit, if not given), note is written at the right of the headings. Leaves p.head and p.body (x, y, w, h from the
+    the last column are drawn (as many as fit, if not given), note is written at the right of the headings, marked are
+    the rows (from the top of the view) drawn selected. Leaves p.head and p.body (x, y, w, h from the
     panel's top left: the headings, and the rows, where a scroll moves through them). Returns where the section ends."""
     x_dir, x_len, x_sum, x_pay = (pad + x for x in at)
     cut = min(cut or 10 ** 6, chars(at[3]))
@@ -179,6 +180,9 @@ def content(p, y, rows, n, heads, at, cut=None, note="", pad=12, row=14):
     p.body = (0, y, p.w, row * n)
     if not rows:
         p.text(pad, y + 1, "nothing yet", 10, FAINT, mono=True)
+    for i in marked:
+        if 0 <= i < min(n, len(rows)):
+            p.box(pad - 4, y + row * i, p.w - 2 * pad + 8, row, (36, 58, 96))
     for i, (t, d, length, summary, payload) in enumerate(rows[:n]):
         yy = y + row * i
         p.text(pad, yy + 1, t, 9, DIM, mono=True)
@@ -239,17 +243,29 @@ def fitted(text, size, room, **kind):
 STATUS_H = 16     # the status line of a tab that is all content, between its title row and its headings
 
 
+COPY = "\u29c9"     # the copy button's glyph: two pages, one over the other
+
+
 @kept
-def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=PACKET_AT):
+def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=PACKET_AT,
+           marked=(), copy=None):
     """A tab that is all content (monitor, wifi, console, emulator, blackbox, faults): the title row, the
     tab's status (sub) on a line of its own, cut to the panel's width, then one content section of NET_ROWS rows.
-    Same width and title row as bus(). heads, at: see content()."""
+    Same width and title row as bus(). heads, at, marked: see content(). copy: the copy button's words (the glyph is
+    drawn before them) at the right of the status line, or None for no button; its rectangle is left in p.copy_rect."""
     pad = PANEL_PAD
     p = Panel(PANEL_W, pad + 20 + STATUS_H + content_height(NET_ROWS) + pad - 4, dots)
     with p:
         tab_row(p, pad, names, chosen)
-        p.text(pad, pad + 21, fitted(sub, 11, PANEL_W - 2 * pad), 11, DIM)
-        content(p, pad + 20 + STATUS_H, rows, NET_ROWS, heads, at)
+        room, p.copy_rect = PANEL_W - 2 * pad, None
+        if copy is not None:
+            label = f"{COPY} {copy}"
+            cw = width(label, 11) + 12
+            p.box(PANEL_W - pad - cw, pad + 18, cw, 17, (36, 58, 96), 4)
+            p.text(PANEL_W - pad - 6, pad + 21, label, 11, INK, right=True)
+            p.copy_rect, room = (PANEL_W - pad - cw, pad + 18, cw, 17), room - cw - 8
+        p.text(pad, pad + 21, fitted(sub, 11, room), 11, DIM)
+        content(p, pad + 20 + STATUS_H, rows, NET_ROWS, heads, at, marked=marked)
     return p
 
 
@@ -334,6 +350,7 @@ def glass_view():
         glass = objc.ivar()
         panning = objc.ivar.bool()
         poking = objc.ivar.bool()
+        dragging = objc.ivar()
 
         def acceptsFirstMouse_(self, e):
             return True
@@ -341,7 +358,7 @@ def glass_view():
         @objc.python_method       # a helper, not an Objective-C method
         def over(self, e, kind):
             pt = self.convertPoint_fromView_(e.locationInWindow(), None)
-            return next(((call, rect) if kind == "point" else call
+            return next(((call, rect) if kind in ("point", "drag") else call
                          for rect, k, call in self.glass.hot if k == kind and AppKit.NSPointInRect(pt, rect)), None)
 
         @objc.python_method       # a helper, not an Objective-C method
@@ -350,9 +367,13 @@ def glass_view():
 
         def mouseDown_(self, e):
             self.glass.parent.makeKeyWindow()      # this window cannot be key: the viewer's keeps the keyboard
-            call, at = self.over(e, "click"), self.over(e, "point")
-            self.poking = False
-            if not call and not at and e.modifierFlags() & AppKit.NSEventModifierFlagOption and self.glass.on_poke:
+            call, at, drag = self.over(e, "click"), self.over(e, "point"), self.over(e, "drag")
+            self.poking, self.dragging = False, None
+            if drag and not call:
+                # a press on rows that can be selected: the drag selects them (it does not reach the camera)
+                self.dragging = drag
+                self.drag_(e, "down")
+            elif not call and not at and e.modifierFlags() & AppKit.NSEventModifierFlagOption and self.glass.on_poke:
                 self.poking = True                 # Option + press off the panels: a hand on the robot, not the camera
                 self.poke_(e, "down")
             elif call:
@@ -380,14 +401,26 @@ def glass_view():
             self.glass.on_poke(kind, pt.x / b.size.width, pt.y / b.size.height, b.size.width / b.size.height,
                                bool(e.modifierFlags() & AppKit.NSEventModifierFlagShift))
 
+        @objc.python_method
+        def drag_(self, e, kind):
+            """Tell a "drag" region's callback(kind, x, y): kind down, move or up, from the region's top left."""
+            call, rect = self.dragging
+            pt = self.convertPoint_fromView_(e.locationInWindow(), None)
+            call(kind, pt.x - rect.origin.x, rect.origin.y + rect.size.height - pt.y)
+
         def mouseDragged_(self, e):
-            if self.poking:
+            if self.dragging:
+                self.drag_(e, "move")
+            elif self.poking:
                 self.poke_(e, "move")
             else:
                 self.under().mouseDragged_(e)
 
         def mouseUp_(self, e):
-            if self.poking:
+            if self.dragging:
+                self.drag_(e, "up")
+                self.dragging = None
+            elif self.poking:
                 self.poking = False
                 self.poke_(e, "up")
             else:
@@ -429,9 +462,11 @@ class Glass:
 
     def show(self, items, regions=()):
         """items: name -> (panel, place), place(W, H, w, h) -> the panel's bottom left corner in the window (points).
-        regions: (item name, (x, y, w, h) from that panel's top left, "click" | "point" | "scroll", callback). A click
-        on a "click" region calls callback(), on a "point" region callback(x, y) from the region's top left; a scroll
-        calls callback(points, up positive). All on the main thread."""
+        regions: (item name, (x, y, w, h) from that panel's top left, "click" | "point" | "scroll" | "drag", callback). A
+        click on a "click" region calls callback(), on a "point" region callback(x, y) from the region's top left; a
+        scroll calls callback(points, up positive); a press, drag and release that start on a "drag" region call
+        callback("down" | "move" | "up", x, y), x and y from the region's top left (y past its edges while the pointer
+        is). All on the main thread."""
         with self.lock:
             self.next = (items, regions)
             if self.queued:
