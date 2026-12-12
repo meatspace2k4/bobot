@@ -29,7 +29,7 @@ class Prefs(unittest.TestCase):
         self.assertEqual(bv.load_prefs(), {})
 
     def test_round_trip(self):
-        p = {"mute": True, "cam_keep": False, "stand": True, "cam_pose": None, "window": [10.0, 20.0, 1200.0, 900.0]}
+        p = {"mute": True, "cam_keep": False, "cam_pose": None, "window": [10.0, 20.0, 1200.0, 900.0]}
         bv.save_prefs(p)
         self.assertEqual(bv.load_prefs(), p)
         self.assertEqual(bv.window_frame(bv.load_prefs()["window"]), [10.0, 20.0, 1200.0, 900.0])

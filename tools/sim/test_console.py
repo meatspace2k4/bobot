@@ -185,7 +185,7 @@ class ViewerCommands(unittest.TestCase):
 
     def setUp(self):
         self.lines, self.keys, self.toggled = [], [], []
-        self.st = {"col": 0, "cur": 1, "mute": False, "cam_keep": True, "stand": False}
+        self.st = {"col": 0, "cur": 1, "mute": False, "cam_keep": True}
         scenes = lambda *names: [types.SimpleNamespace(name=n, status=lambda: "BOARD  md_control driving") for n in names]
         self.cols = [("firmware", scenes("vm", "board")), ("ego", scenes("walk"))]
         log = bv.PacketLog()

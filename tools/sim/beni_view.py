@@ -606,6 +606,8 @@ def robot_commands(console, board_robot):
                lambda a: send("remote: jump (jump code 1 for 0.2 s)", "press", 1, 0.2))
     sh.command("flip", "Remote: flip <front|back|left|right> (the jump codes 2 to 5).", flip,
                lambda: ["front", "back", "left", "right"])
+    sh.command("stand", "App: the stand request (control word islock 0) over the robot's Wi-Fi, as the phone sends it.",
+               lambda a: app_stand())
     sh.command("lock", "Remote: lock key, long press (held 1.2 s): stand/enable, or stow.",
                lambda a: send("remote: lock held 1.2 s (long press)", "press", K.K_LOCK, 1.2))
     sh.command("lock_tap", "Remote: lock key, short press (0.2 s): pause / emergency stop, or resume.",
@@ -741,8 +743,7 @@ def viewer_commands(console, v):
     sh.command("tail", "Print the newest lines of a tab's log: tail <tab> [lines].", tail, logs)
     sh.command("grep", "Print the newest 50 lines of a tab's log that contain a text: grep <tab> <text>.", grep, logs)
     sh.command("status", "The scene showing, its status, and its link's values.", status)
-    for name, text in (("mute", "The board's speaker is not played."), ("cam_keep", "Persist Camera: the view is kept across launches."),
-                       ("stand", "Stand (F11): the remote's lock long press is sent when the board is ready.")):
+    for name, text in (("mute", "The board's speaker is not played."), ("cam_keep", "Persist Camera: the view is kept across launches.")):
         sh.variable(name, int(bool(st[name])), f"Viewer: {text} 0 or 1.", switch(name))
 
 
@@ -1414,38 +1415,32 @@ class Overlay:
 
 
 PREFS = os.path.expanduser("~/Library/Application Support/beni_view/prefs.json")   # the Beni menu's toggles
-READY_S = 10.     # s of md_control driving the body before the Stand toggle's long press is sent
+X5EMU = os.environ.get("BENI_X5EMU", os.path.expanduser("~/Developer/beni-re/x5emu"))
+_app_stand = [None]
 
 
-class Stand:
-    """The stand flag. When it is set and the board is ready, the stand command (the remote's lock long press) is
-    sent, once, and the flag is cleared.
-      The Stand menu item, when checked, sets the flag at launch.
-      F11 sets the flag.
-    Ready: md_control driving the body (the link's control ticks advancing) for READY_S without a break; ticks
-    standing still for 2 s is the board gone."""
+def app_stand(hold=20.):
+    """The app's stand request, as the phone sends it: the control word with islock 0, over the robot's own Wi-Fi
+    (x5emu lab/applink.py --stand: lab/wlan_sta.py joins the X5's AP, the paired identity run/identity.json opens the
+    MD-TS session). Nothing in the sim moves the robot: the firmware stands it, or does not. One at a time; the
+    tool's lines go to this log. Returns what was started."""
+    import subprocess, threading
+    p = _app_stand[0]
+    if p is not None and p.poll() is None:
+        return "stand: the app link is already open"
+    tool = os.path.join(X5EMU, "lab", "applink.py")
+    if not os.path.exists(tool):
+        return f"stand: {tool} not found (BENI_X5EMU)"
+    p = subprocess.Popen(["python3", "-u", tool, "--stand", "--hold", str(hold)], cwd=X5EMU,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    _app_stand[0] = p
 
-    def __init__(self, flag):
-        self.flag = bool(flag)
-        self.ticks, self.moved, self.since = None, 0., None
-
-    def set(self):
-        self.flag = True
-
-    def step(self, ticks, now):
-        """The link's control ticks and the time. True when the stand command is to go out now."""
-        if self.ticks is None:
-            self.ticks = ticks                       # the link's first report
-        if ticks != self.ticks:
-            self.ticks, self.moved = ticks, now
-            if self.since is None:
-                self.since = now
-        elif self.since is not None and now - self.moved > 2.:
-            self.since = None
-        if self.flag and self.since is not None and now - self.since >= READY_S:
-            self.flag = False
-            return True
-        return False
+    def relay():
+        for line in p.stdout:
+            print("[applink] " + line.rstrip(), flush=True)
+        print(f"[applink] exited {p.wait()}", flush=True)
+    threading.Thread(target=relay, daemon=True).start()
+    return "stand: app stand request over Wi-Fi (applink --stand)"
 
 
 def load_prefs():
@@ -1721,16 +1716,15 @@ def run(a, ui):
               ego_key=None, knock=False)
     # The Beni menu's toggles, kept across launches: mute (the board's speaker), cam_keep (Persist Camera: the view
     # the user set, cam_pose, is kept as it changes and put back at the next launch; the camera itself works as
-    # always), stand (F11: the remote's lock long press is sent once the board is ready, also when it was switched on
-    # before the board booted).
+    # always).
     prefs = load_prefs()
     pose = prefs.get("cam_pose")
-    st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")), stand=bool(prefs.get("stand")),
+    st.update(mute=bool(prefs.get("mute")), cam_keep=bool(prefs.get("cam_keep")),
               cam_pose=pose if isinstance(pose, dict) and "type" in pose else None, items={},
               window=window_frame(prefs.get("window")), bus_tab=prefs.get("bus_tab") if prefs.get("bus_tab") in (1, 2, 3, 4, 5, 6) else 0)
 
     def keep():
-        save_prefs({k: st[k] for k in ("mute", "cam_keep", "stand", "cam_pose", "window", "bus_tab")})
+        save_prefs({k: st[k] for k in ("mute", "cam_keep", "cam_pose", "window", "bus_tab")})
 
     def keep_window():
         """Main thread, once the viewer's window exists: put it where it was when the sim last ran, and from then on
@@ -1775,7 +1769,7 @@ def run(a, ui):
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(show_toggles)
 
     def add_menu():
-        """A "Beni" menu in the application's menu bar: Mute, Persist Camera, Stand (F11)."""
+        """A "Beni" menu in the application's menu bar: Mute, Persist Camera, and Stand (the app's request over Wi-Fi)."""
         import AppKit
         global _MenuTarget
         try:
@@ -1784,6 +1778,9 @@ def run(a, ui):
             class _MenuTarget(AppKit.NSObject):
                 def toggle_(self, sender):
                     self.flip(str(sender.representedObject()))
+
+                def stand_(self, sender):
+                    print(app_stand(), flush=True)
         tgt = _MenuTarget.alloc().init()
         tgt.flip = toggle
         st["menu_target"] = tgt          # a menu item does not keep its target alive
@@ -1795,12 +1792,16 @@ def run(a, ui):
         top = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Beni", None, "")
         menu = AppKit.NSMenu.alloc().initWithTitle_("Beni")
         menu.setAutoenablesItems_(False)
-        for k, title in (("mute", "Mute"), ("cam_keep", "Persist Camera"), ("stand", "Stand (F11)")):
+        for k, title in (("mute", "Mute"), ("cam_keep", "Persist Camera")):
             it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, "toggle:", "")
             it.setTarget_(tgt)
             it.setRepresentedObject_(k)
             menu.addItem_(it)
             st["items"][k] = it
+        menu.addItem_(AppKit.NSMenuItem.separatorItem())
+        it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Stand (app, over Wi-Fi)", "stand:", "")
+        it.setTarget_(tgt)
+        menu.addItem_(it)
         top.setSubmenu_(menu)
         bar.addItem_(top)
         show_toggles()
@@ -1940,9 +1941,6 @@ def run(a, ui):
         elif k == KEY_F10:
             st["toggle_head"] = True
             return
-        elif k == 300:                        # F11: stand (the flag is set; the command goes out when the board is ready)
-            st["stand_now"] = True
-            return
         elif k == KEY_F12:
             st["toggle_arm"] = True
             return
@@ -1974,7 +1972,7 @@ def run(a, ui):
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
         v.cam.type, v.cam.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, a.camera)
-    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam/fixed (two-finger drag: free camera), F11 stand toggle (lock long press, sent when the board is ready), live scene: F7 drive / F6 watch", flush=True)
+    print("F5 reset scene, F6/F7 scene, F8/F9 collection, F10 camera body/head/head-cam/fixed (two-finger drag: free camera), live scene: F7 drive / F6 watch", flush=True)
     import board_robot
     board_robot.set_mute(st["mute"])
     robot_commands(console, board_robot)
@@ -2026,16 +2024,6 @@ def run(a, ui):
                 keep()
 
     poke = Poke(m)
-    standing = Stand(st["stand"])       # the Stand menu item, checked: the stand flag is set at launch
-
-    def stand(now):
-        if st.pop("stand_now", False):  # F11
-            standing.set()
-        lk = board_robot._links[0] if board_robot._links else None
-        if lk is not None and standing.step(lk.b.ticks, now):
-            print("stand: lock long press", flush=True)
-            board_robot.press_lock()
-
     n = lambda x: max(-1., min(1., (x - 1000) / 999))
     last_ch4, last_ch5, src, ch, vx, wz = 32, None, None, list(NEUTRAL), 0., 0.
     acc, last, label_next = 0., time.monotonic(), 0.
@@ -2044,7 +2032,6 @@ def run(a, ui):
         # thread has no run loop to drain them, so each loop drains its own (without it they piled up, ~200 MB/s).
         with objc.autorelease_pool():
             now = time.monotonic()
-            stand(now)
             if st["toggle_head"]:
                 st["toggle_head"] = False
                 with v.lock():
