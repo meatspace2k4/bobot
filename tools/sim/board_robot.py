@@ -947,7 +947,11 @@ class LocalLink:
             time.sleep(0.02)
             if line.sock is None:
                 continue
-            line.send(rc_frame(*KEYS.report(self.rc, time.monotonic())))
+            ch0, ch1, flags = KEYS.report(self.rc, time.monotonic())
+            ch0, ch1, frames = line.v1.rc_tick(int(time.monotonic() * 1000), ch0, ch1)   # the sticks through the remote's MCU
+            for fr in frames:
+                line.send(fr)
+            line.send(rc_frame(ch0, ch1, flags))
             if not said:
                 said = True
                 self.note("[ttyS7] remote: joystick reports (V0 0x33) every 20 ms")

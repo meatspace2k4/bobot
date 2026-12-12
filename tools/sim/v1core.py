@@ -25,7 +25,7 @@ not what a running part holds, so reads of never-written RAM are logged as ZERO-
 Short frames (md_control's motor loop, ESC FUN_7122) share the motor lines with V1. demux() tells them apart by
 their checksums: a V1 frame has a CRC-8 header and a CRC-16 tail; a short frame ends in a CRC-8 over all prior
 bytes. Short frames are returned to the caller, which owns the motor (the physics)."""
-import os, struct, sys, time
+import os, struct, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import v1proto, v1dfu
 
@@ -153,6 +153,143 @@ class Esc:
         return None
 
 
+class RcMcu:
+    """The remote's stick MCU (RC_MCU, image lz110_0702; addresses are in that image, load base 0x08002000): how it
+    turns its two stick ADC channels into the report's percent values, and its V1 stick calibration (0x0B/0x03).
+
+    Sticks: a 12-bit conversion per axis every 50 ms. value = 0 within 120 counts of the record's centre, else linear
+    to 100 at the record's end; the report carries -value (0x080024A4, 0x08004A20). The record is min/centre/max per
+    axis; with none stored it is 200/2048/3896 (0x080042BC).
+    LAB assumption, the only one here: the stick hardware. The sim's stick position p (-100..100, what the report
+    carried before this model) is taken as an ideal stick whose ADC reading is 2048 - p * 18.48, i.e. one that
+    reaches exactly the default record's ends.
+
+    Calibration (state machine at 0x08004F1E): START -> code 0, centre phase: 5 filtered samples to settle, 5
+    averaged, pass when each axis moved <= 200 counts and its average is within 200 of the record's centre, else it
+    samples again; 30 s limit (code 0x80). Extremes phase: each axis must be held at both ends, an end counting
+    once it is more than 600 counts from the centre and samples within 80 of the furthest seen, 10 samples each;
+    30 s limit (code 0x81). Then the record is checked (each side more than 120 counts from the centre, else 0x82)
+    and saved (code 3). Progress goes out as V1 0x0B/0x04 [status, percent]: 0 at start, rising to 90 through the
+    extremes phase, 95 at its pass, 100 when saved; a failure is [1, last percent]. The last frame of a run is
+    sent four times, 100 ms apart. The remote never replies to 0x0B/0x03 itself."""
+    DEFAULT = [200, 2048, 3896, 200, 2048, 3896]
+    PROGRESS = {0: 0, 1: 0, 2: 90, 3: 100, 0x80: 0, 0x81: 90, 0x82: 90, 0x83: 100}
+
+    def __init__(self, name, log, path):
+        self.name, self.log, self.path = name, log, path
+        self.lock = threading.Lock()
+        self.rec = list(self.DEFAULT)
+        try:                                              # the record page in the MCU's flash
+            r = struct.unpack("<6H", open(path, "rb").read(12))
+            if self.sane(r): self.rec = list(r)
+        except (OSError, struct.error):
+            pass
+        self.state, self.last_sent, self.terminal, self.resend, self.resend_t = 0, None, None, 0, 0
+        self.codes, self.out, self.t_cycle, self.value = [], [], None, (0, 0)
+
+    @staticmethod
+    def sane(r):                                          # 0x08002438
+        return all(r[i] < r[i + 1] < r[i + 2] and r[i + 1] - r[i] > 120 and r[i + 2] - r[i + 1] > 120 for i in (0, 3))
+
+    @staticmethod
+    def cal(raw, lo, c, hi):
+        d = raw - c
+        if abs(d) <= 120: return 0
+        span = (hi - c if d > 0 else c - lo) - 120
+        if span <= 0: return 0
+        v = min(100, (abs(d) - 120) * 100 // span)
+        return v if d > 0 else -v
+
+    def begin(self, now):                                 # cal_begin 0x08003108
+        self.state, self.t_phase, self.f, self.n = 1, now, None, 0
+        self.acc = [[0, 4095, 0], [0, 4095, 0]]           # per axis: sum, min, max
+
+    def fail(self, code):                                 # cal_fail 0x08002570
+        self.codes.append(code); self.state = 0
+
+    def command(self, action, now):
+        """0x0B/0x03 payload[0]: 1 start, 2 stop."""
+        with self.lock:
+            if action == 1:
+                if self.state == 3: return
+                self.last_sent, self.terminal, self.resend = None, None, 0
+                self.begin(now); self.codes.append(0)
+                self.log(f"{self.name} stick calibration started: centre phase (sticks released)")
+            elif action == 2:
+                if self.state in (1, 2):
+                    self.fail(0x81); self.log(f"{self.name} stick calibration stopped")
+                elif self.state == 0 and self.terminal:
+                    self.resend, self.resend_t = 3, now - 100
+
+    def send(self, status, progress):
+        self.out.append(bytes([status, progress])); self.last_sent = progress
+
+    def tick(self, now, p0, p1):
+        """now in ms; p0, p1 the sticks' positions. -> (report ch0, report ch1, [0x0B/0x04 payloads to send])."""
+        with self.lock:
+            if self.t_cycle is None or now - self.t_cycle > 49:
+                self.t_cycle = now
+                raw = [max(0, min(4095, int(round(2048 - p * 18.48)))) for p in (p0, p1)]
+                self.value = tuple(-self.cal(raw[i], *self.rec[3 * i:3 * i + 3]) for i in (0, 1))
+                if self.state == 1: self.centre(now, raw)
+                elif self.state == 2: self.extremes(now, raw)
+            if self.state == 3:                           # save, 0x080052B6
+                if not self.sane(self.new):
+                    self.fail(0x82)
+                else:
+                    try:
+                        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                        with open(self.path, "wb") as f: f.write(struct.pack("<6H", *self.new))
+                        self.rec = list(self.new); self.codes.append(3); self.state = 0
+                        self.log(f"{self.name} stick calibration saved: min/centre/max {self.new[:3]} and {self.new[3:]}")
+                    except OSError:
+                        self.fail(0x83)
+            for code in self.codes:                       # result-code queue drain, 0x08004E04
+                pr = self.PROGRESS[code]
+                pr = max(pr, self.last_sent or 0) if code < 0x80 else (self.last_sent if self.last_sent is not None else pr)
+                self.send(code >> 7, pr)
+                if code >= 0x80 or pr >= 100:
+                    self.terminal, self.resend, self.resend_t = self.out[-1], 3, now
+                    if code >= 0x80: self.log(f"{self.name} stick calibration failed (code 0x{code:02X})")
+            self.codes = []
+            if self.resend and now - self.resend_t >= 100:
+                self.out.append(self.terminal); self.resend -= 1; self.resend_t = now
+            out, self.out = self.out, []
+            return self.value[0], self.value[1], out
+
+    def centre(self, now, raw):                           # state 1, 0x08004F30
+        if now - self.t_phase > 30000: return self.fail(0x80)
+        self.f = list(raw) if self.f is None else [(3 * self.f[i] + raw[i] + 2) >> 2 for i in (0, 1)]
+        self.n += 1
+        if self.n > 5:
+            for i in (0, 1):
+                a = self.acc[i]; a[0] += self.f[i]; a[1] = min(a[1], self.f[i]); a[2] = max(a[2], self.f[i])
+        if self.n < 10: return
+        avg = [self.acc[i][0] // 5 for i in (0, 1)]
+        if all(self.acc[i][2] - self.acc[i][1] <= 200 and abs(avg[i] - self.rec[3 * i + 1]) <= 200 for i in (0, 1)):
+            self.c = avg; self.state, self.t_phase = 2, now       # enter_extremes 0x080025B4
+            self.tr = [[4095, 0, 0], [0, 0, 0], [4095, 0, 0], [0, 0, 0]]   # ch0 low, ch0 high, ch1 low, ch1 high: extreme, n, sum
+            self.log(f"{self.name} stick calibration: centre {avg}, extremes phase (hold each stick at both ends)")
+        else:
+            t = self.t_phase; self.begin(now); self.t_phase = t    # sample again; the 30 s limit keeps running
+
+    def extremes(self, now, raw):                         # state 2, 0x0800512C
+        if now - self.t_phase > 30000: return self.fail(0x81)
+        for i in (0, 1):
+            lo, hi = self.tr[2 * i], self.tr[2 * i + 1]
+            lo[0] = min(lo[0], raw[i]); hi[0] = max(hi[0], raw[i])
+            if lo[1] < 10 and self.c[i] - lo[0] > 600 and raw[i] <= lo[0] + 80: lo[1] += 1; lo[2] += raw[i]
+            if hi[1] < 10 and hi[0] >= self.c[i] + 600 and raw[i] >= hi[0] - 80: hi[1] += 1; hi[2] += raw[i]
+        pr = 90 * sum(t[1] for t in self.tr) // 40
+        if all(t[1] >= 10 for t in self.tr):
+            self.codes.append(2)
+            self.new = [self.tr[0][2] // 10, self.c[0], self.tr[1][2] // 10, self.tr[2][2] // 10, self.c[1], self.tr[3][2] // 10]
+            self.state = 3
+            self.send(0, 95)
+        elif self.last_sent is None or pr > self.last_sent:
+            self.send(0, pr)
+
+
 class V1Port:
     """One serial line's modules. handle(frame) -> reply frame bytes or None, for one parsed V1 frame."""
 
@@ -170,6 +307,19 @@ class V1Port:
         self.esc = {h: Esc(n, h, self.log) for h, (n, _) in self.devs.items() if (h >> 8) == 0x02}
         self.unhandled = {}
         self.remote = {}                      # remote host id -> its vibration level, calibration and vibration state
+        self.mcu = {h: RcMcu(n, self.log, os.path.expanduser(f"~/.beni_sim/rc_cal_{h:04x}.bin"))
+                    for h, (n, _) in self.devs.items() if port == 7 and (h >> 8) == 0x07 and (h & 0xF) == 1}
+        self.rc_req = {}                      # remote host id -> (destination, seq) of the last 0x0B request to it
+
+    def rc_tick(self, now_ms, ch0, ch1):
+        """One 20 ms report of the first remote: its sticks through its MCU. -> (ch0, ch1, [frames to send first])."""
+        if not self.mcu: return ch0, ch1, []
+        who = min(self.mcu)
+        c0, c1, pls = self.mcu[who].tick(now_ms, ch0, ch1)
+        dst, seq = self.rc_req.get(who, (0x0701, 0))
+        # the 0x0B sender's header for a frame nobody asked for (0x08002AA8): source = the last request's destination
+        # with its low nibble set to 1, destination 0x0600, that request's sequence number
+        return c0, c1, [v1proto.build(0x0B, 0x04, pl, f4=0, a=(dst & 0xFFF0) | 1, b=0x0600, seq=seq, hflags=8) for pl in pls]
 
     def reply(self, f, cmd_set, pl):
         return v1proto.build(cmd_set, f["cmd_id"], pl, f4=self.f4, a=f["b"], b=f["a"], seq=f["seq"], hflags=f["hflags"])
@@ -205,20 +355,22 @@ class V1Port:
             who = dst if dst in self.devs else min(h for h in self.devs if (h & 0xF) == 1)
             rc = self.remote.setdefault(who, {"level": None, "calib": False, "enable": 1, "play": None})
             pl = f["payload"]
+            self.rc_req[who] = (dst, f["seq"])
             if ci == 0x01:
-                if rc["level"] is None:   # the level a remote holds before any set is the remote's own stored value
-                    rc["level"] = v1dfu.zero_fill(self.log, f"{self.devs[who][0]} vibration level before any set "
-                                                            "(the remote's stored value, unknown)", 1)[0]
+                if rc["level"] is None:   # RC_MCU keeps the level in RAM only, 2 at every start, reported as 3
+                    rc["level"] = 3       # (0x08002BA8, .data at file 0x3DE1)
                 self.log(f"{self.devs[who][0]} vibration get seq={f['seq']} -> level {rc['level']}")
                 return v1proto.build(0x0B, ci, bytes([rc["level"]]), f4=self.f4, a=who, b=f["a"], seq=f["seq"],
                                      hflags=f["hflags"])
             if ci == 0x02 and pl:
-                rc["level"] = pl[0]
+                if pl[0] in (1, 2, 3): rc["level"] = pl[0]        # the remote takes 1..3 and answers the level it holds
+                elif rc["level"] is None: rc["level"] = 3
+                pl = bytes([rc["level"]])
                 self.log(f"{self.devs[who][0]} vibration set seq={f['seq']} level {pl[0]}")
                 return v1proto.build(0x0B, ci, pl[:1], f4=self.f4, a=who, b=f["a"], seq=f["seq"], hflags=f["hflags"])
             if ci == 0x03 and pl:
                 rc["calib"] = pl[0] == 1
-                self.log(f"{self.devs[who][0]} stick calibration {'start' if pl[0] == 1 else 'stop'} (action {pl[0]})")
+                if who in self.mcu: self.mcu[who].command(pl[0], int(time.monotonic() * 1000))
                 return None
             if ci == 0x06 and len(pl) >= 2:
                 n = min(pl[1], 8)
