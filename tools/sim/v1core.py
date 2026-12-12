@@ -169,6 +169,7 @@ class V1Port:
                         n, h, fw_override.get((port, h), fw), self.log, pkg) for h, (n, fw) in self.devs.items()}
         self.esc = {h: Esc(n, h, self.log) for h, (n, _) in self.devs.items() if (h >> 8) == 0x02}
         self.unhandled = {}
+        self.remote = {}                      # remote host id -> its vibration level, calibration and vibration state
 
     def reply(self, f, cmd_set, pl):
         return v1proto.build(cmd_set, f["cmd_id"], pl, f4=self.f4, a=f["b"], b=f["a"], seq=f["seq"], hflags=f["hflags"])
@@ -196,6 +197,38 @@ class V1Port:
             pl = b"\x00" if ci != 0x27 else i2c_xfer(f["payload"], self.battery, self.log)
             self.log(f"PMU i2c cmd 0x{ci:02X} pl={f['payload'].hex()} -> {pl.hex()}")
             return self.reply(f, 0x00, pl)
+        # The remote's own command set 0x0B, as md_sys's RC code sends and reads it (md_sys 0x4a7380/0x4a7250/0x4a6cc0/
+        # 0x4a6f90/0x4a6e80 and its receive path): 01 get vibration level -> [level]; 02 set -> [level]; 03 stick
+        # calibration [1 start | 2 stop], reply ignored by md_sys; 06 play [?, count, (intensity, duration u16) x count]
+        # and 07 [enable], neither acknowledged. 0x07FF addresses every remote that is on.
+        if cs == 0x0B and self.port == 7 and (dst in self.devs or dst == 0x07FF) and ((dst & 0xF) == 1 or dst == 0x07FF):
+            who = dst if dst in self.devs else min(h for h in self.devs if (h & 0xF) == 1)
+            rc = self.remote.setdefault(who, {"level": None, "calib": False, "enable": 1, "play": None})
+            pl = f["payload"]
+            if ci == 0x01:
+                if rc["level"] is None:   # the level a remote holds before any set is the remote's own stored value
+                    rc["level"] = v1dfu.zero_fill(self.log, f"{self.devs[who][0]} vibration level before any set "
+                                                            "(the remote's stored value, unknown)", 1)[0]
+                self.log(f"{self.devs[who][0]} vibration get seq={f['seq']} -> level {rc['level']}")
+                return v1proto.build(0x0B, ci, bytes([rc["level"]]), f4=self.f4, a=who, b=f["a"], seq=f["seq"],
+                                     hflags=f["hflags"])
+            if ci == 0x02 and pl:
+                rc["level"] = pl[0]
+                self.log(f"{self.devs[who][0]} vibration set seq={f['seq']} level {pl[0]}")
+                return v1proto.build(0x0B, ci, pl[:1], f4=self.f4, a=who, b=f["a"], seq=f["seq"], hflags=f["hflags"])
+            if ci == 0x03 and pl:
+                rc["calib"] = pl[0] == 1
+                self.log(f"{self.devs[who][0]} stick calibration {'start' if pl[0] == 1 else 'stop'} (action {pl[0]})")
+                return None
+            if ci == 0x06 and len(pl) >= 2:
+                n = min(pl[1], 8)
+                rc["play"] = [(pl[2 + 3 * i], pl[3 + 3 * i] | pl[4 + 3 * i] << 8) for i in range(n) if 4 + 3 * i < len(pl)]
+                self.log(f"{self.devs[who][0]} vibrate: first byte {pl[0]}, steps (intensity %, ms) {rc['play']}")
+                return None
+            if ci == 0x07 and pl:
+                rc["enable"] = pl[0]
+                self.log(f"{self.devs[who][0]} vibration {'enabled' if pl[0] else 'disabled'}")
+                return None
         key = (cs, ci, f["a"], dst)
         self.unhandled[key] = self.unhandled.get(key, 0) + 1
         if not self.quiet and self.unhandled[key] in (1, 10, 100, 1000):
