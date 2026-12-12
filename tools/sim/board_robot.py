@@ -291,6 +291,10 @@ class Line:
         self.seen = set()
         self.sock, self.wlock = None, threading.Lock()
         self.button = None                            # the PMU's battery button (its line only)
+        self.uwb = None                               # the robot's UWB module and the remote's pairing (ttyS7 only)
+        if port == 7:
+            import uwb_module
+            self.uwb = uwb_module.UwbModule(self.send, lambda m: log(f"[ttyS7] {m}"))
         if port == 6:
             import pmu_button
             self.button = pmu_button.PmuButton(self.pmu_send, self.pmu_power_off)
@@ -314,6 +318,8 @@ class Line:
 
     def short(self, fr):
         t, pl = fr[3], fr[4:-1]
+        if self.uwb is not None and self.uwb.short(fr):
+            return None
         if not self.joints:
             return self.note(fr, "short frame on a line with no motors")
         if t == 0x03 and len(fr) == 11:
@@ -946,15 +952,36 @@ class LocalLink:
         """The paired remote (RC dev 0) on ttyS7: a joystick report every 20 ms, as the real one streams."""
         line = next(ln for ln in self.lines if ln.port == 7)
         said = False
+        # A finger on the remote's pair key: a datagram of the hold in milliseconds ("6000") to run/rcpair.sock.
+        # Pairing itself also needs the robot's side: its battery button held 5 s (run/button.sock "5500").
+        path = os.path.join(os.path.dirname(line.path), "rcpair.sock")
+        finger = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+            finger.bind(path)
+            finger.setblocking(False)
+        except OSError:
+            finger = None
         while True:
             time.sleep(0.02)
+            try:
+                ms = float(finger.recv(64)) if finger else None
+                if ms is not None and 0 < ms <= 60000:
+                    line.uwb.hold_key(ms / 1000.)
+            except (BlockingIOError, ValueError, OSError):
+                pass
             if line.sock is None:
+                continue
+            line.uwb.tick()
+            dev = line.uwb.remote_dev()                # None: pairing, or no slot on the robot: no reports
+            if dev is None:
                 continue
             ch0, ch1, flags = KEYS.report(self.rc, time.monotonic())
             ch0, ch1, frames = line.v1.rc_tick(int(time.monotonic() * 1000), ch0, ch1)   # the sticks through the remote's MCU
             for fr in frames:
                 line.send(fr)
-            line.send(rc_frame(ch0, ch1, flags))
+            line.send(rc_frame(ch0, ch1, flags | line.uwb.key_bit(), dev=dev))
             if not said:
                 said = True
                 self.note("[ttyS7] remote: joystick reports (V0 0x33) every 20 ms")
