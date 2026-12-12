@@ -11,11 +11,24 @@ The frame layouts are md_control's own (firmware 0300), read from its code and c
                       (100 counts a motor turn a second), int16 current, ..., crc8
   torque at the joint = current * ratio / kt, with ratio and kt per joint from pnc_config's joint_motor_config
   IMU record, 24 bytes  int16 accel xyz (16 g full scale), int16 gyro xyz (2000 deg/s), int16 temp, int64 ns
+
+The short frames are also the ESC firmware's own (x5emu esc_firmware.md, 'Short frames', FUN_7122): each ESC on a
+leg bus is node 0, 1 or 2 and the gimbal's is addressed as 0x3F. A type 0x03 command carries all three currents and
+node 0 answers it; type 0x12 with [0] & 0x3F = k is answered by node k + 1, and as every ESC hears the shared bus,
+node 0's state frame is node 1's poll and node 1's is node 2's (one command, three states); type 0x02 sets mode 8
+(legs) / 3 (wheel) targets. State frame bytes 26..27 are the motor's fault flags.
+
+The same lines carry V1 frames (CRC-16 tail): md_upgrade's version query and DFU, and the ESCs' cmd_set 2 (memory
+read/write, 0x31 motor on/off, 0x34 identity). Those, and the PMU on /dev/ttyS6 and the remote control on /dev/ttyS7,
+are answered by the x5emu peripheral models (v1proto.py, v1dfu.py, v1core.py, copied beside this file).
 """
 import json, math, os, pty, select, struct, subprocess, threading, time, tty
 
 import mujoco
 import numpy as np
+
+os.environ.setdefault("V1_PKG_DIR", "/opt/beni/pkg")     # the vendor package's module images (beni_firmware.py)
+import v1core, v1dfu
 
 ROOT = "/opt/beni/root"
 CONTROL = ROOT + "/md/bin/md_control"
@@ -27,6 +40,7 @@ JOINTS = ("L1", "L2", "LW", "R1", "R2", "RW", "head_yaw_joint")
 COUNTS, SPEED = 65536 / (2 * math.pi), 100 / (2 * math.pi)
 ACCEL, GYRO = 16 * 9.80665 / 32768, math.radians(2000) / 32768
 IMU_HZ, STATE_HZ = 800., 60.
+V1_ONLY = {"pmu_serial": "/dev/ttyS6", "rc_serial": "/dev/ttyS7"}   # lines with no motors: V1 modules only
 
 
 def i16(v):
@@ -68,15 +82,24 @@ class Body:
         self.vel = [np.zeros(3), np.zeros(3)]
         self.imu = [(0, 0, 0, 0, 0, 0)] * 2
         self.other = set()
-        self.masters = {}
-        for port, joints in LINES.items():
+        self.masters, self.v1, self.joint_esc = {}, {}, {}
+        hw = lambda m: self.emit({"hw": m})
+        pkg = v1dfu.index_package()
+        battery = v1dfu.BatteryOta(0x19, lambda m: hw(f"[ttyS6] {m}"), pkg)
+        lines = [(self.ports[port], joints) for port, joints in LINES.items()] + [(p, ()) for p in V1_ONLY.values()]
+        for path, joints in lines:
             mfd, sfd = pty.openpty()
             tty.setraw(sfd)
-            path = ROOT + self.ports[port]
-            subprocess.run(["umount", path], stderr=subprocess.DEVNULL)
-            open(path, "w").close()
-            subprocess.run(["mount", "--bind", os.ttyname(sfd), path], check=True)
+            n = int(path.rsplit("ttyS", 1)[1])
+            subprocess.run(["umount", ROOT + path], stderr=subprocess.DEVNULL)
+            open(ROOT + path, "w").close()
+            subprocess.run(["mount", "--bind", os.ttyname(sfd), ROOT + path], check=True)
             self.masters[mfd] = joints
+            self.v1[mfd] = v1core.V1Port(n, log=lambda m, n=n: hw(f"[ttyS{n}] {m}"), pkg=pkg,
+                                         battery=battery if n == 6 else None)
+            for h, esc in self.v1[mfd].esc.items():          # host 0x0200 + node -> that node's joint
+                self.joint_esc[joints[0] if h == 0x023F else joints[h & 0xF]] = esc
+        hw(f"v1: {len(pkg)} package images; V1 modules on " + ", ".join(f"ttyS{p.port}" for p in self.v1.values()))
         self.fifos = [os.open(f"{ROOT}/dev/iio:device{i}", os.O_RDWR | os.O_NONBLOCK) for i in (0, 1)]
 
     @staticmethod
@@ -126,6 +149,10 @@ class Body:
 
     # -- the motor lines
     def state(self, n, ident):
+        """Type 0x12 state frame for joint n (ESC FUN_4a8c). Byte 4 is node | 0x40: md_control's code reads it as
+        id | mode << 6 with mode 1, and the sim has always sent it set; the ESC sets 0x40 in its motor state 6
+        (not yet named), which is taken to be the driving state. Bytes 13..25 (ESC status bytes and ADC
+        measurements, not yet named) stay zero. Bytes 26..27: fault flags."""
         c, d = self.motor[n], self.d
         q, qd = float(d.qpos[self.jq[n]]), float(d.qvel[self.jv[n]])
         tq = float(d.ctrl[self.ja[n]])
@@ -135,47 +162,80 @@ class Body:
         struct.pack_into("<i", f, 5, int(round((q - c.get("reset_pos", 0.)) * c["ratio"] * COUNTS)))
         struct.pack_into("<h", f, 9, i16(qd * c["ratio"] * SPEED))
         struct.pack_into("<h", f, 11, i16(tq * c["kt"] / c["ratio"]))
+        esc = self.joint_esc.get(n)
+        struct.pack_into("<H", f, 26, esc.faults if esc else 0)
         f[28] = self.crc(f[:28])
         return bytes(f)
 
     def serial(self):
-        buf = {fd: b"" for fd in self.masters}
+        buf = {fd: bytearray() for fd in self.masters}
         last = {}
         while True:
             for fd in select.select(list(self.masters), [], [], .05)[0]:
-                b = buf[fd] + os.read(fd, 4096)
-                joints, asked = self.masters[fd], False
-                while len(b) >= 4:
-                    if b[0] != 0x55:
-                        b = b[1:]
-                        continue
-                    n = b[1]
-                    if n < 5:
-                        b = b[1:]
-                        continue
-                    if len(b) < n:
+                buf[fd] += os.read(fd, 4096)
+                joints, out = self.masters[fd], []
+                while True:
+                    kind, f, used = v1core.demux(buf[fd])
+                    if used == 0:
                         break
-                    frame, b = b[:n], b[n:]
-                    if self.crc(frame[:-1]) != frame[-1]:
-                        continue
-                    if n == 11 and frame[3] == 0x03:
-                        cur = struct.unpack_from("<3h", frame, 4)
-                        with self.lock:
-                            for k, j in enumerate(joints):
-                                self.cmd[j] = cur[k] * self.motor[j]["ratio"] / self.motor[j]["kt"]
-                        asked = True
-                    elif frame.hex() not in self.other:
-                        self.other.add(frame.hex())
-                        self.emit({"hw": f"{joints[0]} line, frame not handled: {frame.hex()}"})
-                buf[fd] = b
-                if asked:
-                    with self.lock:
-                        out = b"".join(self.state(j, 0x3f if j == "head_yaw_joint" else k) for k, j in enumerate(joints))
-                    os.write(fd, out)
-                    now = time.monotonic()
-                    if now - last.get(fd, now) > .05:      # md_control takes a motor as offline after 100 ms
-                        self.emit({"hw": f"{joints[0]} line answered {1000 * (now - last[fd]):.0f} ms after the last"})
-                    last[fd] = now
+                    del buf[fd][:used]
+                    if kind == "v1":
+                        r = self.v1[fd].handle(f)
+                        if r:
+                            out.append(r)
+                    elif kind == "short":
+                        r = self.short(joints, f)
+                        if r:
+                            out.append(r)
+                            if f[3] == 0x03:
+                                now = time.monotonic()
+                                if now - last.get(fd, now) > .05:      # md_control takes a motor as offline after 100 ms
+                                    self.emit({"hw": f"{joints[0]} line answered {1000 * (now - last[fd]):.0f} ms after the last"})
+                                last[fd] = now
+                if out:
+                    os.write(fd, b"".join(out))
+
+    def short(self, joints, frame):
+        """One short frame on a motor line -> the reply, or None (ESC handlers 0x57d6, 0x60e6, 0x8ab2)."""
+        t, pl = frame[3], frame[4:-1]
+        node0 = joints[0]
+        ident = lambda k: 0x3f if joints[k] == "head_yaw_joint" else k
+        if not joints:
+            self.unhandled(joints, frame)
+            return None
+        if t == 0x03 and len(frame) == 11:
+            cur = struct.unpack_from("<3h", pl)
+            with self.lock:
+                for k, j in enumerate(joints):
+                    esc = self.joint_esc.get(j)
+                    on = esc is None or esc.enabled
+                    self.cmd[j] = cur[k] * self.motor[j]["ratio"] / self.motor[j]["kt"] if on else 0.
+                return self.chain(joints, ident)
+        if t == 0x12 and pl:
+            k = (pl[0] & 0x3F) + 1                            # the next ESC down the chain answers
+            if k < len(joints):
+                with self.lock:
+                    return self.state(joints[k], ident(k))
+            return None
+        if t == 0x02 and len(pl) >= 20:
+            # control mode 8 (legs: u32, i16, i16 targets) / 3 (wheel: i16): the ESC's position and speed loops are
+            # not modelled; the currents last asked stay applied
+            self.unhandled(joints, frame, "type 0x02 control-mode targets (ESC loops not modelled; currents kept)")
+            with self.lock:
+                return self.chain(joints, ident)
+        self.unhandled(joints, frame)
+        return None
+
+    def chain(self, joints, ident):
+        """Node 0's state, and the chain it starts: the bus is shared, so each ESC hears the one before it answer, and
+        a 0x12 frame from node k is the poll node k + 1 answers (handler 0x8ab2). md_control sends no polls itself."""
+        return b"".join(self.state(j, ident(k)) for k, j in enumerate(joints))
+
+    def unhandled(self, joints, frame, why="frame not handled"):
+        key = (joints[:1], frame[3], why)
+        if key not in self.other:
+            self.other.add(key)
+            self.emit({"hw": f"{joints[0] if joints else 'V1-only'} line, short type 0x{frame[3]:02X} {why}: {frame.hex()}"})
 
     # -- the IMUs
     def sensors(self):

@@ -106,6 +106,7 @@ class TwinServer:
         self.path = []
         self.points = []           # list of (xyz Nx3, rgb Nx3)
         self.clients = 0
+        self.session = 0           # +1 per runner connection
         self.socks = []
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -123,6 +124,9 @@ class TwinServer:
         with self.lock:
             self.clients += 1
             self.socks.append(c)
+            # a new runner is a new run of the real robot: drop the last run's state, path and map
+            self.state, self.path, self.marks, self.points = None, [], [], []
+            self.session += 1
         f = c.makefile("rb")
         try:
             for line in f:

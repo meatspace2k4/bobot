@@ -545,6 +545,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True)
     ap.add_argument("--policy")
+    ap.add_argument("--beni-firmware", help="Beni's own firmware, its /md partition extracted (fw/0300/mondo_fs): its policies and joint, motor, head and jump figures")
     ap.add_argument("--room", help="map file saved by the mapper (mapper.py --map): the sim's room is built from it")
     ap.add_argument("--port", type=int, default=8767)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick (the bench sim's scale)")

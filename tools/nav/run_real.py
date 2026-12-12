@@ -36,7 +36,6 @@ if not (a.stand or a.standing):
 tour = RgbBoxTour(a.hfov, a.cam_h, a.vmax, spin=a.spin, turn_max=a.turn_max)
 standing = a.standing or a.stand
 tour.sitting = not standing
-tour.sweep_amp = 0.3   # head rate stick for the 360 sweep
 link = BridgeLink(a.url)
 twin = TwinPublisher()
 os.makedirs(os.path.join(HERE, "..", "..", "captures", "nav"), exist_ok=True)
@@ -48,8 +47,8 @@ latest = {"rgb": None}
 
 
 def cam_pose():
-    """Camera pose in the start frame: body pose + head pan (survey) at the camera height."""
-    pan = tour.turned if tour.phase == "survey" else 0.0
+    """Camera pose in the start frame: body pose + head pan (survey, from the head model) at the camera height."""
+    pan = (tour.sample_pan or 0.0) if tour.phase == "survey" else 0.0   # pan of the latest depth sample
     return (tour.x, tour.y, a.cam_h, tour.yaw + pan if tour.phase != "survey" else pan, tour.per.pitch, tour.per.roll)
 
 
@@ -72,6 +71,9 @@ def map_points(rgb, P, cam, n=24):
     return np.stack([xs, ys, zs], 1), small[vs[ok], us[ok]]
 
 
+sent = [0]     # depth samples already sent to the twin as map points
+
+
 def worker():
     while not stop.is_set():
         rgb = link.frame(2)
@@ -80,7 +82,11 @@ def worker():
         raw.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         tour.observe(rgb)
         twin.frame(rgb)
-        pts = map_points(rgb, tour.P, cam_pose())
+        # map points from each new depth sample of the sweep (the head angle is known then)
+        pts = None
+        if tour.phase == "survey" and tour.sample_n != sent[0]:
+            sent[0] = tour.sample_n
+            pts = map_points(rgb, tour.P, cam_pose())
         if pts is not None:
             twin.points(*pts)
         img = cv2.cvtColor(cv2.resize(rgb, (640, 480)), cv2.COLOR_RGB2BGR)
@@ -166,4 +172,7 @@ finally:
     time.sleep(0.3)
     out.release()
     raw.release()
+    if tour.samples:     # the sweep's depth samples, kept: pan (rad, + right) and inverse depth per sample
+        np.savez_compressed(vid.replace(".mp4", "-depth.npz"), pan=np.array([s[0] for s in tour.samples]),
+                            rho=np.stack([s[1] for s in tour.samples if s[1] is not None]))
     print(tour.status(), "\nreached:", tour.reached, "\nmarks:", [[round(v, 2) for v in m] for m in tour.marks], f"\n-> {vid}", flush=True)

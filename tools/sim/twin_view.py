@@ -20,6 +20,9 @@ NEUTRAL = [1000, 1000, 1000, 2015, 32, 546]
 PLANE_D = 0.25         # m in front of the camera (the frame is 2 D tan(hfov/2) wide: ~0.42 m)
 STALE = 0.5            # s without state -> neutral sticks
 MAX_POINTS = 3000
+GRID = 0.05                    # m, floor-plan map cell
+GRID_MIN = 3                   # points in a cell before it is drawn
+WALL_ZMIN, WALL_ZMAX = 0.04, 0.6   # m: above the floor, below the ceiling
 CALIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "twin_camera.json")
 CALIB_DEFAULT = {"tilt_offset_deg": 0.0, "roll_offset_deg": 0.0, "hfov_deg": None, "k1": 0.0}
 
@@ -74,6 +77,7 @@ class TwinSource:
         self.cam_body = m.body("twin_cam").mocapid[0]
         self.mat = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_MATERIAL, "twin_img")
         self.marks = []
+        self.grid = {}
         i = 0
         while mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"twin_mark{i}") >= 0:
             self.marks.append((m.body(f"twin_mark{i}").mocapid[0], mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"twin_mark{i}")))
@@ -90,6 +94,8 @@ class TwinSource:
         sim.reset(sitting=True)  # the real Beni is sitting (disabled) when the twin starts: the sim starts sitting
         sim.head.q = None        # the real head's position is unknown until the real robot centres it (ch5 554)
         self.srv.reset()
+        self.grid = {}           # floor-plan map: (ix, iy) -> point count
+        self.session = self.srv.session
         self.set_armed(self.drive)
         if self.kb:
             self.kb.start(sim)
@@ -104,6 +110,14 @@ class TwinSource:
         self.t += self.step
         with self.srv.lock:
             st, age = self.srv.state, time.monotonic() - self.srv.state_t
+            session = self.srv.session
+        if session != self.session:
+            # a new runner connected: a new run of the real robot. The sim starts over from the real robot's state
+            # at connect: sitting, head unknown until the runner's centring, empty map
+            self.session = session
+            sim.reset(sitting=True)
+            sim.head.q = None
+            self.grid = {}
         if self.armed:
             ch = self.kb.sticks(sim)
             if self.t >= self.next_ctl:          # ~30 Hz to the robot; it goes neutral 0.3 s after the last one
@@ -146,6 +160,13 @@ class TwinSource:
             self.srv.frame_new = False
             marks = list(self.srv.marks)
             path = list(self.srv.path)
+            new_pts, self.srv.points = self.srv.points, []
+        # map: depth points above the floor, binned into a floor-plan grid (walls and objects)
+        for xyz, _ in new_pts:
+            for x, y, z in xyz:
+                if WALL_ZMIN < z < WALL_ZMAX:
+                    k = (int(math.floor(x / GRID)), int(math.floor(y / GRID)))
+                    self.grid[k] = self.grid.get(k, 0) + 1
         cal = load_calib()
         k1 = float(cal["k1"] or 0.0)
         if frame is not None:
@@ -225,7 +246,16 @@ class TwinSource:
                 m.geom_size[gid] = (hs, hs, hs)
             for bid, _ in self.marks[len(marks):]:
                 d.mocap_pos[bid] = (0, 0, -5)
-            # map points arrive in self.srv.points (plumbed for mapping); not drawn yet
+            # map: grid cells seen in enough frames, drawn as wall columns
+            for (ix, iy), cnt in self.grid.items():
+                if cnt < GRID_MIN or scn.ngeom >= scn.maxgeom:
+                    continue
+                g = scn.geoms[scn.ngeom]
+                cx, cy = to_sim((ix + 0.5) * GRID, (iy + 0.5) * GRID)
+                mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_BOX, np.array([GRID / 2, GRID / 2, 0.15]),
+                                    np.array([cx, cy, 0.15]), np.eye(3).flatten(),
+                                    np.array([0.85, 0.55, 0.2, 0.6], np.float32))
+                scn.ngeom += 1
 
     @staticmethod
     def _line(scn, a, b, rgba, width):

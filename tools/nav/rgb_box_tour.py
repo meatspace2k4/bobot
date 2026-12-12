@@ -67,7 +67,10 @@ class RgbBoxTour:
         self.vmax, self.spin, self.merge, self.turn_max = vmax, spin, merge, turn_max
         self.sweep_s = 24.0
         self.sitting = False        # Beni disabled (sitting): never drive, scan only
-        self.sweep_amp = 0.3        # head rate stick during the 360 sweep
+        self.sweep_amp = 0.1        # head rate stick during the 360 sweep (~22 deg/s: slow enough for sharp frames)
+        self.SAMPLE_DEG = 10.0      # depth sampled once per this much head turn during the sweep
+        self.sample_pan, self.samples, self.sample_n = None, [], 0   # depth samples (pan rad, rho), kept for the run
+        self.headm = HeadModel()
         self.lock = threading.Lock()
         self.reset()
 
@@ -95,21 +98,34 @@ class RgbBoxTour:
     # ---- perception side (call from a worker thread)
     def observe(self, rgb):
         dyaw = self.flow(rgb, FLOW_F)
+        with self.lock:
+            survey = self.phase == "survey"
+            pan = -self.headm.q if survey else 0.0          # head model + = left; here + = right
+        if survey:
+            # depth is sampled, not run on every frame: once per SAMPLE_DEG of head turn; samples are kept
+            if self.sample_pan is not None and abs(pan - self.sample_pan) < math.radians(self.SAMPLE_DEG):
+                with self.lock:
+                    self.yaw += dyaw
+                return
+            P = self.per(rgb)
+            with self.lock:
+                self.yaw += dyaw
+                self.P = P
+                self.seen = detections(P, self.per)
+                self.sample_pan = pan
+                self.samples.append((pan, P["rho"]))
+                self.sample_n += 1
+                for bb, r, hs, edge in self.seen:
+                    if not edge:
+                        self.raw.append((pan, bb, r, hs))
+            return
         P = self.per(rgb)
-        g = cv2.cvtColor(cv2.resize(rgb, (DW, 238)), cv2.COLOR_RGB2GRAY)
         with self.lock:
             self.yaw += dyaw
             self.P = P
             self.seen = detections(P, self.per)
             if self.phase == "wiggle":
                 self.turned += dyaw
-                return
-            if self.phase == "survey":
-                # body still, head sweeping: flow yaw is the camera's pan relative to the body
-                self.turned += dyaw
-                for bb, r, hs, edge in self.seen:
-                    if not edge:
-                        self.raw.append((self.turned, bb, r, hs))
                 return
             if self.phase == "tour":
                 for b, r, hs, edge in self.seen:
@@ -140,8 +156,9 @@ class RgbBoxTour:
                 # head to centre and let it settle before anything moves it
                 self.head = 0.0
                 if self.t - self.t_phase > 1.5:
-                    self.phase, self.turned, self.t_survey, self.leg = "survey", 0.0, self.t, 0
                     self.headm = HeadModel()     # head centred by the posture change
+                    self.sample_pan, self.samples, self.sample_n = None, [], 0
+                    self.phase, self.turned, self.t_survey, self.leg = "survey", 0.0, self.t, 0
             elif self.phase == "survey":
                 # head sweep from centre, body held still: left to -180 deg, right to +180 deg, back to 0 (a full
                 # 360, then return). Each leg ends on the head model's angle (the same model the sim runs)

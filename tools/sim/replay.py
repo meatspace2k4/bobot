@@ -19,6 +19,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True)
     ap.add_argument("--policy")
+    ap.add_argument("--beni-firmware", help="Beni's own firmware, its /md partition extracted (fw/0300/mondo_fs): its policies and joint, motor, head and jump figures")
     ap.add_argument("--sticks", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--vx-max", type=float, default=1.5, help="m/s at full stick")

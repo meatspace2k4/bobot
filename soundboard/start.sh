@@ -15,20 +15,24 @@ MAP=(); { [ -z "$1" ] || [ "$1" = bridge ]; } && MAP=(--map maps/real.json)
 OMB="${OMB:-$HERE/../third_party/oh-my-beni}"
 export BENI_DAEMON="http://127.0.0.1:${DAEMON_PORT:-8767}"
 trap 'kill 0' EXIT
-# Mapper sidecar (depth model -> floor map). It idles until the server has camera pictures.
+# The mapper and brain sidecars are not started in bench mode: the bench is the simulator and the bridge path, and
+# the two models (about 2.5 GB and 1.8 GB) sat in the Mac's memory and swap for as long as the bench stayed up.
 REPO="$HERE/.."
-KMP_DUPLICATE_LIB_OK=TRUE PYTORCH_ENABLE_MPS_FALLBACK=1 PYTHONPATH="$REPO/third_party/depth-anything-3/src" \
-  "${MAPPER_PYTHON:-$REPO/.venv-perc/bin/python}" -u -W ignore mapper/mapper.py --server "http://127.0.0.1:${PORT:-8811}" "${MAP[@]}" 2>&1 | grep --line-buffered -v 'INFO\|WARN' | sed 's/^/[mapper] /' &
-# Brain sidecar (local language model that picks what to do next).
-"${BRAIN_PYTHON:-$REPO/.venv-brain/bin/python}" -u brain/brain.py 2>&1 | grep --line-buffered -v 'Fetching' | sed 's/^/[brain] /' &
+if [ "$1" != bench ]; then
+  # Mapper sidecar (depth model -> floor map). It idles until the server has camera pictures.
+  KMP_DUPLICATE_LIB_OK=TRUE PYTORCH_ENABLE_MPS_FALLBACK=1 PYTHONPATH="$REPO/third_party/depth-anything-3/src" \
+    "${MAPPER_PYTHON:-$REPO/.venv-perc/bin/python}" -u -W ignore mapper/mapper.py --server "http://127.0.0.1:${PORT:-8811}" "${MAP[@]}" 2>&1 | grep --line-buffered -v 'INFO\|WARN' | sed 's/^/[mapper] /' &
+  # Brain sidecar (local language model that picks what to do next).
+  "${BRAIN_PYTHON:-$REPO/.venv-brain/bin/python}" -u brain/brain.py 2>&1 | grep --line-buffered -v 'Fetching' | sed 's/^/[brain] /' &
+fi
 if [ "$1" = sim ]; then
-  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
+  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --beni-firmware "${BENI_FW:-$HOME/beni-firmware/fw/0300/mondo_fs}" --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
   # With TYPESAFE_API_KEY (in the environment or .env), Jev itself reads the sim's pictures. Without one, the
   # sim answers Jev's questions about the picture (from what its camera faces): nothing is sent out.
   if [ -n "$TYPESAFE_API_KEY" ] || grep -q '^TYPESAFE_API_KEY=.' .env 2>/dev/null; then DEV=1 node src/main.js
   else DEV=1 JEV_URL="$BENI_DAEMON/v1/systemone" node src/main.js; fi
 elif [ "$1" = twin ]; then
-  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --room maps/real.json --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
+  "$REPO/.venv-sim/bin/python" -u sim/sim_robot.py --open-beni "$REPO/third_party/open-beni" --beni-firmware "${BENI_FW:-$HOME/beni-firmware/fw/0300/mondo_fs}" --room maps/real.json --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[sim] /' &
   DEV=1 node src/main.js
 elif [ "$1" = bench ]; then
   # The bridge path with no robot: the original bench simulator (tools/sim/beni_sim.py) stands in for Beni on UCP,
@@ -37,7 +41,7 @@ elif [ "$1" = bench ]; then
   # One simulation, in the twin window (tools/sim/beni_view.py, Bench Beni scene): its Beni stands in for the real
   # one on this link (the robot's stick dead zone and slow run-in, the furnished room with clutter and a seated
   # person), and what the stack works out from the camera is drawn over it. Its true state is on :19008 for tests.
-  "$REPO/.venv-sim/bin/mjpython" -u "$REPO/tools/sim/beni_view.py" --open-beni "$REPO/third_party/open-beni" --traces "$REPO/captures/traces" \
+  "$REPO/.venv-sim/bin/mjpython" -u "$REPO/tools/sim/beni_view.py" --open-beni "$REPO/third_party/open-beni" --beni-firmware "${BENI_FW:-$HOME/beni-firmware/fw/0300/mondo_fs}" --traces "$REPO/captures/traces" \
     --start live --bench --fps 7 --hfov "$HFOV" ${2:+--room "$2"} --scene sim/sim_robot.py --seated --clutter --robot-sticks --truth-port 19008 2>&1 | sed -l 's/^/[bench] /' &
   python3 -I -u "$REPO/tools/pi/beni_bridge.py" --robot 127.0.0.1:19007 --port 18781 --ch5 562 2>&1 | sed 's/^/[pi-bridge] /' &
   "$REPO/.venv-sim/bin/python" -u bridge/bridge_robot.py http://127.0.0.1:18781 --port "${DAEMON_PORT:-8767}" 2>&1 | sed 's/^/[bridge] /' &
