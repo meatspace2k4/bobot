@@ -69,9 +69,13 @@ def i2c_xfer(pl, battery, log):
     w = pl[4:4 + wlen]
     data = None
     if dev == 0x16 and w:
-        if wlen > 1 and w[0] in (0x44, 0x90, 0x91, 0x92, 0x93, 0x95):
+        # A transfer that writes more than the command byte and reads nothing back is a write to that command:
+        # the OTA and seal commands, and md_sys's activation write (battery_activation.c: 0x74, count 0x20, the SN and
+        # the activation time), which was dropped here as a zero-length read while only the OTA commands were listed.
+        if wlen > 1 and (rlen == 0 or w[0] in (0x44, 0x90, 0x91, 0x92, 0x93, 0x95)):
             body = w[2:2 + w[1]] if w[1] == wlen - 2 else w[1:]   # SMBus block [cmd][count][data], or raw
-            battery.write(w[0], body)
+            if not battery.write(w[0], body):
+                v1dfu.zero_fill(log, f"battery SBS write cmd 0x{w[0]:02X} {body.hex()} (not modelled, ignored)", 0)
         else:
             data = battery.read(w[0], rlen)
             if data is None: data = BATTERY_REGS.get(w[0])
