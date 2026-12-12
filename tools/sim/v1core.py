@@ -314,6 +314,8 @@ class V1Port:
         self.mcu = {h: RcMcu(n, self.log, os.path.expanduser(f"~/.beni_sim/rc_cal_{h:04x}.bin"))
                     for h, (n, _) in self.devs.items() if port == 7 and (h >> 8) == 0x07 and (h & 0xF) == 1}
         self.rc_req = {}                      # remote host id -> (destination, seq) of the last 0x0B request to it
+        self.uwb = {h: RcUwb(n, h, self.log) for h, (n, _) in self.devs.items()
+                    if port == 7 and (h >> 8) == 0x07 and (h & 0xF) == 1}
 
     def rc_tick(self, now_ms, ch0, ch1):
         """One 20 ms report of the first remote: its sticks through its MCU. -> (ch0, ch1, [frames to send first])."""
@@ -330,6 +332,8 @@ class V1Port:
 
     def handle(self, f):
         dst, cs, ci = f["b"], f["cmd_set"], f["cmd_id"]
+        if cs == 0x00 and ci in (0x05, 0x1B, 0x1C) and dst in self.uwb:
+            return self.reply(f, 0x00, self.uwb[dst].handle(ci, f["payload"]))
         if (cs, ci) == (0x00, 0x01) and dst in self.devs:
             name, fw = self.devs[dst][0], self.dfu[dst].fw
             rep = self.reply(f, 0x00, version_payload(name, fw, self.log))
@@ -391,6 +395,73 @@ class V1Port:
             self.log(f"unhandled set=0x{cs:02X} id=0x{ci:02X} 0x{f['a']:04X}->0x{dst:04X} f4=0x{f['f4']:02X} "
                      f"pl={f['payload'].hex()} (seen {self.unhandled[key]}x)")
         return None
+
+
+class RcUwb:
+    """The remote's UWB chip (image lz110_0701) answering the robot locally: V1 cmdSet 0, handler 0x1D7CC
+    (x5emu scratch rc_sn_time.md). READ_SN 0x05 reads NVM item 0x13 (17 B, NUL padded): `00 n SN`, `00 00` without
+    one, `x 00` for a nonzero first byte. GET_TIME 0x1C / SET_TIME 0x1B work on NVM item 0x15, the activation time
+    (u64 LE unix ms; absent on a fresh remote = 0). NVM survives power-off: here ~/.beni_sim/rc_nvm_<host>.json.
+    LAB value: the SN, item 0x13, is written at the factory outside this firmware; "LABREMOTE0000001" stands in."""
+
+    SN = b"LABREMOTE0000001"
+
+    def __init__(self, name, host, log):
+        import json
+        self.name, self.host, self.log = name, host, log
+        self.path = os.path.expanduser(f"~/.beni_sim/rc_nvm_{host:04x}.json")
+        self.act = 0
+        try:
+            self.act = int(json.load(open(self.path)).get("act_time_ms", 0))
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        import json
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        json.dump({"act_time_ms": self.act}, open(self.path, "w"))
+
+    def handle(self, ci, pl):
+        if ci == 0x05:
+            if pl and pl[0]:
+                return bytes([pl[0], 0])
+            sn = self.SN[:17].split(b"\0")[0]
+            self.log(f"{self.name} 0x{self.host:04X}: READ_SN -> {sn.decode()}")
+            return bytes([0, len(sn)]) + sn
+        if len(pl) <= 2 and ci == 0x1C or len(pl) < 5 and ci == 0x1B:
+            return b"\x04"
+        k = pl[1] | pl[2] << 8
+        if pl[0] != 1:
+            return b"\x01"
+        unset = self.act in (0, 0xFFFFFFFFFFFFFFFF)
+        if ci == 0x1C:
+            if k == 3:
+                return bytes([0, pl[0], 3, 0, 8, 8]) + struct.pack("<Q", self.act)
+            if k == 1:
+                return bytes([0, pl[0], 1, 0, 2, 1, 0 if unset else 1])
+            return b"\x01"
+        if k not in (1, 3, 4):
+            return b"\x01"
+        if k == 1:
+            return b"\x05"
+        if pl[3] != 8:
+            return b"\x02"
+        if len(pl) != 13 or pl[4] != 8:
+            return b"\x04"
+        v = struct.unpack_from("<Q", pl, 5)[0]
+        if k == 4:                                    # reset: clears only a matching stored time
+            if not unset and v == self.act:
+                self.act = 0
+                self.save()
+            return b"\x00"
+        if not unset:
+            return b"\x07"
+        if v in (0, 0xFFFFFFFFFFFFFFFF):
+            return b"\x06"
+        self.act = v
+        self.save()
+        self.log(f"{self.name} 0x{self.host:04X}: SET_TIME activation {v} ms stored")
+        return b"\x00"
 
 
 def short_ok(buf, n):
