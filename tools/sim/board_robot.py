@@ -287,6 +287,7 @@ class Line:
         self.last03, self.n03, self.gap_max, self.held = None, 0, 0., False
         self.clock_t, self.clock_lock = None, threading.Lock()   # clock line: the time the body has been advanced to
         self.tick03 = None                            # body tick of this line's last 0x03 (lockstep watchdog)
+        self.step_due = None                          # clock line: the step to take once the answer has gone (s)
         self.clock, self.dt = False, 0.001            # set in main: the line whose 0x03 advances the body
         self.seen = set()
         self.sock, self.wlock = None, threading.Lock()
@@ -341,9 +342,11 @@ class Line:
                 c = self.body.motor[j]
                 self.body.cmd[j] = cur[k] * c["ratio"] / c["kt"] if on else 0.
             if self.clock:
+                # the step is taken after the answer has gone (serve): an answer never waits behind the physics,
+                # here or on the other lines, which wait for the body's lock while it steps
                 with self.clock_lock:
                     prev, self.clock_t = self.clock_t, now
-                    self.body.tick(min(now - prev, 0.1) if prev is not None else self.dt)
+                    self.step_due = min(now - prev, 0.1) if prev is not None else self.dt
             self.tick03 = self.body.ticks
             return self.chain(0)
         if t == 0x12 and pl:
@@ -443,6 +446,46 @@ class Line:
             self.button.advance(now)
             time.sleep(0.005)
 
+    def serve_once(self, s):
+        """One connection to the board's line: commands in, answers out, until it closes."""
+        import v1core
+        buf = bytearray()
+        while True:
+            try:
+                d = s.recv(65536)
+            except OSError:
+                d = b""
+            if not d:
+                break
+            buf += d
+            out, last03 = [], None
+            while True:
+                kind, f, used = v1core.demux(buf)
+                if used == 0:
+                    break
+                del buf[:used]
+                r = self.v1.handle(f) if kind == "v1" else self.short(f) if kind == "short" else None
+                if kind == "short" and f[3] == 0x03:
+                    # Two commands in one read: this thread was late for the first. Its ESCs' answer window
+                    # (one control period) is over, and on the bus no answer to it exists any more. Sent
+                    # anyway, two periods' states reached md_control at once: "Queue accumulation > 104
+                    # (will drain all frames)", both thrown away, and enough of those in a row is
+                    # pnc_motor_offline. The command itself is applied above; only the newest is answered.
+                    if last03 is not None:
+                        out[last03] = b""
+                    last03 = len(out) if r else None
+                if r:
+                    out.append(r)
+            if out:
+                try:
+                    with self.wlock:
+                        s.sendall(b"".join(out))
+                except OSError:
+                    break
+            if self.step_due is not None:
+                dt, self.step_due = self.step_due, None
+                self.body.tick(dt)
+
     def serve(self):
         import v1core
         if self.joints:
@@ -459,40 +502,7 @@ class Line:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 16)
             self.sock = s
             log(f"[ttyS{self.port}] connected: {', '.join(self.joints) or ', '.join(n for n, _ in self.v1.devs.values())}")
-            buf = bytearray()
-            while True:
-                try:
-                    d = s.recv(65536)
-                except OSError:
-                    d = b""
-                if not d:
-                    break
-                buf += d
-                out, last03 = [], None
-                while True:
-                    kind, f, used = v1core.demux(buf)
-                    if used == 0:
-                        break
-                    del buf[:used]
-                    r = self.v1.handle(f) if kind == "v1" else self.short(f) if kind == "short" else None
-                    if kind == "short" and f[3] == 0x03:
-                        # Two commands in one read: this thread was late for the first. Its ESCs' answer window
-                        # (one control period) is over, and on the bus no answer to it exists any more. Sent
-                        # anyway, two periods' states reached md_control at once: "Queue accumulation > 104
-                        # (will drain all frames)", both thrown away, and enough of those in a row is
-                        # pnc_motor_offline. The command itself is applied above; only the newest is answered.
-                        if last03 is not None:
-                            out[last03] = b""
-                        last03 = len(out) if r else None
-                    if r:
-                        out.append(r)
-                if out:
-                    try:
-                        with self.wlock:
-                            s.sendall(b"".join(out))
-                    except OSError:
-                        break
-
+            self.serve_once(s)
             self.sock = None
             s.close()
             log(f"[ttyS{self.port}] disconnected")

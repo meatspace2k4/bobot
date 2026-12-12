@@ -191,5 +191,38 @@ class StateFrameSurvivesThePhysics(unittest.TestCase):
         self.assertEqual(self.position(b.state("l_hip", 1)), first)
 
 
+class AnswerBeforeStep(unittest.TestCase):
+    """The clock line answers md_control's 0x03 before the body is stepped: an answer that waits behind the physics
+    reaches md_control a period late, two land in one read and it throws both away ("Queue accumulation > 104")."""
+    def test_the_answer_is_sent_before_the_step(self):
+        import socket, struct, threading
+        order = []
+
+        class FakeBody:
+            ticks, motor, cmd, damp = 0, {j: {"ratio": 1.0, "kt": 1.0} for j in ("A", "B", "C")}, {}, set()
+            def tick(self, dt, control=True):
+                order.append("step")
+            def state(self, j, ident, faults=0):
+                return bytes(29)
+
+        ln = br.Line.__new__(br.Line)
+        ln.port, ln.joints, ln.body, ln.esc, ln.uwb, ln.held, ln.seen = 3, ("A", "B", "C"), FakeBody(), {}, None, False, set()
+        ln.last03, ln.n03, ln.gap_max, ln.tick03, ln.step_due = None, 0, 0., None, None
+        ln.clock, ln.dt, ln.clock_t, ln.clock_lock, ln.wlock = True, 0.001, None, threading.Lock(), threading.Lock()
+        ln.path, ln.sock = "", None
+        sent = []
+        class S:
+            def sendall(self, d):
+                order.append("answer"); sent.append(d)
+            def recv(self, n, _d=[__import__('v1core').short_frame(0x03, struct.pack("<3h", 0, 0, 0)), b""]):
+                return _d.pop(0)
+            def close(self):
+                pass
+        ln.v1 = None
+        ln.serve_once(S())
+        self.assertEqual(order, ["answer", "step"])
+        self.assertEqual(len(sent[0]), 87)
+
+
 if __name__ == "__main__":
     unittest.main()
