@@ -27,11 +27,13 @@ the emulated board runs; the ESC watchdog counts those ticks. Replies never wait
 
   .venv-sim/bin/mjpython tools/sim/board_robot.py --x5emu ~/Developer/beni-re/x5emu --pnc <pnc_config_p0.json>
   (--headless: no window, for tests)"""
-import argparse, math, os, re, socket, struct, sys, threading, time
+import argparse, collections, json, math, os, re, socket, struct, sys, threading, time
 from pathlib import Path
 
 import mujoco
 import numpy as np
+
+import boardsock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -165,8 +167,7 @@ class Body:
                 return
             self.imu_next = now + 1.
             try:
-                s = socket.socket(socket.AF_UNIX)
-                s.connect(self.imu_path)
+                s = boardsock.stream(self.imu_path)
                 s.setblocking(False)
                 self.imu_sock, self.imu_out = s, b""
                 self.imu_log(f"[imu] streaming body motion to {self.imu_path}")
@@ -419,11 +420,8 @@ class Line:
         # A finger for programs: a datagram of the hold in milliseconds ("2500") to run/button.sock presses the
         # button, the same as the viewer's `battery` command. The pairing tools use it (x5emu lab/blepair.py --press).
         path = os.path.join(os.path.dirname(self.path), "button.sock")
-        finger = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
-            if os.path.exists(path):
-                os.unlink(path)
-            finger.bind(path)
+            finger = boardsock.bound(path)
             finger.setblocking(False)
         except OSError:
             finger = None
@@ -487,13 +485,14 @@ class Line:
     def serve(self):
         import v1core
         if self.joints:
-            threading.Thread(target=self.watchdog, daemon=True).start()
+            # at the lines' priority: on the clock line it steps the body holding clock_lock and the body's lock, and
+            # a reply to md_control waits for both. At the default priority the viewer's rendering preempted it there.
+            threading.Thread(target=_interactive(self.watchdog), daemon=True).start()
         if self.button is not None:
             threading.Thread(target=self.button_task, daemon=True).start()
         while True:
             try:
-                s = socket.socket(socket.AF_UNIX)
-                s.connect(self.path)
+                s = boardsock.stream(self.path)
             except OSError:
                 time.sleep(1)
                 continue
@@ -691,6 +690,7 @@ def battery_button(seconds):
     return len(_links)
 
 
+RC_EVERY, RC_STALE = 0.1, 0.5   # s: the viewer resends its sticks this often; older than RC_STALE in the link, they are let go
 PUSH_HOLD = 0.3       # s a push lasts in the link's process without being sent again (the viewer sends it every frame)
 
 
@@ -770,6 +770,11 @@ def mac_temps():
       nand    the SSD controller ("NAND CH0 temp")     -> PVT TS channel 1 (no zone on the robot)
       battery the gas gauge ("gas gauge battery")       -> the battery pack's SBS Temperature (0x08) on the PMU's I2C
     Empty until the first reading."""
+    if "proc" not in _mac and sys.platform != "darwin":
+        # NOT PORTED: the reader below is for a Mac's sensors (IOHID). On another machine the board gets no
+        # temperatures from here and reads what its own model holds; said once, not hidden.
+        _mac["proc"] = None
+        log(f"temperatures: no sensor reader for {sys.platform}; the board is sent none (mac/soc_temp is macOS only)")
     if "proc" not in _mac:
         import subprocess
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac")
@@ -822,6 +827,165 @@ def eye_colors(frame):
     return out
 
 
+def no_clip(m):
+    """The scene with nothing solid to the robot but the floor: walls, furniture and loose things no longer touch it.
+    The loose things still rest on the floor (they touch planes only). Returns how many geoms were let go."""
+    robot = m.body_rootid[m.jnt_bodyid[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "head_yaw_joint")]]
+    bit, n = 1 << 20, 0
+    for g in range(m.ngeom):
+        name = (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "").lower()
+        if m.geom_type[g] == mujoco.mjtGeom.mjGEOM_PLANE or "floor" in name or "ground" in name:
+            m.geom_conaffinity[g] |= bit                 # the floor also takes the things let go below
+        elif m.body_rootid[m.geom_bodyid[g]] != robot:
+            if m.geom_contype[g] or m.geom_conaffinity[g]:
+                n += 1
+            m.geom_contype[g], m.geom_conaffinity[g] = bit, 0
+    return n
+
+
+class HeadCamera:
+    """The robot's head camera, as the camera board (A350) sends it to the X5: /data/camera/framedata on the md_usb
+    bus, 15 pictures a second, NV12, 960 x 720. The pictures are rendered here from the body this process steps, and
+    given to the emulator's bus end (x5emu x5_usbsock.c, run/a350bus.sock, op 1 SEND), which cuts them into the
+    bus's fragments. Not in the viewer: its window draws when and as fast as the Mac lets it, at a lower priority,
+    and stops when it is covered.
+
+    A message is a 258-byte header and the picture. Decoded (x5emu a350_stub.md has the evidence):
+      0   "MRF1", u16 1, u16 1, u16 2, u16 NOT DECODED
+      12  u32 which of the sender's 8 buffers (0..7), 16 u16 NOT DECODED, 24 u16 80: length of the block below
+      26  "CFM1", u16 1, u16 80: the camera's record for this picture, read by md_pose_estimate ("tracking_data"):
+          +8 u32 seq; +12 u32 delay_us; +16 u64 source_pts_ns; +24 nine floats H (identity); +60 two floats, the
+          picture's size (960, 720); +68 float scale; +72 u16 width, u16 height; +76 u8 clock (3: the boards' common
+          time, the only one md_pose_estimate takes); +77 u8 bit 0: the time is reliable; +78 u16 its uncertainty, us
+      106 152 bytes NOT DECODED (the buffer's description: sizes 1036800 at 170 and 218, 23 at 226, 9 + buffer
+          number at 122), sent as sampled.
+    The time: 5 times a second the X5 pulses a wire to the camera board (gpio347, its soc-sync driver) and says on
+    the bus what its common time was at that pulse (/time/pps/epoch: u64 at 16, ns). The camera board times the
+    wire; here the emulator does (clock() below), which gives the X5's time on this Mac's clock. A picture's time
+    is the Mac's clock when the body was read, less that offset. md_pose_estimate takes a picture's time only if
+    its uncertainty, with the X5's own, is at most 300 us (libmuml.so, the 300000 at 0x2caab0); otherwise it uses
+    the time the picture arrived."""
+    W, H, HZ, TOPIC, PPS = 960, 720, 15, b"/data/camera/framedata", b"/time/pps/epoch"
+
+    def __init__(self, m, body, x5emu):
+        self.m, self.body, self.bus = m, body, os.path.join(x5emu, "run", "a350bus.sock")
+        try:
+            self.header = bytearray.fromhex(json.load(open(os.path.join(x5emu, "lab", "a350_stub_data.json")))["frame_header"])
+        except (OSError, KeyError, ValueError) as e:
+            log(f"head camera: no frame header sample ({e}): no pictures are sent to the board")
+            return
+        self.offsets, self.offset, self.spread = collections.deque(maxlen=25), None, 0
+        self.sent = self.late = 0
+        threading.Thread(target=self.clock, daemon=True).start()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def _recvn(self, c, n):
+        b = bytearray()
+        while len(b) < n:
+            got = c.recv(n - len(b))
+            if not got:
+                raise EOFError
+            b += got
+        return bytes(b)
+
+    def clock(self):
+        """The X5's common time against this Mac's clock, as the camera board gets it: from the X5's sync pulse. The
+        emulator's bus end gives this Mac's time at each rising edge of that wire (op 6), and the X5 then says on the
+        bus (/time/pps/epoch) what its own time was at the pulse. Offset: the middle of the last 25 pairs; its
+        uncertainty: half of what lies between their 10th and 90th hundredths."""
+        while True:
+            try:
+                c = boardsock.stream(self.bus)
+                c.sendall(struct.pack("<IBB", 2 + len(self.PPS), 3, 3) + self.PPS)
+                edge = None                              # this Mac's time at the last pulse, not yet paired
+                while True:
+                    n, kind = struct.unpack("<IB", self._recvn(c, 5))
+                    f = self._recvn(c, n - 1)
+                    if kind == 6:
+                        edge = struct.unpack_from("<Q", f, 4)[0]
+                        continue
+                    f = f[4:]
+                    if kind != 2 or len(f) < 22 or edge is None:
+                        continue
+                    tl = struct.unpack_from("<H", f, 16)[0]
+                    if f[22:22 + tl] != self.PPS or len(f) < 22 + tl + 40:
+                        continue
+                    pulse, clock = struct.unpack_from("<Q", f, 22 + tl + 16)[0], struct.unpack_from("<I", f, 22 + tl + 32)[0]
+                    if clock != 3 or not 0 <= time.time_ns() - edge < 150_000_000:
+                        edge = None                      # not the X5's common time, or not this pulse's message
+                        continue
+                    self.offsets.append(edge - pulse)
+                    edge = None
+                    if len(self.offsets) >= 5:
+                        o = sorted(self.offsets)
+                        self.spread = (o[len(o) * 9 // 10] - o[len(o) // 10]) // 2
+                        self.offset = o[len(o) // 2]
+            except (OSError, EOFError, struct.error):
+                pass
+            self.offset = None
+            self.offsets.clear()
+            time.sleep(0.5)
+
+    def run(self):
+        import cv2
+        m, W, H = self.m, self.W, self.H
+        m.vis.global_.offwidth, m.vis.global_.offheight = max(m.vis.global_.offwidth, W), max(m.vis.global_.offheight, H)
+        try:
+            cam = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
+            r, d = mujoco.Renderer(m, H, W), mujoco.MjData(m)
+        except Exception as e:
+            log(f"head camera: cannot render here ({e}): no pictures are sent to the board")
+            return
+        h, c, seq, due, told = self.header, None, 0, time.monotonic(), 0.
+        topic = struct.pack("<H", len(self.TOPIC)) + self.TOPIC
+        while True:
+            due += 1 / self.HZ
+            wait = due - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -0.5:
+                due = time.monotonic()
+            try:
+                if c is None:
+                    c = boardsock.stream(self.bus)
+                    log(f"head camera: {W} x {H} NV12, {self.HZ} a second, to the board's bus end")
+                taken = time.time_ns()
+                with self.body.lock:
+                    d.qpos[:] = self.body.d.qpos
+                    if m.nmocap:
+                        d.mocap_pos[:], d.mocap_quat[:] = self.body.d.mocap_pos, self.body.d.mocap_quat
+                mujoco.mj_kinematics(m, d)
+                mujoco.mj_camlight(m, d)
+                r.update_scene(d, camera=cam)
+                i420 = cv2.cvtColor(r.render(), cv2.COLOR_RGB2YUV_I420)
+                pic = np.empty(W * H * 3 // 2, np.uint8)
+                pic[:W * H] = i420[:H].reshape(-1)
+                q = W * H // 4
+                pic[W * H::2], pic[W * H + 1::2] = i420[H:].reshape(-1)[:q], i420[H:].reshape(-1)[q:]
+                offset = self.offset
+                struct.pack_into("<I", h, 12, seq % 8)
+                h[122] = 9 + seq % 8
+                struct.pack_into("<II", h, 34, seq, (time.time_ns() - taken) // 1000)
+                struct.pack_into("<Q", h, 42, taken - offset if offset is not None else 0)
+                struct.pack_into("<HHBBH", h, 98, W, H, 3 if offset is not None else 0, 1 if offset is not None else 0,
+                                 min(65534, max(1, -(-self.spread // 1000))))
+                seq += 1
+                c.sendall(struct.pack("<IB", 1 + len(topic) + len(h) + pic.size, 1) + topic + h)
+                c.sendall(pic)
+                self.sent += 1
+                if time.monotonic() - told >= 60:
+                    told = time.monotonic()
+                    log(f"head camera: {self.sent} pictures sent; last took {(time.time_ns() - taken) / 1e6:.1f} ms; board time "
+                        + ("not heard yet (pictures go untimed)" if offset is None else
+                           f"is this Mac's less {offset / 1e9:.6f} s (spread {self.spread / 1e3:.0f} us)"))
+            except OSError:
+                if c is not None:
+                    c.close()
+                    log("head camera: the board's bus end is gone; trying again")
+                c = None
+                time.sleep(0.5)
+
+
 class LocalLink:
     """The board's motor lines, PMU and remote, served from this process; body = the robot's state for the viewer.
     Run in a process of its own by BoardLink."""
@@ -833,6 +997,9 @@ class LocalLink:
         pnc = board_pnc(x5emu)
         motor = {n: pnc["joint_motor_config"][CONFIG[n]] for n in JOINTS}
         m = mujoco.MjModel.from_binary_path(str(model))
+        if os.path.exists(os.path.join(x5emu, "run", "noclip")):
+            log(f"NO-CLIP (run/noclip is there): the robot passes through {no_clip(m)} things of the scene; only the "
+                "floor holds it. For testing; remove the file for a solid scene.")
         d = mujoco.MjData(m)
         d.qpos[:], d.qvel[:] = start["qpos"], start["qvel"]
         mujoco.mj_forward(m, d)
@@ -859,9 +1026,13 @@ class LocalLink:
             threading.Thread(target=_interactive(ln.serve), daemon=True).start()
         threading.Thread(target=_interactive(self._publish), daemon=True).start()
         self.rc = (0, 0, 0)          # the remote's sticks (ch0, ch1 percent) and flags, from the viewer's keyboard
-        threading.Thread(target=self._remote, daemon=True).start()
+        self.rc_at = 0.              # when the viewer last sent them (it sends them at least every RC_EVERY s)
+        # the remote's 20 ms reports: md_sys raises RcLost when they stop, so at the lines' priority as well
+        threading.Thread(target=_interactive(self._remote), daemon=True).start()
         self.eyes = None             # the latest 14 (r, g, b) from SPI5, when the board offers run/spi5.sock
         threading.Thread(target=self._eyes, args=(os.path.join(x5emu, "run/spi5.sock"),), daemon=True).start()
+        self.run = os.path.join(x5emu, "run")
+        self.camera = HeadCamera(m, self.b, x5emu)
         threading.Thread(target=self._speaker, args=(os.path.join(x5emu, "run/i2s0.sock"),), daemon=True).start()
 
     def set_down(self, start):
@@ -880,8 +1051,7 @@ class LocalLink:
         said = False
         while True:
             try:
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(path)
+                c = boardsock.stream(path)
             except OSError:
                 time.sleep(2)
                 continue
@@ -943,8 +1113,7 @@ class LocalLink:
             return
         while True:
             try:
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(path)
+                c = boardsock.stream(path)
             except OSError:
                 time.sleep(2)
                 continue
@@ -955,6 +1124,7 @@ class LocalLink:
                     b = c.recv(65536)
                     if not b:
                         break
+                    self.heard(b)
                     if not self.muted:
                         p.stdin.write(b)
                         p.stdin.flush()
@@ -968,6 +1138,31 @@ class LocalLink:
             p.terminate()
             self.note("[i2s0] disconnected")
 
+    def heard(self, b):
+        """What the robot's speaker is playing, for a player to listen to as a person in the room would: its level
+        (root mean square, 0..1) in pieces of 10 ms, as datagrams "END_TIME PIECE_SECONDS LEVEL LEVEL ..." to
+        run/heard.sock, if someone listens there. Nothing waits on the listener."""
+        import numpy as np
+        self._tail = getattr(self, "_tail", b"") + b
+        piece = 480 * 8                            # 10 ms: 480 frames of two 32-bit slots
+        n = len(self._tail) // piece
+        if not n:
+            return
+        x = np.frombuffer(self._tail[:n * piece], "<i4").astype(np.float32) / 2147483648.0
+        self._tail = self._tail[n * piece:]
+        levels = np.sqrt((x.reshape(n, -1) ** 2).mean(axis=1))
+        try:
+            path, now = os.path.join(self.run, "heard.sock"), time.time()
+            if not hasattr(self, "_heard"):
+                self._heard = boardsock.datagram(path)
+                self._heard.setblocking(False)
+            for i in range(0, n, 100):             # a datagram holds a second at most
+                part = levels[i:i + 100]
+                end = now - (n - i - len(part)) * 0.01
+                self._heard.sendto((f"{end:.3f} 0.01 " + " ".join(f"{v:.4f}" for v in part)).encode(), boardsock.address(path))
+        except OSError:
+            pass
+
     def _remote(self):
         """The paired remote (RC dev 0) on ttyS7: a joystick report every 20 ms, as the real one streams."""
         line = next(ln for ln in self.lines if ln.port == 7)
@@ -975,16 +1170,40 @@ class LocalLink:
         # A finger on the remote's pair key: a datagram of the hold in milliseconds ("6000") to run/rcpair.sock.
         # Pairing itself also needs the robot's side: its battery button held 5 s (run/button.sock "5500").
         path = os.path.join(os.path.dirname(line.path), "rcpair.sock")
-        finger = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
-            if os.path.exists(path):
-                os.unlink(path)
-            finger.bind(path)
+            finger = boardsock.bound(path)
             finger.setblocking(False)
         except OSError:
             finger = None
+        # A hand on the remote from outside the viewer: datagrams to run/remote.sock, the remote model's own verbs:
+        # "press BITS SECONDS" (keys: K_GAME 0x80, K_LOCK 0x20, ...), "move CH0 CH1 SECONDS" (sticks, -100..100),
+        # "stop". The same calls the viewer's console makes.
+        try:
+            hand = boardsock.bound(os.path.join(os.path.dirname(line.path), "remote.sock"))
+            hand.setblocking(False)
+        except OSError:
+            hand = None
+        due = time.monotonic()
         while True:
-            time.sleep(0.02)
+            try:
+                while hand:
+                    w = hand.recv(128).decode().split()
+                    if w[:1] == ["press"]:
+                        KEYS.press(int(w[1], 0), float(w[2]), time.monotonic())
+                    elif w[:1] == ["move"]:
+                        KEYS.move(int(w[1]), int(w[2]), float(w[3]), time.monotonic())
+                    elif w[:1] == ["stop"]:
+                        KEYS.stop()
+            except (BlockingIOError, ValueError, IndexError, OSError):
+                pass
+            # every 20 ms on a fixed schedule: a late report does not push the next ones later (sleep(0.02) after the
+            # work drifted, and a report delayed once stayed delayed); after a stall the schedule starts again from now
+            due += 0.02
+            wait = due - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -0.1:
+                due = time.monotonic()
             try:
                 ms = float(finger.recv(64)) if finger else None
                 if ms is not None and 0 < ms <= 60000:
@@ -997,7 +1216,11 @@ class LocalLink:
             dev = line.uwb.remote_dev()                # None: pairing, or no slot on the robot: no reports
             if dev is None:
                 continue
-            ch0, ch1, flags = KEYS.report(self.rc, time.monotonic())
+            now = time.monotonic()
+            # the viewer's sticks, while it keeps sending them: a viewer that has stopped (frozen, busy, gone) is a
+            # hand off the remote, the sticks back at centre, not the last keys it held driving on
+            rc = self.rc if now - self.rc_at < RC_STALE else (0, 0, 0)
+            ch0, ch1, flags = KEYS.report(rc, now)
             ch0, ch1, frames = line.v1.rc_tick(int(time.monotonic() * 1000), ch0, ch1)   # the sticks through the remote's MCU
             for fr in frames:
                 line.send(fr)
@@ -1055,17 +1278,36 @@ def _interactive(fn):
             class _Param(ctypes.Structure):
                 _fields_ = [("sched_priority", ctypes.c_int), ("opaque", ctypes.c_char * 4)]
             lib.pthread_self.restype = ctypes.c_void_p
-            lib.pthread_setschedparam(ctypes.c_void_p(lib.pthread_self()), 1, ctypes.byref(_Param(47)))  # SCHED_OTHER
+            # SCHED_RR (2): a fixed priority. Time-shared (SCHED_OTHER) a thread that keeps running is lowered step by
+            # step and ends up waiting behind the Mac's drawing threads; the emulator's threads are fixed the same way.
+            lib.pthread_setschedparam(ctypes.c_void_p(lib.pthread_self()), 2, ctypes.byref(_Param(47)))
+        elif sys.platform == "win32":
+            # Windows: the process in the high class and the thread at its highest step, with the scheduler's own
+            # boosts off, so the priority stays where it is put (the fixed priority above). A failure is an error:
+            # a link at ordinary priority answers md_control late and that must not pass unseen.
+            import ctypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.GetCurrentProcess.restype = k.GetCurrentThread.restype = ctypes.c_void_p
+            k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            k.SetThreadPriorityBoost.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            if not (k.SetPriorityClass(k.GetCurrentProcess(), 0x80)            # HIGH_PRIORITY_CLASS
+                    and k.SetThreadPriority(k.GetCurrentThread(), 2)           # THREAD_PRIORITY_HIGHEST
+                    and k.SetThreadPriorityBoost(k.GetCurrentThread(), 1)):
+                raise ctypes.WinError(ctypes.get_last_error())
         return fn(*a)
     return run
 
 
+WIRE_RUN = 1 << 20      # bytes mlocked in one call
+WIRE_SLICE, WIRE_PAUSE = 0.002, 0.005   # s the memory walk works at most before it gives way, and for how long (see _wire)
 _IN_USE = bytes(1 if b & 0x21 else 0 for b in range(256))
 _TOUCHED = re.compile(b"\x01+")
 
 
-def wire_memory():
+def wire_memory(between=None):
     """Wire (mlock) every page this process has touched; returns the bytes wired. macOS only (0 elsewhere).
+    between: called after each piece of the walk (at most CHUNK pages), so the walk can give way to the motor lines.
 
     The link's process answers md_control within 1.25 ms. On a Mac short of memory macOS compressed it like any
     other process: 96 MB of its 107 MB were in the compressor (2026-12-11, 1.2 GB compressed and 0.9 GB
@@ -1081,7 +1323,7 @@ def wire_memory():
     task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
     lib.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
     lib.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    pg, CHUNK = mmap.PAGESIZE, 4096
+    pg, CHUNK = mmap.PAGESIZE, 256       # pages a piece: a mincore and the mlocks it leads to
     vec = ctypes.create_string_buffer(CHUNK)
     addr, size, done = ctypes.c_uint64(0), ctypes.c_uint64(0), 0
     info, count, obj = (ctypes.c_int * 9)(), ctypes.c_uint(9), ctypes.c_uint(0)
@@ -1098,8 +1340,15 @@ def wire_memory():
                 # runs of pages in core or paged out (MINCORE_INCORE 0x01 | MINCORE_PAGED_OUT 0x20), found in C: the
                 # address space is hundreds of GB of reservations, almost all of it untouched
                 for r in _TOUCHED.finditer(vec.raw[:n // pg].translate(_IN_USE)):
-                    if lib.mlock(a + off + r.start() * pg, (r.end() - r.start()) * pg) == 0:
-                        done += (r.end() - r.start()) * pg
+                    # at most 1 MB a call: a first mlock of 4 MB took 15 ms (measured), faulting its pages in
+                    for s0 in range(r.start(), r.end(), WIRE_RUN // pg):
+                        ln = min(r.end() - s0, WIRE_RUN // pg) * pg
+                        if lib.mlock(a + off + s0 * pg, ln) == 0:
+                            done += ln
+                        if between:
+                            between()
+                if between:
+                    between()
         addr.value = a + sz
     return done
 
@@ -1107,11 +1356,43 @@ def wire_memory():
 def _wire():
     first = True
     while True:
-        n = wire_memory()
-        if first:
-            print(f"board link: {n / 1e6:.0f} MB of this process wired (kept out of the compressor and swap)", flush=True)
-            first = False
+        t0, busy, pieces = time.monotonic(), [0.], [0]
+        last = [t0]
+
+        def between():
+            # The walk in pieces with a pause after each: done in one go it took 0.7-2.6 s of this process (measured
+            # 2026-12-12), and the two passes of 2.4 and 2.6 s lined up with md_control's motor loss bursts of 11-16%.
+            now = time.monotonic()
+            if now - last[0] < WIRE_SLICE:      # untouched reservations cost next to nothing: carry on
+                return
+            busy[0] += now - last[0]
+            pieces[0] += 1
+            time.sleep(WIRE_PAUSE)
+            last[0] = time.monotonic()
+        n = wire_memory(between)
+        busy[0] += time.monotonic() - last[0]
+        # each pass's start, length and work, to set beside md_control's robot_control/loss bursts
+        log(f"board link: wire pass {time.monotonic() - t0:.3f} s ({busy[0]:.3f} s working, {pieces[0]} pieces), "
+            f"{n / 1e6:.0f} MB wired" + (" (kept out of the compressor and swap)" if first else ""))
+        first = False
         time.sleep(30)       # a pass takes 0.7 s of this process's time (measured); what it touches later is little
+
+
+def _every_thread_first():
+    """Every Python thread of the link's process at the link's priority, from its start. One interpreter lock is
+    shared by them all: a thread left at the default priority (the speaker's, the eyes', the loop that reports to
+    the viewer) takes that lock for a moment, the Mac's busier threads (the viewer's drawing, at 46 and 47) keep it
+    off the processor, and while it waits it still holds the lock: every motor line and the remote stand still behind
+    it. That is a busy window on the Mac reaching the board (no motor replies for over 100 ms: MotorOffline; no
+    remote reports for 200 ms: RcLost). With no thread below the others, none can be kept off while it holds it."""
+    first = _interactive(lambda: None)
+    plain = threading.Thread.run
+
+    def run(self):
+        first()
+        plain(self)
+    threading.Thread.run = run
+    first()
 
 
 def _serve(model, start, x5emu, clock, conn):
@@ -1119,11 +1400,12 @@ def _serve(model, start, x5emu, clock, conn):
     where nothing waits on the viewer. In the viewer's process the lines shared its interpreter lock with the
     rendering and the HUD panels: replies were held up, md_control saw every motor go silent at once (MotorOffline,
     100 ms with no answer) and the body was stepped in lumps."""
-    _interactive(lambda: None)()           # this loop steps nothing time-critical, but the body it reads is shared
+    _every_thread_first()                  # before any thread of this process is started
     L = LocalLink(model, start, x5emu, clock=clock)
     threading.Thread(target=_wire, daemon=True).start()
     eyes = None
     pushed = Push(L.b.d)                   # a hand on the robot, from the viewer (Option + drag)
+    box = Outbox(conn)                     # what goes to the viewer: sent by a thread of its own (see Outbox)
     while True:
         pushed.tick(time.monotonic())
         while conn.poll():
@@ -1131,7 +1413,7 @@ def _serve(model, start, x5emu, clock, conn):
             if m[0] == "place":
                 L.b.place(m[1], m[2])
             elif m[0] == "rc":
-                L.rc = m[1]
+                L.rc, L.rc_at = m[1], time.monotonic()
             elif m[0] == "press":
                 KEYS.press(m[1], m[2], time.monotonic())
             elif m[0] == "level":
@@ -1158,10 +1440,48 @@ def _serve(model, start, x5emu, clock, conn):
                           [n for n, _ in ln.v1.devs.values()]) for ln in L.lines]}
         if L.eyes is not eyes:
             eyes = out["eyes"] = L.eyes
-        try:
-            conn.send(out)
-        except (BrokenPipeError, EOFError, OSError):
+        if not box.put(out):
             return
+
+
+class Outbox:
+    """The link process's messages to the viewer, sent by a thread of their own. A viewer that stops reading (frozen,
+    busy, in full screen) fills the pipe, and a send blocks until it reads again. Sent from _serve's loop, that held
+    the loop: pushes were not let go and nothing from the viewer was taken in. Here the loop only leaves the newest
+    state; log lines wait (the last LOG_KEEP of them) for the viewer to read again."""
+    LOG_KEEP = 4000
+
+    def __init__(self, conn):
+        self.conn, self.lock, self.ready = conn, threading.Lock(), threading.Event()
+        self.msg, self.log, self.eyes, self.closed = None, [], None, False
+        threading.Thread(target=self._send, daemon=True).start()
+
+    def put(self, out):
+        """False once the viewer has gone (the pipe is closed)."""
+        with self.lock:
+            self.log = (self.log + out.pop("log"))[-self.LOG_KEEP:]
+            if "eyes" in out:
+                self.eyes = out.pop("eyes")
+            self.msg = out
+        self.ready.set()
+        return not self.closed
+
+    def _send(self):
+        while True:
+            self.ready.wait()
+            self.ready.clear()
+            with self.lock:
+                out, self.msg = self.msg, None
+                if out is None:
+                    continue
+                out["log"], self.log = self.log, []
+                if self.eyes is not None:
+                    out["eyes"], self.eyes = self.eyes, None
+            try:
+                self.conn.send(out)
+            except (BrokenPipeError, EOFError, OSError):
+                self.closed = True
+                return
 
 
 class BoardLink:
@@ -1171,13 +1491,14 @@ class BoardLink:
     def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
         import collections, multiprocessing as mp, types
         ctx = mp.get_context("spawn")
-        ctx.set_executable(str(Path(sys.prefix) / "bin" / "python3"))    # the venv's python, not the mjpython app
+        # the venv's python, not the mjpython app (on Windows the venv keeps it in Scripts)
+        ctx.set_executable(str(Path(sys.prefix) / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python3")))
         self._conn, child = ctx.Pipe()
         self.proc = ctx.Process(target=_serve, args=(str(model), start, x5emu, clock, child), daemon=True)
         self.proc.start()
         self.programs = ("x5emu board: md_control and the stock firmware",)
         self.ready, self.down, self.busy, self.body, self.eyes = False, None, False, None, None
-        self.lines, self._rc, self._lock = [], (0, 0, 0), threading.Lock()
+        self.lines, self._rc, self._lock, self._rc_sent = [], (0, 0, 0), threading.Lock(), 0.
         # The link's log, for the viewer's bus panel: the last lines, and how many there have been in all (so a
         # reader knows which of them it has not taken yet).
         self.journal, self.logged = collections.deque(maxlen=4000), 0
@@ -1209,8 +1530,9 @@ class BoardLink:
 
     @rc.setter
     def rc(self, v):
-        if v != self._rc:
-            self._rc = v
+        now = time.monotonic()
+        if v != self._rc or now - self._rc_sent >= RC_EVERY:      # again every RC_EVERY s: the link knows the viewer is there
+            self._rc, self._rc_sent = v, now
             self.send(("rc", v))
 
     def _pull(self):

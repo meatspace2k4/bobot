@@ -16,6 +16,9 @@ usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
 import argparse, base64, bisect, collections, csv, glob, itertools, json, math, os, re, socket, struct, sys, threading, time, unicodedata
 
 import mujoco
+
+# --render-scale: below 1 the viewer renders at 1x pixels on a Retina screen (half each way); set by main().
+RENDER_SCALE = 1.0
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1301,7 +1304,7 @@ class Overlay:
         self.seen = self.cam = None
         self.glass = hud.Glass()
         import AppKit
-        self.dots = AppKit.NSScreen.mainScreen().backingScaleFactor()
+        self.dots = 1.0 if RENDER_SCALE < 1 else AppKit.NSScreen.mainScreen().backingScaleFactor()
 
     def reset(self):
         self.speed.clear(); self.yaw.clear()
@@ -1758,6 +1761,83 @@ class FollowCamera:
         c.azimuth = self.set_az = self.h + self.offset
 
 
+class CutAway:
+    """With no-clip on (x5emu run/noclip) the robot goes through walls and is lost behind them. So the walls are cut
+    away as The Sims cuts them: whatever of the scene stands between the camera and the robot is drawn cut down to a
+    low stub on the floor, so the room behind it is open to the eye and its line stays, and is drawn whole again
+    when it no longer stands in the way. Found with rays from the camera to the robot (its base, and points beside
+    and above it), each followed through everything it meets on the way. Only the picture changes: the viewer's
+    model, not the board link's.
+
+    An upright box or cylinder is cut down (its height along its own z axis, which stands up). Anything else in the
+    way (a tilted piece, a mesh, a ball) cannot be cut by its size: it is drawn faint."""
+    STUB = 0.08          # m: what is left standing of a wall cut away
+    FAINT = 0.12         # how solid a thing that cannot be cut down is drawn
+
+    def __init__(self, m, base):
+        self.m, self.base, self.was, self.next = m, base, {}, 0.
+        self.robot = m.body_rootid[base]
+        self.on = os.path.exists(os.path.join(run_dir(), "noclip"))
+
+    def update(self, v, d):
+        now = time.monotonic()
+        if not self.on or now < self.next:
+            return
+        self.next = now + 0.1
+        m, c = self.m, v.cam
+        if c.type == mujoco.mjtCamera.mjCAMERA_FIXED:
+            return                               # a camera on the robot looks out of it, not at it
+        az, el = math.radians(c.azimuth), math.radians(c.elevation)
+        fwd = np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)])
+        look = d.subtree_com[c.trackbodyid] if c.type == mujoco.mjtCamera.mjCAMERA_TRACKING else np.array(c.lookat)
+        eye = np.array(look) - c.distance * fwd
+        # the things cut away are put back whole for the search, or a wall already cut would not be met again
+        for g, (size, pos, rgba, mat) in self.was.items():
+            m.geom_size[g], m.geom_pos[g] = size, pos
+        if self.was:
+            mujoco.mj_kinematics(m, d)
+        hide, geom = set(), np.zeros(1, np.int32)
+        for off in ((0, 0, .1), (0, 0, .3), (.15, 0, .1), (-.15, 0, .1), (0, .15, .1), (0, -.15, .1)):
+            target = d.xpos[self.base] + np.array(off)
+            way = target - eye
+            far = float(np.linalg.norm(way))
+            if far < 1e-6:
+                continue
+            way, at, gone = way / far, eye.copy(), 0.
+            for _ in range(12):                  # through one thing after another, up to the robot
+                dist = mujoco.mj_ray(m, d, at, way, None, 1, self.robot, geom)
+                if dist < 0 or gone + dist >= far - 0.02:
+                    break
+                g = int(geom[0])
+                if m.body_rootid[m.geom_bodyid[g]] == self.robot:
+                    break                        # the robot itself: the way to it is clear from here
+                if m.geom_type[g] != mujoco.mjtGeom.mjGEOM_PLANE:
+                    hide.add(g)
+                gone += dist + 0.01
+                at = eye + way * gone
+        for g in set(self.was) - hide:           # no longer in the way: whole again, as it was
+            size, pos, rgba, mat = self.was.pop(g)
+            m.geom_size[g], m.geom_pos[g], m.geom_rgba[g], m.geom_matid[g] = size, pos, rgba, mat
+        for g in hide:
+            if g not in self.was:
+                self.was[g] = (m.geom_size[g].copy(), m.geom_pos[g].copy(), m.geom_rgba[g].copy(), int(m.geom_matid[g]))
+            size, pos, rgba, mat = self.was[g]
+            t, up = m.geom_type[g], d.geom_xmat[g].reshape(3, 3)[2, 2]
+            k = 2 if t == mujoco.mjtGeom.mjGEOM_BOX else 1 if t == mujoco.mjtGeom.mjGEOM_CYLINDER else None
+            if k is not None and up > 0.99 and size[k] > self.STUB / 2:
+                # cut down: its foot stays where it stands, STUB of it is left (the height is along its own z)
+                new, at = size.copy(), pos.copy()
+                new[k] = self.STUB / 2
+                at[2] = pos[2] - size[k] + self.STUB / 2
+                m.geom_size[g], m.geom_pos[g] = new, at
+            elif k is None or up <= 0.99:
+                faint = (m.mat_rgba[mat] if mat >= 0 else rgba).copy()
+                faint[3] = self.FAINT
+                m.geom_rgba[g], m.geom_matid[g] = faint, -1
+        if hide or self.was:
+            mujoco.mj_kinematics(m, d)
+
+
 def twin_scenes(sim, a):
     """Live collection: watch the real Beni, or drive it with the arrow keys (one link, one keyboard). With
     --bench, first: this sim's own Beni as the robot behind UCP, with the stack's estimate drawn over it."""
@@ -1812,6 +1892,10 @@ def run(a, ui):
         if not wins:
             return
         win = max(wins, key=lambda w: w.frame().size.width * w.frame().size.height)
+        if a.render_scale < 1:          # 1x backing store: a quarter of the pixels to render on a Retina screen
+            win.contentView().setWantsBestResolutionOpenGLSurface_(False)
+            f = win.frame(); win.setFrame_display_(AppKit.NSMakeRect(f.origin.x, f.origin.y, f.size.width, f.size.height + 1), True)
+            win.setFrame_display_(f, True)   # nudge a resize so GLFW and the viewer pick up the new framebuffer size
         if st["window"]:                 # it was opened there already (open_window_at); this only catches a miss
             x, y, w, h = st["window"]
             fr = AppKit.NSMakeRect(x, y, w, h)
@@ -2045,6 +2129,7 @@ def run(a, ui):
         AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(keep_window)
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
+    cut = CutAway(m, base)
     follow = FollowCamera(v, m, base, d, distance=1.2 if ui else 1.1, elevation=-20. if ui else -18.,
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
@@ -2094,6 +2179,7 @@ def run(a, ui):
                     c.elevation, c.distance, follow.offset = p["elevation"], p["distance"], p["offset"]
                     c.azimuth = follow.set_az = follow.h + follow.offset
         follow.update(d)
+        cut.update(v, d)
         if st["cam_keep"] and now - cam["saved"] >= 1.:
             cur = view()
             if cur != p:
@@ -2293,7 +2379,10 @@ def main():
     ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=25)
+    ap.add_argument("--render-scale", type=float, default=0.5, help="main view render scale; below 1 renders at 1x instead of Retina 2x (default 0.5)")
     a = ap.parse_args()
+    global RENDER_SCALE
+    RENDER_SCALE = a.render_scale
     not_niced(a.start)
     run(a, ui=not a.dev)
 

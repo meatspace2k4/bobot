@@ -415,7 +415,20 @@ class BoardSource(FirmwareSource):
             sim.reset(sitting=True)                  # the robot powers on folded, its body on the floor
             mujoco.mj_forward(sim.m, sim.d)
             self.link = board_robot.BoardLink(model, {"qpos": sim.d.qpos.tolist(), "qvel": sim.d.qvel.tolist()})
+            # The board comes first on this Mac: the emulator's vCPUs and the board link (its own process, started
+            # just above at this process's priority) must never wait for the viewer's drawing. From here the viewer
+            # itself runs at a lower priority (nice 10), so a busy or stuttering window costs the picture, not the
+            # robot's motor replies.
+            try:
+                if os.getpriority(os.PRIO_PROCESS, 0) < 10:
+                    os.setpriority(os.PRIO_PROCESS, 0, 10)
+            except OSError:
+                pass
             self.down = None
+
+    def camera(self, picture):
+        """Nothing: the board's camera pictures are rendered and sent by the board link's own process
+        (board_robot.HeadCamera), not from the viewer's window."""
 
     def reset_scene(self, sim):
         """F5: the body is put back folded at the origin; the board keeps running (its firmware is not the scene)."""
