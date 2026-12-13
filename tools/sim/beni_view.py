@@ -11,7 +11,12 @@ for a motion (the line at the top lists them).
 Keys: F5 reset the scene, F6/F7 scene, F8/F9 collection, F10 camera: body follow / head follow / through the head camera,
 in the live collection F6/F7 switch watch / drive (drive: arrow keys drive the real Beni through the sim); everything else is MuJoCo's viewer (Tab panels, Space pause, ...).
 
-usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]
+usage: mjpython beni_view.py --open-beni PATH --traces DIR [--dev]      (macOS)
+       python beni_view.py --open-beni PATH --traces DIR [--dev]        (Windows)
+
+What belongs to the window system (held keys, clipboard, the window's place, the menu, the keys' path to the viewer)
+is in beni_view_mac.py and beni_view_win.py, the same names in each; on Windows the chord's Cmd is Ctrl and the
+poke's Option is Alt.
 """
 import argparse, base64, bisect, collections, csv, glob, itertools, json, math, os, re, socket, struct, sys, threading, time, unicodedata
 
@@ -28,6 +33,12 @@ from beni_firmware import FirmwareSource, BoardSource
 import devconsole
 import hud
 import netdecode
+if sys.platform == "darwin":
+    import beni_view_mac as system
+elif sys.platform == "win32":
+    import beni_view_win as system
+else:
+    raise ImportError(f"beni_view: the viewer's window is made for macOS and Windows, not {sys.platform}")
 
 STEP = DT * DECIMATION
 NEUTRAL = [1000, 1000, 1000, 2015, 32, 546]
@@ -121,15 +132,14 @@ class BoxTour:
 
 class KeyboardSource:
     """Arrow keys -> left stick: Up/Down throttle (ch0), Left/Right turn (ch1). Keys are read as held
-    keys (macOS key state) and only while this window is in front. Values ramp: a tap nudges, a hold
-    reaches full stick. Stand-in for the controller; analog input comes later."""
+    keys (the system's key state, system.Keys) and only while this window is in front. Values ramp: a tap nudges,
+    a hold reaches full stick. Stand-in for the controller; analog input comes later."""
     name = "keyboard"
     RISE, FALL = 2.5, 6.0  # stick units per second
-    UP, DOWN, LEFT, RIGHT, SPACE = 126, 125, 123, 124, 49  # macOS virtual key codes
+    UP, DOWN, LEFT, RIGHT, SPACE = system.Keys.UP, system.Keys.DOWN, system.Keys.LEFT, system.Keys.RIGHT, system.Keys.SPACE
 
     def __init__(self):
-        import Quartz, AppKit
-        self._Q, self._ws, self._pid = Quartz, AppKit.NSWorkspace.sharedWorkspace(), os.getpid()
+        self._keys = system.Keys()
         self.front, self._front_t = False, 0.
 
     def start(self, sim):
@@ -138,15 +148,11 @@ class KeyboardSource:
         self.space_was, self.pulse_until = False, -1.
 
     def _window_in_front(self):
-        """True when the front ordinary window on the screen is this process's (the window server's own order)."""
-        Q = self._Q
-        for w in Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements, 0) or []:
-            if w.get("kCGWindowLayer") == 0:
-                return w.get("kCGWindowOwnerPID") == self._pid
-        return False
+        """True when the front ordinary window on the screen is this process's (the window system's own order)."""
+        return self._keys.window_in_front()
 
     def _held(self, code):
-        return bool(self._Q.CGEventSourceKeyState(self._Q.kCGEventSourceStateCombinedSessionState, code))
+        return self._keys.held(code)
 
     def _ramp(self, v, target):
         rate = self.RISE if target and (v == 0 or (v > 0) == (target > 0)) else self.FALL
@@ -1303,8 +1309,7 @@ class Overlay:
         self.last_action, self.last_action_t = None, -1e9
         self.seen = self.cam = None
         self.glass = hud.Glass()
-        import AppKit
-        self.dots = 1.0 if RENDER_SCALE < 1 else AppKit.NSScreen.mainScreen().backingScaleFactor()
+        self.dots = system.dots(RENDER_SCALE)
 
     def reset(self):
         self.speed.clear(); self.yaw.clear()
@@ -1477,10 +1482,7 @@ class Overlay:
         text = loglines.reference(net.FILE, nums)
         if not text:
             return
-        import AppKit
-        pb = AppKit.NSPasteboard.generalPasteboard()
-        pb.clearContents()
-        pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
+        system.copy_text(text)
         self.copied, self.next_ui = time.monotonic(), 0.
         print(f"copied: {text}", flush=True)
 
@@ -1494,7 +1496,7 @@ class Overlay:
             self.next_ui = self.rows_next = 0.
 
 
-PREFS = os.path.expanduser("~/Library/Application Support/beni_view/prefs.json")   # the Beni menu's toggles
+PREFS = system.PREFS            # the Beni menu's toggles and the window's place, kept across launches
 X5EMU = os.environ.get("BENI_X5EMU", os.path.expanduser("~/Developer/beni-re/x5emu"))
 _app_stand = [None]
 
@@ -1533,77 +1535,15 @@ def load_prefs():
 
 
 def window_frame(f):
-    """A saved window frame [x, y, width, height] (screen points, AppKit's bottom-left origin) if it is one that can
-    be put back, else None: four finite numbers and a window big enough to get hold of."""
+    """A saved window frame [x, y, width, height] (as the system counts it: on macOS screen points from AppKit's
+    bottom-left origin, on Windows screen pixels from the top left) if it is one that can be put back, else None:
+    four finite numbers and a window big enough to get hold of."""
     import math
     if not isinstance(f, (list, tuple)) or len(f) != 4:
         return None
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in f):
         return None
     return [float(x) for x in f] if f[2] >= 200 and f[3] >= 150 else None
-
-
-PLACE = {"frame": None, "hooked": False, "behind": None, "until": 0., "placed": False}
-LAUNCH_S = 6.       # seconds from launch in which the viewer's window is kept from coming to the front by itself
-
-
-def front_window_of(pid):
-    """The number of an application's frontmost ordinary window on the screen, or None."""
-    import Quartz
-    for w in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements, 0) or []:
-        if w.get("kCGWindowOwnerPID") == pid and w.get("kCGWindowLayer") == 0:
-            return w.get("kCGWindowNumber")
-    return None
-
-
-def open_window_at(frame, behind=None):
-    """How the viewer's window first comes onto the screen. MuJoCo's viewer makes its window (a GLFWWindow) at a
-    size of its own, shows it in front and makes its application the active one.
-      frame (x, y, w, h in screen points, or None): the window is given this frame as it is first ordered onto the
-        screen, so it is never seen at the other size and then moved.
-      behind (the application that has the keyboard at launch, or None): the window is put behind that
-        application's front window instead of in front of everything, and for the first LAUNCH_S seconds the viewer
-        does not make itself the active application. The user's click on the window brings it forward as usual."""
-    import AppKit, objc
-    PLACE.update(frame=frame, behind=behind, until=time.monotonic() + LAUNCH_S if behind is not None else 0., placed=False)
-    if PLACE["hooked"]:
-        return
-    PLACE["hooked"] = True
-    shows = {name: AppKit.NSWindow.instanceMethodForSelector_(name) for name in ("orderFront:", "makeKeyAndOrderFront:")}
-    activate = AppKit.NSApplication.instanceMethodForSelector_("activateIgnoringOtherApps:")
-
-    def launching():
-        return time.monotonic() < PLACE["until"]
-
-    def show(win, name, sender):
-        if str(win.className()) != "GLFWWindow":
-            return shows[name](win, sender)                  # a panel of ours: as AppKit does it
-        if not PLACE["placed"]:
-            PLACE["placed"] = True
-            fr = PLACE["frame"]
-            if fr is not None:
-                rect = AppKit.NSMakeRect(*fr)
-                if any(AppKit.NSIntersectsRect(rect, sc.frame()) for sc in AppKit.NSScreen.screens()):   # that display is still there
-                    win.setFrame_display_(rect, False)
-            if launching():
-                other = front_window_of(PLACE["behind"].processIdentifier())
-                if other is not None:
-                    return win.orderWindow_relativeTo_(AppKit.NSWindowBelow, other)      # shown, behind the user's window
-        elif launching():
-            return                                           # the viewer asking again for the front, as it starts
-        shows[name](win, sender)
-
-    class NSWindow(objc.Category(AppKit.NSWindow)):
-        def orderFront_(self, sender):
-            show(self, "orderFront:", sender)
-
-        def makeKeyAndOrderFront_(self, sender):
-            show(self, "makeKeyAndOrderFront:", sender)
-
-    class NSApplication(objc.Category(AppKit.NSApplication)):
-        def activateIgnoringOtherApps_(self, flag):
-            if not launching():
-                activate(self, flag)
 
 
 def save_prefs(p):
@@ -1615,7 +1555,7 @@ def save_prefs(p):
 
 
 class Poke:
-    """A hand on the robot: Option + press on a part of it takes hold of that part at that point, dragging pulls
+    """A hand on the robot: Option + press (Windows: Alt + press) on a part of it takes hold of that part at that point, dragging pulls
     the point after the pointer, letting go lets go. The pull is a force on the body in the running physics (a
     spring from the point held to where the pointer has taken it: MuJoCo's own perturbation, mjv_movePerturb and
     mjv_applyPerturbForce), so the robot is pushed, not placed, and its controller reacts to it as to a real push.
@@ -1853,8 +1793,8 @@ def twin_scenes(sim, a):
 def run(a, ui):
     """ui=True: the normal view (Overlay, panels folded; Tab / Shift+Tab bring them back).
     ui=False: the debugger view, MuJoCo's stock viewer with its panels.
-    Run under mjpython on macOS. F6 / F7 previous / next scene, F8 / F9 previous / next collection."""
-    from mujoco import viewer as mjviewer
+    Run under mjpython on macOS, by plain python on Windows. F6 / F7 previous / next scene, F8 / F9 previous / next
+    collection."""
     use_scene(a)
     sim = Sim(a)
     m, d = sim.m, sim.d
@@ -1869,7 +1809,9 @@ def run(a, ui):
     cols = ego + fw + [("manual", [KeyboardSource()])] + capture_collections(a.traces) + [("scripted", [BoxTour(boxes)]),
                                                                                 ("live", twin_scenes(sim, a)),
                                                                                 ("posture", [PostureSource(True), PostureSource(False)])]
-    st = dict(col=next((i for i, c in enumerate(cols) if c[0] == a.start), 0), cur=0, pending=True, toggle_head=False, toggle_arm=False,
+    if a.start not in [c[0] for c in cols]:      # never another collection in its place: the wrong scene would run
+        sys.exit(f"beni_view: --start {a.start}: no such collection here (there are: {', '.join(c[0] for c in cols)})")
+    st = dict(col=next(i for i, c in enumerate(cols) if c[0] == a.start), cur=0, pending=True, toggle_head=False, toggle_arm=False,
               ego_key=None, knock=False)
     # The Beni menu's toggles, kept across launches: mute (the board's speaker), cam_keep (Persist Camera: the view
     # the user set, cam_pose, is kept as it changes and put back at the next launch; the camera itself works as
@@ -1883,89 +1825,16 @@ def run(a, ui):
     def keep():
         save_prefs({k: st[k] for k in ("mute", "cam_keep", "cam_pose", "window", "bus_tab")})
 
-    def keep_window():
-        """Main thread, once the viewer's window exists: put it where it was when the sim last ran, and from then on
-        keep its position and size whenever the user moves or resizes it."""
-        import AppKit
-        app = AppKit.NSApplication.sharedApplication()
-        wins = [w for w in app.windows() if w.isVisible() and w.canBecomeMainWindow()]
-        if not wins:
-            return
-        win = max(wins, key=lambda w: w.frame().size.width * w.frame().size.height)
-        if a.render_scale < 1:          # 1x backing store: a quarter of the pixels to render on a Retina screen
-            win.contentView().setWantsBestResolutionOpenGLSurface_(False)
-            f = win.frame(); win.setFrame_display_(AppKit.NSMakeRect(f.origin.x, f.origin.y, f.size.width, f.size.height + 1), True)
-            win.setFrame_display_(f, True)   # nudge a resize so GLFW and the viewer pick up the new framebuffer size
-        if st["window"]:                 # it was opened there already (open_window_at); this only catches a miss
-            x, y, w, h = st["window"]
-            fr = AppKit.NSMakeRect(x, y, w, h)
-            if not AppKit.NSEqualRects(fr, win.frame()) and any(AppKit.NSIntersectsRect(fr, sc.frame()) for sc in AppKit.NSScreen.screens()):
-                win.setFrame_display_(fr, True)
-
-        def moved(note):
-            f = win.frame()
-            cur = [f.origin.x, f.origin.y, f.size.width, f.size.height]
-            if window_frame(cur) and cur != st["window"]:
-                st["window"] = cur
-                keep()
-        nc = AppKit.NSNotificationCenter.defaultCenter()
-        q = AppKit.NSOperationQueue.mainQueue()
-        st["window_obs"] = [nc.addObserverForName_object_queue_usingBlock_(n, win, q, moved) for n in
-                            (AppKit.NSWindowDidMoveNotification, AppKit.NSWindowDidEndLiveResizeNotification,
-                             AppKit.NSWindowDidResizeNotification)]
-        moved(None)                     # and where it is now, so a window never touched is kept too
-
-    def show_toggles():                  # main thread: the menu's check marks follow the toggles
-        for k, it in st["items"].items():
-            it.setState_(1 if st[k] else 0)
-
     def toggle(k):
-        """One of the menu's toggles flipped, from the menu (main thread) or from F11 (the viewer's thread)."""
-        import AppKit, board_robot
+        """One of the menu's toggles flipped, from the menu (the window's thread) or from the console."""
+        import board_robot
         st[k] = not st[k]
         if k == "mute":
             board_robot.set_mute(st[k])
         keep()
         print(f"{k}: {'on' if st[k] else 'off'}", flush=True)
-        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(show_toggles)
+        host.toggled()
 
-    def add_menu():
-        """A "Beni" menu in the application's menu bar: Mute, Persist Camera, and Stand (the app's request over Wi-Fi)."""
-        import AppKit
-        global _MenuTarget
-        try:
-            _MenuTarget
-        except NameError:
-            class _MenuTarget(AppKit.NSObject):
-                def toggle_(self, sender):
-                    self.flip(str(sender.representedObject()))
-
-                def stand_(self, sender):
-                    print(app_stand(), flush=True)
-        tgt = _MenuTarget.alloc().init()
-        tgt.flip = toggle
-        st["menu_target"] = tgt          # a menu item does not keep its target alive
-        app = AppKit.NSApplication.sharedApplication()
-        bar = app.mainMenu()
-        if bar is None:
-            bar = AppKit.NSMenu.alloc().init()
-            app.setMainMenu_(bar)
-        top = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Beni", None, "")
-        menu = AppKit.NSMenu.alloc().initWithTitle_("Beni")
-        menu.setAutoenablesItems_(False)
-        for k, title in (("mute", "Mute"), ("cam_keep", "Persist Camera")):
-            it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, "toggle:", "")
-            it.setTarget_(tgt)
-            it.setRepresentedObject_(k)
-            menu.addItem_(it)
-            st["items"][k] = it
-        menu.addItem_(AppKit.NSMenuItem.separatorItem())
-        it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Stand (app, over Wi-Fi)", "stand:", "")
-        it.setTarget_(tgt)
-        menu.addItem_(it)
-        top.setSubmenu_(menu)
-        bar.addItem_(top)
-        show_toggles()
     overlay = Overlay(sim) if ui else None
     if ui:      # the bus panel's other tabs, both read-only: monitor (the camera-board model's monitor socket), wifi (its log)
         overlay.nets = {1: A350Log(), 2: WifiLog(), 3: ConsoleLog(), 4: EmulatorLog(), 5: BlackboxLog(), 6: FaultLog()}
@@ -1991,8 +1860,9 @@ def run(a, ui):
             st["cur"] = 1 - st["cur"]
         st["pending"] = True
 
-    # Letter shortcuts are chords, as in VS Code: Cmd+K, then the letter. The keys are taken from the application's
-    # event queue before the viewer's window gets them, so the viewer acts only on a letter that completes a chord:
+    # Letter shortcuts are chords, as in VS Code: Cmd+K (Windows: Ctrl+K), then the letter. The keys are taken by the
+    # system's Host before the viewer's window gets them (macOS: from the application's event queue; Windows: from
+    # the window's messages), so the viewer acts only on a letter that completes a chord:
     #   Cmd+K          waits for a letter (the viewer never sees it)
     #   then Esc       stops waiting (the viewer never sees it)
     #   then a letter  X sits / stands, K knocks Beni over; any other letter goes to the viewer as that letter alone
@@ -2002,93 +1872,70 @@ def run(a, ui):
     # application becoming active again after the keyboard was handed back to the application that had it.
     chord = dict(armed=False, passed=set(), quiet=True)
 
-    def chord_key(ev):
-        import AppKit
+    def chord_key(kind, code=None, c="", repeat=False, grave=False, esc=False, ctrl=False, primary=False, other=False, typing=False):
+        """An event on its way to the viewer's window, on the window's thread. True: it goes on; False: it is taken.
+          kind     "down" / "up": a key; "click": the left mouse button pressed
+          code     the key, as the system numbers it; c: the character it types with no modifier held, lower case
+          repeat   a key held down, repeating
+          grave    the key under Esc; esc: Esc
+          ctrl     Control is held; primary: the chord's modifier is (macOS: Cmd, Windows: Ctrl); other: one of the
+                   system's other modifiers is (macOS: Control or Option, Windows: Alt)
+          typing   the event is the developer console's own (macOS; on Windows the console's keys never come here)"""
         # Ctrl+~ (the key under Esc, with Control): the developer console, shown or put away.
-        if ev.type() == AppKit.NSEventTypeKeyDown and ev.keyCode() == 50 and ev.modifierFlags() & AppKit.NSEventModifierFlagControl:
-            if not ev.isARepeat():
+        if kind == "down" and grave and ctrl:
+            if not repeat:
                 console.toggle()
-            return None
-        if console.win is not None and ev.window() == console.win:
-            return ev                    # typed in the console: every key is the console's
-        if ev.type() == AppKit.NSEventTypeLeftMouseDown:
+            return False
+        if typing:
+            return True                  # typed in the console: every key is the console's
+        if kind == "click":
             chord["quiet"] = False
-            return ev
+            return True
         if chord["quiet"]:
-            return None
-        held = ev.modifierFlags() & (AppKit.NSEventModifierFlagCommand | AppKit.NSEventModifierFlagControl | AppKit.NSEventModifierFlagOption)
-        c = (ev.charactersIgnoringModifiers() or "").lower()
+            return False
         letter = len(c) == 1 and "a" <= c <= "z"
-        if ev.type() == AppKit.NSEventTypeKeyUp:     # the viewer gets the release of a press it got, and no other letter's
+        if kind == "up":                 # the viewer gets the release of a press it got, and no other letter's
             if not letter:
-                return ev
-            passed = ev.keyCode() in chord["passed"]
-            chord["passed"].discard(ev.keyCode())
-            return ev if passed else None
-        if letter and ev.isARepeat():
-            return None
-        if letter and c == "k" and held == AppKit.NSEventModifierFlagCommand:
+                return True
+            passed = code in chord["passed"]
+            chord["passed"].discard(code)
+            return passed
+        if letter and repeat:
+            return False
+        if letter and c == "k" and primary and not other:
             chord["armed"] = True
-            return None
-        if chord["armed"] and ev.keyCode() == 53:    # Esc
+            return False
+        if chord["armed"] and esc:
             chord["armed"] = False
-            return None
+            return False
         if not letter:
-            return ev
+            return True
         armed, chord["armed"] = chord["armed"], False
         # The letter counts with Cmd still down from the Cmd+K (Cmd+K+E in one go) as well as with it let go:
         # dropping it while Cmd was down made the chord work or not by how fast Cmd came up.
-        if not armed or held & ~AppKit.NSEventModifierFlagCommand:
-            return None
+        if not armed or other:
+            return False
         if c == "x":
             posture()
-            return None
+            return False
         if c == "k":                                     # Cmd+K K: knock Beni over
             st["knock"] = True
-            return None
+            return False
         if isinstance(cols[st["col"]][1][st["cur"]], FirmwareSource):
             if c == "e":
                 st["fw_ego"] = True      # the app's Ego switch, sent to the firmware in the sim loop
-            return None
+            return False
         in_ego = isinstance(cols[st["col"]][1][st["cur"]], EgoSource)
         if c == "e" and not in_ego and "ego" in [x[0] for x in cols]:
             # Cmd+K E from any other collection: Ego mode on (the ego collection, Ego switched on)
             st["col"], st["cur"], st["pending"] = [x[0] for x in cols].index("ego"), 0, True
             st["ego_key"] = "+"
-            return None
+            return False
         if in_ego and (c in EgoSource.KEYS or c == "e"):
             st["ego_key"] = c        # taken in the sim loop: E switches Ego off and on, the others ask for a motion
-            return None
-        chord["passed"].add(ev.keyCode())            # the viewer gets this one press
-        return ev
-
-    def take_keys():
-        import AppKit
-        st["monitor"] = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
-            AppKit.NSEventMaskKeyDown | AppKit.NSEventMaskKeyUp | AppKit.NSEventMaskLeftMouseDown, chord_key)
-
-    def hand_back():
-        """Give the keyboard back to the application that had it when the viewer was launched."""
-        import AppKit
-        prev = st.get("front")
-        me = AppKit.NSRunningApplication.currentApplication()
-        if prev is None or prev.processIdentifier() == me.processIdentifier():
-            chord["quiet"] = False
-            return
-        if not AppKit.NSApplication.sharedApplication().isActive():
-            chord["quiet"] = False      # the viewer came up behind (open_window_at): the keyboard never left `prev`
-            return
-
-        def left(_note):                # the keyboard is back where it was: from here a key means the user came here
-            chord["quiet"] = False
-        st["left"] = AppKit.NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
-            AppKit.NSApplicationDidResignActiveNotification, None, AppKit.NSOperationQueue.mainQueue(), left)
-        app = AppKit.NSApplication.sharedApplication()
-        if hasattr(app, "yieldActivationToApplication_") and hasattr(prev, "activateFromApplication_options_"):
-            app.yieldActivationToApplication_(prev)
-            prev.activateFromApplication_options_(me, 0)
-        else:
-            prev.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+            return False
+        chord["passed"].add(code)                        # the viewer gets this one press
+        return True
 
     def key(k):
         n = len(cols[st["col"]][1])
@@ -2112,21 +1959,13 @@ def run(a, ui):
             return
         st["pending"] = True
 
-    import AppKit
-    import objc
-    st["front"] = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()   # who has the keyboard now
-    with objc.autorelease_pool():       # queued before the window exists: no key reaches the viewer untaken
-        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(take_keys)
-    # the window comes up where it was left, and behind the application the user is in, not in front of it first
-    mine = AppKit.NSRunningApplication.currentApplication().processIdentifier()
-    open_window_at(st["window"], st["front"] if st["front"] is not None and st["front"].processIdentifier() != mine else None)
-    v = mjviewer.launch_passive(m, d, key_callback=key, show_left_ui=not ui, show_right_ui=not ui)
-    # Event monitors belong to the main thread. The pool lets go of this thread's hold on the queued block now:
-    # left in the thread's own pool it is released as the thread exits, after Python has shut down (a crash on quit).
-    with objc.autorelease_pool():
-        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(hand_back)
-        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(add_menu)   # after the window: its menu bar exists
-        AppKit.NSOperationQueue.mainQueue().addOperationWithBlock_(keep_window)
+    # The window among the desktop's, as the system has it (beni_view_mac.Host / beni_view_win.Host): it opens where
+    # it was left and behind the application the user is in; its place is kept as the user moves it; the "Beni" menu
+    # (Mute, Persist Camera, Stand: the app's request over Wi-Fi); the keys go through chord_key before the viewer.
+    host = system.Host(st, a, console, chord, keep=keep, toggle=toggle, stand=lambda: print(app_stand(), flush=True),
+                       on_key=chord_key, window_frame=window_frame,
+                       toggles=(("mute", "Mute"), ("cam_keep", "Persist Camera")), stand_title="Stand (app, over Wi-Fi)")
+    v = host.launch(m, d, key, ui)
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
     cut = CutAway(m, base)
@@ -2191,9 +2030,8 @@ def run(a, ui):
     last_ch4, last_ch5, src, ch, vx, wz = 32, None, None, list(NEUTRAL), 0., 0.
     acc, last, label_next = 0., time.monotonic(), 0.
     while v.is_running():
-        # Cocoa objects made on this thread (the panels' strings, colours, paths, images) are autoreleased; this
-        # thread has no run loop to drain them, so each loop drains its own (without it they piled up, ~200 MB/s).
-        with objc.autorelease_pool():
+        # (macOS drains this thread's autoreleased Cocoa objects around each loop: Host.frame)
+        with host.frame():
             now = time.monotonic()
             if st["toggle_head"]:
                 st["toggle_head"] = False
@@ -2346,14 +2184,17 @@ def not_niced(start):
     zsh ran them at 42: replies landed late whenever another app was busy, md_control lost a quarter of them and
     dropped every motor (MotorOffline) about two minutes after standing. 2026-12-10, twice. A process cannot
     raise itself back, so it says so and stops. Launch with tools/sim/launch.sh board from /bin/sh, e.g.
-      /bin/sh -c 'nohup tools/sim/launch.sh board >> sim.log 2>&1 &'"""
-    nice = os.getpriority(os.PRIO_PROCESS, 0)
-    if start == "board" and nice > 0:
-        sys.exit(f"beni_view: started at nice {nice}; the board link would answer the firmware late and the motors "
-                 "drop offline. Launch it un-niced: /bin/sh -c 'nohup tools/sim/launch.sh board >> sim.log 2>&1 &'")
+      /bin/sh -c 'nohup tools/sim/launch.sh board >> sim.log 2>&1 &'
+    On Windows the like of a nice value is a priority class below normal (`start /low`, `start /belownormal`, a
+    scheduled task at its default priority): refused the same way."""
+    low = system.lowered()           # macOS: "nice 5"; Windows: "priority class below normal"
+    if start == "board" and low:
+        sys.exit(f"beni_view: started at {low}; the board link would answer the firmware late and the motors "
+                 f"drop offline. {system.UNNICED}")
 
 
-def main():
+def options(argv=None):
+    """The viewer's command line (argv: a list in its place), parsed."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--open-beni", required=True)
     ap.add_argument("--policy")
@@ -2380,9 +2221,14 @@ def main():
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=25)
     ap.add_argument("--render-scale", type=float, default=0.5, help="main view render scale; below 1 renders at 1x instead of Retina 2x (default 0.5)")
-    a = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main():
+    a = options()
     global RENDER_SCALE
     RENDER_SCALE = a.render_scale
+    system.scaling(a.render_scale)      # before anything makes a window or a graphics context
     not_niced(a.start)
     run(a, ui=not a.dev)
 
