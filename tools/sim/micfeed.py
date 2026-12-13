@@ -26,11 +26,12 @@ import boardsock
 
 RATE, BLOCK = 48000, 480          # 10 ms a block: what the robot hears is this much behind the microphone, and SoX's own buffer
 CHANNELS = (0, 2, 4)              # md_audio's three microphones among the 8 channels of a frame
-# How far the Mac's samples are turned down for the board. MEASURED, not read from the firmware: at the Mac's own
-# level md_audio counted clipped samples on all three microphones (CLIPPING ... 1.2-2.4 %) and its music listener
-# read raw_rms 0.57 for speech peaking at -20 dBFS, about 30 times a plain 1/2^31 reading. The board's own scale for
-# a microphone word is not established (md_audio's conversion was not found in its decompile).
-GAIN_DB = -24.
+# How far the Mac's samples are turned down for the board. 0: the emulator now shifts each 32-bit sample to the
+# 24-bit right-justified word the PDM controller delivers (the X5 driver packs S24_3LE from a word's low three bytes).
+# The -24 dB used before was measured against the unshifted words, which md_audio read 256 times too loud and wrapped
+# (its CLIPPING 1.2-2.4 % and raw_rms 0.57 for speech at -20 dBFS). The PDM PGA's dB scale (md_audio sets code 31)
+# is in the controller's hardware and is not applied here.
+GAIN_DB = 0.
 
 
 def at_board_priority():
