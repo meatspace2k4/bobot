@@ -78,6 +78,7 @@ TWIN_W, TWIN_H, TWIN_MARKS = 320, 240, 16
 # Provisional until the stick-step recording on the robot replaces them.
 ROBOT_STICKS = dict(fwd_dead=0.24, fwd_gain=0.88, turn_dead=0.11, turn_gain=2.4, tau=0.8)
 HEAD_RANGE = None   # head yaw joint range (rad); None: the model's own
+START = (0., 0.)    # x, y (m) where Sim.reset sets Beni down; a --scene file's START replaces it
 
 
 def firmware(root):
@@ -319,6 +320,8 @@ def use_scene(a):
     spec.loader.exec_module(scene)
     plain = build_xml
     globals()["build_xml"] = lambda root_dir, plan=None: scene.room(plain(root_dir), plan, seated=a.seated, clutter=a.clutter)
+    if hasattr(scene, "START"):
+        globals()["START"] = scene.START
 
 
 class RobotSticks:
@@ -460,7 +463,7 @@ class Sim:
         that is sitting when the sim starts: no sit is run."""
         m, d = self.m, self.d
         mujoco.mj_resetData(m, d)
-        d.qpos[0:3] = (0, 0, .048 if sitting else .14)
+        d.qpos[0:3] = (START[0], START[1], .048 if sitting else .14)
         d.qpos[3:7] = (1, 0, 0, 0)
         for n, v in DEFAULT_Q.items():
             d.qpos[self.jq[n]] = SIT_Q.get(n, v) if sitting else v

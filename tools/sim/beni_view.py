@@ -1722,6 +1722,21 @@ class FollowCamera:
             return
         self.offset += c.azimuth - self.set_az  # whatever the mouse did since our last frame
         c.azimuth = self.set_az = self.h + self.offset
+        self.clear(d)
+
+    def clear(self, d):
+        """The follow camera stays on the robot's side of the walls: when something of the scene stands between the
+        robot and where the camera would be, the camera comes in to just in front of it, and goes back out to the
+        distance the user set when the way is clear."""
+        c = self.v.cam
+        if getattr(self, "set_dist", None) is None or abs(c.distance - self.set_dist) > 1e-6:
+            self.want = c.distance               # the mouse (or a reset) set a distance: that is the one wanted
+        az, el = math.radians(c.azimuth), math.radians(c.elevation)
+        back = -np.array([math.cos(el) * math.cos(az), math.cos(el) * math.sin(az), math.sin(el)])
+        geom = np.zeros(1, np.int32)
+        drawn = np.array([1, 1, 1, 0, 0, 0], np.uint8)       # the geom groups the viewer draws: not what is unseen
+        hit = mujoco.mj_ray(self.m, d, np.array(d.subtree_com[self.base]), back, drawn, 1, self.m.body_rootid[self.base], geom)
+        c.distance = self.set_dist = max(0.15, hit - 0.12) if 0 <= hit < self.want + 0.12 else self.want
 
 
 class CutAway:
@@ -1992,6 +2007,7 @@ def run(a, ui):
     base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "base_link")
     # Both views: follow camera; the mouse orbit is kept as an offset on top of Beni's heading.
     cut = CutAway(m, base)
+    cut.on = cut.on and not a.no_cut_away
     follow = FollowCamera(v, m, base, d, distance=1.2 if ui else 1.1, elevation=-20. if ui else -18.,
                           head_q=sim.jq.get("head_yaw_joint"), pov_cam=sim.cam)
     if a.camera:
@@ -2235,6 +2251,7 @@ def options(argv=None):
     ap.add_argument("--scene", help="python file with room(xml, plan, seated, clutter) -> xml: the scene Beni is put in")
     ap.add_argument("--seated", action="store_true", help="--scene: the person sits on a chair")
     ap.add_argument("--clutter", action="store_true", help="--scene: things standing and lying about the floor")
+    ap.add_argument("--no-cut-away", action="store_true", help="with no-clip on, the walls between the camera and the robot are not cut away or drawn faint (CutAway)")
     ap.add_argument("--room", help="map file from soundboard/mapper/mapper.py --map: the room is built from it")
     ap.add_argument("--robot-sticks", action="store_true", help="--bench: throttle and yaw sticks act as on the real Beni (beni_sim.ROBOT_STICKS)")
     ap.add_argument("--truth-port", type=int, help="--bench: serve the sim's true state as JSON on this port (for tests)")
