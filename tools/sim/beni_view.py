@@ -1314,6 +1314,9 @@ class Overlay:
         # The graph panel shows the body's motion or what the board's microphones deliver (the small buttons in its
         # top line choose). The microphone reader starts the first time that graph is chosen.
         self.graph, self.mics = 0, None
+        # The two top panels (the state card, the bus panel) each have a shade button at their top right: shaded, a
+        # panel is its title row alone.
+        self.shaded = {"card": False, "bus": False}
 
     def reset(self):
         self.speed.clear(); self.yaw.clear()
@@ -1358,7 +1361,7 @@ class Overlay:
             self.seen, self.cam = seen, hud.Picture(seen, self.INSET_W / 2, self.INSET_H / 2)
         act = self.last_action if self.last_action and now - self.last_action_t < 2 else ""
         k = self.dots
-        key = (src.name, col, cur)
+        key = (src.name, col, cur, self.shaded["card"])
         if now < getattr(self, "panels_next", 0.) and getattr(self, "panels_for", None) == key:
             card, note, tabs, chart = self.panels       # made ten times a second: 6.4 ms of every frame (measured)
         else:
@@ -1369,7 +1372,7 @@ class Overlay:
                 [("speed", "", f"{spd:+.2f} m/s"), ("yaw rate", "", f"{d.qvel[5]:+.2f} rad/s"),
                  ("heading", "", f"{math.degrees(hdg):+.0f}°"), ("height", "", f"{d.qpos[2]:.3f} m"),
                  ("head yaw", "", "waiting for centre" if sim.head.q is None
-                  else f"{math.degrees(d.qpos[sim.jq['head_yaw_joint']]):+.0f}°")]], k)
+                  else f"{math.degrees(d.qpos[sim.jq['head_yaw_joint']]):+.0f}°")]], k, self.shaded["card"])
             note = hud.note(src.status(), k)
             tabs = hud.tabs([("F8 F9", "collection", [n for n, _ in cols], col),
                              ("F6 F7", "scene", [x.name for x in cols[col][1]], cur)], k)
@@ -1394,6 +1397,7 @@ class Overlay:
             "camera": (self.cam, lambda W, H, w, h: (W - w - edge, low)),
         }
         regions += [("chart", r, "click", lambda i=i: self.pick_graph(i)) for i, r in enumerate(chart.mode_rects)]
+        regions.append(("card", card.shade_rect, "click", lambda: self.shade("card")))
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups = src.bus()
             link = getattr(src, "link", None)
@@ -1416,22 +1420,24 @@ class Overlay:
                 self.rows_made = net.view(hud.BUS_ROWS if tab == 0 else hud.NET_ROWS)
             if tab == 0:                     # the firmware bus: its values, then its log
                 rows, status = self.rows_made if net is not None else ([], "")
-                panel = hud.bus(names, 0, progs, groups, rows, status, k)
+                panel = hud.bus(names, 0, progs, groups, rows, status, k, self.shaded["bus"])
                 if 0 in self.nets:
                     regions.append(("bus", panel.body, "scroll", self.scroll))
             else:
                 rows, status = self.rows_made
                 if self.bus_tab == 5:        # blackbox: a time, the topic, the message
                     heads = ("COUNT" if net.listing else "TIME", "", "", "TOPIC \u25be", "SCHEMA" if net.listing else "MESSAGE")
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD))
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, (66, 66, 66, net.TOPIC_X - hud.PANEL_PAD),
+                                       shaded=self.shaded["bus"])
                 elif self.bus_tab >= 3:      # console, emulator, faults: a time, who or what kind, the line
                     heads = ("TIME", "", "", {3: "FROM", 6: "SEV"}.get(self.bus_tab, "KIND"), "FAULT" if self.bus_tab == 6 else "LINE")
                     a, b = self.sel.get(self.bus_tab, (0, -1))
                     marked = tuple(i for i, n in enumerate(getattr(net, "in_view", ())) if a <= n <= b)
                     panel = hud.netlog(names, self.bus_tab, status, rows, k, heads, hud.TEXT_AT, marked,
-                                       "copied" if now - self.copied < 1.5 else "copy selected" if marked or b >= a else "copy view")
+                                       "copied" if now - self.copied < 1.5 else "copy selected" if marked or b >= a else "copy view",
+                                       shaded=self.shaded["bus"])
                 else:
-                    panel = hud.netlog(names, self.bus_tab, status, rows, k)
+                    panel = hud.netlog(names, self.bus_tab, status, rows, k, shaded=self.shaded["bus"])
                 if hasattr(net, "click"):    # a tab whose rows and headings take clicks (\u25be marks the heading that does)
                     regions.append(("bus", panel.body, "point", lambda x, y, net=net: self.clicked(net, x, y)))
                     regions.append(("bus", panel.head, "point", lambda x, y, net=net: self.clicked(net, x, None)))
@@ -1442,9 +1448,15 @@ class Overlay:
                         regions.append(("bus", panel.copy_rect, "click", lambda net=net: self.copy(net)))
             items["bus"] = (panel, lambda W, H, w, h: (W - w - edge, H - h - edge - note.h - edge))
             regions += [("bus", r, "click", lambda i=i: self.pick(i)) for i, r in enumerate(panel.tab_rects)]
+            regions.append(("bus", panel.shade_rect, "click", lambda: self.shade("bus")))
         Cost.took("hud:bus panel")
         self.glass.show(items, regions)
         Cost.took("hud:glass")
+
+    def shade(self, name):
+        """Main thread: a top panel's shade button was clicked. The panel rolls up to its title row, or back down."""
+        self.shaded[name] = not self.shaded[name]
+        self.next_ui = self.panels_next = self.rows_next = 0.
 
     def pick_graph(self, i):
         """Main thread: one of the graph panel's small buttons was clicked."""

@@ -48,25 +48,41 @@ def kept(draw):
     """A panel is drawn again only when what it shows has changed."""
     last = {}
 
-    def same(*args):
-        key = repr(args)
+    def same(*args, **named):
+        key = repr((args, sorted(named.items())))
         if last.get("key") != key:
-            last["key"], last["image"] = key, draw(*args)
+            last["key"], last["image"] = key, draw(*args, **named)
         return last["image"]
     return same
 
 
+SHADED_H = 36     # a shaded panel: its title row alone
+SHADE_W = 20      # the shade button
+
+
+def shade_button(p, pad, shaded):
+    """The shade button at a panel's top right: a click rolls the panel up to its title row (shaded), and again rolls
+    it back down. The glyph points the way the panel will go. Leaves its rectangle (x, y, w, h from the panel's top
+    left) in p.shade_rect, for the Glass window to take the click. Returns the x where it begins."""
+    x = p.w - pad - SHADE_W
+    p.box(x, pad - 4, SHADE_W, 18, (36, 58, 96), 4)
+    p.text(x + SHADE_W / 2 - width("▾", 12) / 2, pad - 3, "▾" if shaded else "▴", 12, INK)
+    p.shade_rect = (x, pad - 4, SHADE_W, 18)
+    return x
+
+
 @kept
-def table(title, sub, groups, dots):
-    """The state card: a title line and groups of (label, tag, value) rows, values in one right-hand column."""
+def table(title, sub, groups, dots, shaded=False):
+    """The state card: a title line and groups of (label, tag, value) rows, values in one right-hand column.
+    shaded: the title line alone (see shade_button)."""
     row, pad, w = 18, 12, 224
-    h = pad + 20 + sum(10 + row * len(g) for g in groups) + pad - 4
+    h = SHADED_H if shaded else pad + 20 + sum(10 + row * len(g) for g in groups) + pad - 4
     p = Panel(w, h, dots)
     with p:
         x = pad + p.text(pad, pad - 2, title, 13, bold=True)
-        p.text(x + 8, pad, sub, 11, DIM)
+        p.text(x + 8, pad, fitted(sub, 11, shade_button(p, pad, shaded) - 8 - x - 8), 11, DIM)
         y = pad + 20
-        for g in groups:
+        for g in () if shaded else groups:
             p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
             y += 10
             for label, tag, value in g:
@@ -152,17 +168,31 @@ def content_height(n, row=14):
     return 26 + row * n
 
 
+def shaded_tabs(names, chosen, dots):
+    """The bus panel shaded: its title row of tabs and the shade button, nothing under them. A click on a tab still
+    chooses it; there are no rows to scroll, select or copy (the rectangles for those are empty)."""
+    p = Panel(PANEL_W, SHADED_H, dots)
+    with p:
+        tab_row(p, PANEL_PAD, names, chosen)
+        shade_button(p, PANEL_PAD, True)
+        p.head = p.body = (0, 0, 0, 0)
+        p.copy_rect = None
+    return p
+
+
 @kept
-def bus(names, chosen, sub, groups, rows, note, dots):
+def bus(names, chosen, sub, groups, rows, note, dots, shaded=False):
     """The firmware bus tab. Its values: groups of (heading, [(topic, rate, what it carries)]). Under them its
     content section, as every tab has one: the link's log, rows of (time, "", "", from, line), BUS_ROWS of them.
-    names/chosen: the panel's tabs (see tab_row); note: the log's status."""
+    names/chosen: the panel's tabs (see tab_row); note: the log's status. shaded: see shaded_tabs."""
+    if shaded:
+        return shaded_tabs(names, chosen, dots)
     row, pad, w = 16, PANEL_PAD, PANEL_W
     h = pad + 20 + sum(26 + row * max(1, len(rs)) for _, rs in groups) + content_height(BUS_ROWS) + pad - 4
     p = Panel(w, h, dots)
     with p:
         x = tab_row(p, pad, names, chosen)
-        p.text(x, pad, sub, 11, DIM)
+        p.text(x, pad, fitted(sub, 11, shade_button(p, pad, False) - 8 - x), 11, DIM)
         y = pad + 20
         for head, rs in groups:
             p.line([(pad, y + 4.5), (w - pad, y + 4.5)], RULE)
@@ -203,15 +233,19 @@ COPY = "\u29c9"     # the copy button's glyph: two pages, one over the other
 
 @kept
 def netlog(names, chosen, sub, rows, dots, heads=("TIME", "DIR", "LEN", "PROTO", "WHAT IT SAYS"), at=PACKET_AT,
-           marked=(), copy=None):
+           marked=(), copy=None, shaded=False):
     """A tab that is all content (monitor, wifi, console, emulator, blackbox, faults): the title row, the
     tab's status (sub) on a line of its own, cut to the panel's width, then one content section of NET_ROWS rows.
     Same width and title row as bus(). heads, at, marked: see content(). copy: the copy button's words (the glyph is
-    drawn before them) at the right of the status line, or None for no button; its rectangle is left in p.copy_rect."""
+    drawn before them) at the right of the status line, or None for no button; its rectangle is left in p.copy_rect.
+    shaded: see shaded_tabs."""
+    if shaded:
+        return shaded_tabs(names, chosen, dots)
     pad = PANEL_PAD
     p = Panel(PANEL_W, pad + 20 + STATUS_H + content_height(NET_ROWS) + pad - 4, dots)
     with p:
         tab_row(p, pad, names, chosen)
+        shade_button(p, pad, False)
         room, p.copy_rect = PANEL_W - 2 * pad, None
         if copy is not None:
             label = f"{COPY} {copy}"
