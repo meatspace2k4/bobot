@@ -1147,7 +1147,7 @@ class Joints:
                             took = min(self.ahead, r[2])
                             self.ahead -= took
                             if r[2] - took > 0:
-                                b.tick(r[2] - took)
+                                b.tick(min(r[2] - took, 0.1))    # never more than 0.1 s of physics for one record
                         self.give()
             self.c = None
             c.close()
@@ -1164,8 +1164,8 @@ class Joints:
                 if self.clock_t is None:
                     self.clock_t = now
                 elif now - self.clock_t > 0.02:
-                    self.body.tick(now - self.clock_t, control=False)
-                    self.ahead += now - self.clock_t
+                    self.body.tick(min(now - self.clock_t, 0.1), control=False)
+                    self.ahead = min(self.ahead + now - self.clock_t, 0.1)
                     self.clock_t = now
                     moved = True
             if moved:
@@ -1621,7 +1621,10 @@ def _serve(model, start, x5emu, clock, conn):
     100 ms with no answer) and the body was stepped in lumps."""
     _every_thread_first()                  # before any thread of this process is started
     L = LocalLink(model, start, x5emu, clock=clock)
-    threading.Thread(target=_wire, daemon=True).start()
+    # Wired memory is for a process the board waits on within 1.25 ms. As the body only (BENI_JOINTS=1) this one
+    # answers none of the board's lines, and its 0.7 to 0.95 GB stay the Mac's to compress or page out.
+    if os.environ.get("BENI_JOINTS") != "1":
+        threading.Thread(target=_wire, daemon=True).start()
     _attend(L, conn)
 
 
@@ -1683,7 +1686,10 @@ def host(model, start, x5emu, drawer, clock=3):
     _every_thread_first()
     key = link_key(x5emu)
     L = LocalLink(model, start, x5emu, clock=clock, pictures_here=False)
-    threading.Thread(target=_wire, daemon=True).start()
+    # Wired memory is for a process the board waits on within 1.25 ms. As the body only (BENI_JOINTS=1) this one
+    # answers none of the board's lines, and its 0.7 to 0.95 GB stay the Mac's to compress or page out.
+    if os.environ.get("BENI_JOINTS") != "1":
+        threading.Thread(target=_wire, daemon=True).start()
     PictureGate(L, key, drawer)
     log(f"board link: by itself; its viewer and picture maker are on {drawer} (ports {LINK_PORT}, {PICTURE_PORT})")
     while True:

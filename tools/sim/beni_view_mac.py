@@ -44,8 +44,9 @@ def scaling(render_scale):
 
 
 def dots(render_scale):
-    """The display's dots per point for the panels: 1 when the viewer renders at 1x (--render-scale below 1)."""
-    return 1.0 if render_scale < 1 else AppKit.NSScreen.mainScreen().backingScaleFactor()
+    """The display's dots per point for the panels. The panels are their own window, so their text is drawn at the
+    display's full resolution whatever --render-scale the 3D view uses."""
+    return AppKit.NSScreen.mainScreen().backingScaleFactor()
 
 
 def copy_text(text):

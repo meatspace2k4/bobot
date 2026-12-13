@@ -10,6 +10,7 @@ What the panels show and how they are laid out is here. The drawing and the wind
 (AppKit, Quartz) on macOS, hud_win.py (GDI+, layered windows) on Windows. Each gives Canvas (a picture to draw on:
 box, line, text), width (of a text), Picture (a camera picture) and Glass (the panels over the viewer's window).
 """
+import math
 import sys
 
 import numpy as np
@@ -255,9 +256,55 @@ def tabs(rows, dots):
     return p
 
 
+def modes(p, right, names, chosen):
+    """Small buttons in a graph panel's top line, ending at x = right: which graph the panel shows. Leaves their
+    rectangles (x, y, w, h from the panel's top left) in p.mode_rects and returns the x where they begin."""
+    p.mode_rects, x = [], right
+    for j in reversed(range(len(names))):
+        nw = width(names[j], 10)
+        x -= nw + 10
+        if j == chosen:
+            p.box(x, 4, nw + 10, 16, (36, 58, 96), 4)
+        p.text(x + 5, 6, names[j], 10, INK if j == chosen else DIM)
+        p.mode_rects.insert(0, (x, 4, nw + 10, 16))
+        x -= 4
+    return x
+
+
 @kept
-def chart(series, span, top, dots, w=300, h=104):
-    """Lines of (name, unit, values, colour) over the last `span` seconds, newest at the right, between -top and +top."""
+def wave(columns, state, span, picked, dots, w=300, h=104):
+    """The graph panel showing a waveform: columns of (lowest, highest) sample over the last `span` seconds, newest at
+    the right, full scale = 1. The vertical range is the smallest of 1, 0.3, 0.1, 0.03, 0.01 that holds the peak."""
+    p = Panel(w, h, dots)
+    pad, x0, y0, y1 = 10, 28, 30, h - 10
+    peak = max((max(-lo, hi) for lo, hi in columns), default=0.)
+    top = next((t for t in (0.01, 0.03, 0.1, 0.3) if peak <= t), 1.)
+    with p:
+        p.box(pad, 14, 8, 2, BLUE)
+        x = pad + 12 + p.text(pad + 12, 7, "mic 0", 11, INK)
+        level = f"peak {20 * math.log10(peak):.0f} dBFS" if peak > 0 else "silence"
+        p.text(x + 8, 8, state or level, 10, DIM)
+        modes(p, w - pad, *picked)
+        mid = (y0 + y1) / 2
+        for v in (top, 0, -top):
+            y = mid - v / top * (y1 - y0) / 2
+            p.line([(x0, y), (w - pad, y)], FAINT if v == 0 else RULE)
+            p.text(x0 - 6, y - 6, f"{v:+g}" if v else "0", 9, DIM, mono=True, right=True)
+        k = len(columns)
+        if k:
+            step = (w - pad - x0) / 260           # micscope.COLUMNS across the graph: a short history starts at the right
+            pts = []
+            for i, (lo, hi) in enumerate(columns):
+                xi = (w - pad) - (k - 1 - i) * step
+                pts += [(xi, mid - max(-top, lo) / top * (y1 - y0) / 2), (xi, mid - min(top, hi) / top * (y1 - y0) / 2)]
+            p.line(pts, BLUE, 1.)
+    return p
+
+
+@kept
+def chart(series, span, top, dots, picked=None, w=300, h=104):
+    """Lines of (name, unit, values, colour) over the last `span` seconds, newest at the right, between -top and +top.
+    picked: (names, chosen) for the small buttons that choose what the panel shows (modes), or None for none."""
     p = Panel(w, h, dots)
     pad, x0, y0, y1 = 10, 28, 30, h - 10
     with p:
@@ -266,7 +313,11 @@ def chart(series, span, top, dots, w=300, h=104):
             p.box(x, 14, 8, 2, rgb)
             x += 12 + p.text(x + 12, 7, name, 11, INK)
             x += 4 + p.text(x + 16, 8, unit, 10, DIM) + 26
-        p.text(w - pad, 8, f"last {span:.0f} s", 10, DIM, right=True)
+        if picked:
+            modes(p, w - pad, *picked)
+        else:
+            p.mode_rects = []
+            p.text(w - pad, 8, f"last {span:.0f} s", 10, DIM, right=True)
         mid = (y0 + y1) / 2
         for v in (top, 0, -top):
             y = mid - v / top * (y1 - y0) / 2

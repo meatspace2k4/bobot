@@ -32,6 +32,7 @@ from twin_view import TwinSource
 from beni_firmware import FirmwareSource, BoardSource
 import devconsole
 import hud
+import micscope
 import netdecode
 if sys.platform == "darwin":
     import beni_view_mac as system
@@ -1310,6 +1311,9 @@ class Overlay:
         self.seen = self.cam = None
         self.glass = hud.Glass()
         self.dots = system.dots(RENDER_SCALE)
+        # The graph panel shows the body's motion or what the board's microphones deliver (the small buttons in its
+        # top line choose). The microphone reader starts the first time that graph is chosen.
+        self.graph, self.mics = 0, None
 
     def reset(self):
         self.speed.clear(); self.yaw.clear()
@@ -1370,7 +1374,12 @@ class Overlay:
             tabs = hud.tabs([("F8 F9", "collection", [n for n, _ in cols], col),
                              ("F6 F7", "scene", [x.name for x in cols[col][1]], cur)], k)
             near = lambda xs: [round(x, 2) + 0. for x in xs]      # to less than a dot of the chart, so a still Beni draws once
-            chart = hud.chart([("speed", "m/s", near(self.speed), hud.GREEN), ("yaw rate", "rad/s", near(self.yaw), hud.AMBER)], STRIP / 30, 3., k)
+            picked = (("motion", "mic"), self.graph)
+            if self.graph == 1:
+                columns, connected = self.mics.view()
+                chart = hud.wave(columns, "" if connected else "no board microphone socket", micscope.SPAN, picked, k)
+            else:
+                chart = hud.chart([("speed", "m/s", near(self.speed), hud.GREEN), ("yaw rate", "rad/s", near(self.yaw), hud.AMBER)], STRIP / 30, 3., k, picked)
             self.panels, self.panels_next, self.panels_for = (card, note, tabs, chart), now + 0.1, key
         Cost.took("hud:card, tabs, chart")
         edge = 8
@@ -1384,6 +1393,7 @@ class Overlay:
             "chart": (chart, lambda W, H, w, h: (edge, low)),
             "camera": (self.cam, lambda W, H, w, h: (W - w - edge, low)),
         }
+        regions += [("chart", r, "click", lambda i=i: self.pick_graph(i)) for i, r in enumerate(chart.mode_rects)]
         if hasattr(src, "bus"):     # the firmware collection: its bus, top right, under the status line
             progs, groups = src.bus()
             link = getattr(src, "link", None)
@@ -1435,6 +1445,12 @@ class Overlay:
         Cost.took("hud:bus panel")
         self.glass.show(items, regions)
         Cost.took("hud:glass")
+
+    def pick_graph(self, i):
+        """Main thread: one of the graph panel's small buttons was clicked."""
+        if i == 1 and self.mics is None:
+            self.mics = micscope.Heard(os.path.join(run_dir(), "mics.sock"))
+        self.graph, self.next_ui, self.panels_next = i, 0., 0.
 
     def pick(self, i):
         """Main thread: a tab of the bus panel was clicked. Another tab: it comes up where it was left. The tab already
