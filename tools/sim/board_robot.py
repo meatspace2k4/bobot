@@ -580,6 +580,11 @@ def board_pnc(x5emu):
         t = f.read(n * sz)
     start = next(struct.unpack_from("<Q", t, i * sz + 32)[0] for i in range(n)
                  if t[i * sz + 56:i * sz + 128].decode("utf-16le").rstrip("\0") == "mondo_a")
+    if sys.platform == "win32":
+        # Windows has no debugfs: the same file is read with the ext4 package (pip install ext4), read-only
+        import ext4
+        with open(img, "rb") as f:
+            return json.loads(ext4.Volume(f, offset=start * 512).inode_at("/etc/md_control/pnc_config_p0.json").open().read())
     debugfs = next(p for p in ("/opt/homebrew/opt/e2fsprogs/sbin/debugfs", "/usr/local/opt/e2fsprogs/sbin/debugfs",
                                "debugfs") if p == "debugfs" or os.path.exists(p))
     out = subprocess.run([debugfs, "-c", "-R", "cat /etc/md_control/pnc_config_p0.json", f"{img}?offset={start * 512}"],
@@ -664,7 +669,9 @@ def speaker_command(play, db=None):
         except ValueError:
             db = SPEAKER_DB
     db = min(0., db)                              # never louder than what the board sends
-    return [play, "-q", "-t", "raw", "-r", "48000", "-e", "signed", "-b", "32", "-c", "2", "-"] + ([] if db == 0 else ["vol", f"{db:g}dB"])
+    # sox's `play` on the Mac; on Windows sox itself, with its Windows sound output named as the destination
+    out = ["-t", "waveaudio", "default"] if sys.platform == "win32" else []
+    return [play, "-q", "-t", "raw", "-r", "48000", "-e", "signed", "-b", "32", "-c", "2", "-"] + out + ([] if db == 0 else ["vol", f"{db:g}dB"])
 
 
 def set_mute(on):
@@ -867,17 +874,22 @@ class HeadCamera:
     the time the picture arrived."""
     W, H, HZ, TOPIC, PPS = 960, 720, 15, b"/data/camera/framedata", b"/time/pps/epoch"
 
-    def __init__(self, m, body, x5emu):
+    def __init__(self, m, body, x5emu, render=True):
+        """render: the pictures are rendered here, from the body (run). Otherwise they are made elsewhere (the PC's
+        graphics card, PictureGate) and handed to give()."""
         self.m, self.body, self.bus = m, body, os.path.join(x5emu, "run", "a350bus.sock")
+        self.sent, self.seq, self.c, self.told, self.lock, self.retry = 0, 0, None, 0., threading.Lock(), 0.
         try:
             self.header = bytearray.fromhex(json.load(open(os.path.join(x5emu, "lab", "a350_stub_data.json")))["frame_header"])
         except (OSError, KeyError, ValueError) as e:
+            self.header = None
             log(f"head camera: no frame header sample ({e}): no pictures are sent to the board")
             return
         self.offsets, self.offset, self.spread = collections.deque(maxlen=25), None, 0
-        self.sent = self.late = 0
+        self.sent, self.seq, self.c, self.told, self.lock, self.retry = 0, 0, None, 0., threading.Lock(), 0.
         threading.Thread(target=self.clock, daemon=True).start()
-        threading.Thread(target=self.run, daemon=True).start()
+        if render:
+            threading.Thread(target=self.run, daemon=True).start()
 
     def _recvn(self, c, n):
         b = bytearray()
@@ -927,7 +939,6 @@ class HeadCamera:
             time.sleep(0.5)
 
     def run(self):
-        import cv2
         m, W, H = self.m, self.W, self.H
         m.vis.global_.offwidth, m.vis.global_.offheight = max(m.vis.global_.offwidth, W), max(m.vis.global_.offheight, H)
         try:
@@ -936,8 +947,7 @@ class HeadCamera:
         except Exception as e:
             log(f"head camera: cannot render here ({e}): no pictures are sent to the board")
             return
-        h, c, seq, due, told = self.header, None, 0, time.monotonic(), 0.
-        topic = struct.pack("<H", len(self.TOPIC)) + self.TOPIC
+        due = time.monotonic()
         while True:
             due += 1 / self.HZ
             wait = due - time.monotonic()
@@ -945,52 +955,246 @@ class HeadCamera:
                 time.sleep(wait)
             elif wait < -0.5:
                 due = time.monotonic()
+            taken = time.time_ns()
+            with self.body.lock:
+                d.qpos[:] = self.body.d.qpos
+                if m.nmocap:
+                    d.mocap_pos[:], d.mocap_quat[:] = self.body.d.mocap_pos, self.body.d.mocap_quat
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_camlight(m, d)
+            r.update_scene(d, camera=cam)
+            self.give(r.render(), taken)
+
+    def give(self, rgb, taken):
+        """One picture (rgb, H x W x 3) of the body as it was at `taken` (this machine's clock, ns), to the board."""
+        import cv2
+        W, H, h = self.W, self.H, self.header
+        if h is None:
+            return
+        topic = struct.pack("<H", len(self.TOPIC)) + self.TOPIC
+        with self.lock:
             try:
-                if c is None:
-                    c = boardsock.stream(self.bus)
+                if self.c is None:
+                    if time.monotonic() < self.retry:        # the socket was not there a moment ago: this picture is let go
+                        return
+                    self.retry = time.monotonic() + 0.5
+                    self.c = boardsock.stream(self.bus)
                     log(f"head camera: {W} x {H} NV12, {self.HZ} a second, to the board's bus end")
-                taken = time.time_ns()
-                with self.body.lock:
-                    d.qpos[:] = self.body.d.qpos
-                    if m.nmocap:
-                        d.mocap_pos[:], d.mocap_quat[:] = self.body.d.mocap_pos, self.body.d.mocap_quat
-                mujoco.mj_kinematics(m, d)
-                mujoco.mj_camlight(m, d)
-                r.update_scene(d, camera=cam)
-                i420 = cv2.cvtColor(r.render(), cv2.COLOR_RGB2YUV_I420)
+                i420 = cv2.cvtColor(rgb, cv2.COLOR_RGB2YUV_I420)
                 pic = np.empty(W * H * 3 // 2, np.uint8)
                 pic[:W * H] = i420[:H].reshape(-1)
                 q = W * H // 4
                 pic[W * H::2], pic[W * H + 1::2] = i420[H:].reshape(-1)[:q], i420[H:].reshape(-1)[q:]
-                offset = self.offset
+                offset, seq = self.offset, self.seq
                 struct.pack_into("<I", h, 12, seq % 8)
                 h[122] = 9 + seq % 8
-                struct.pack_into("<II", h, 34, seq, (time.time_ns() - taken) // 1000)
+                struct.pack_into("<II", h, 34, seq, min(0xffffffff, max(0, (time.time_ns() - taken) // 1000)))
                 struct.pack_into("<Q", h, 42, taken - offset if offset is not None else 0)
                 struct.pack_into("<HHBBH", h, 98, W, H, 3 if offset is not None else 0, 1 if offset is not None else 0,
                                  min(65534, max(1, -(-self.spread // 1000))))
-                seq += 1
-                c.sendall(struct.pack("<IB", 1 + len(topic) + len(h) + pic.size, 1) + topic + h)
-                c.sendall(pic)
+                self.seq += 1
+                self.c.sendall(struct.pack("<IB", 1 + len(topic) + len(h) + pic.size, 1) + topic + h)
+                self.c.sendall(pic)
                 self.sent += 1
-                if time.monotonic() - told >= 60:
-                    told = time.monotonic()
-                    log(f"head camera: {self.sent} pictures sent; last took {(time.time_ns() - taken) / 1e6:.1f} ms; board time "
+                if time.monotonic() - self.told >= 60:
+                    self.told = time.monotonic()
+                    log(f"head camera: {self.sent} pictures sent; last was {(time.time_ns() - taken) / 1e6:.1f} ms old; board time "
                         + ("not heard yet (pictures go untimed)" if offset is None else
                            f"is this Mac's less {offset / 1e9:.6f} s (spread {self.spread / 1e3:.0f} us)"))
             except OSError:
-                if c is not None:
-                    c.close()
+                if self.c is not None:
+                    self.c.close()
                     log("head camera: the board's bus end is gone; trying again")
-                c = None
-                time.sleep(0.5)
+                self.c = None
+
+
+class StereoPair:
+    """The body's two front cameras, as pictures, for the emulator's camera input (its ISP model's output planes).
+
+    On the robot the X5 has a stereo pair at the front of the body; md_camera gives their pictures to md_pnl
+    (/data/percept/image_l, image_r), whose network on the BPU makes the disparity the firmware's depth comes from.
+    In the emulator those two pictures were one flat value. Here they are what the sim's cameras see: the model's
+    camera "depth_front" is the left one, the right one is the same camera BASELINE to its right. Both are rendered
+    grey, W x H, HZ a second, and sent to the emulator on run/stereo.sock as
+    [u32 length][u8 1][u16 width][u16 height][u64 this machine's clock, ns, when the body was read]
+    [width x height bytes, left, row by row from the top][the same, right].
+    Pictures only: what is computed from them is the board's.
+    ASSUMED, not read from the board: a pinhole camera with the field of view the model gives "depth_front" (the
+    rectified one, fx 255 px at 640 wide), not the real lens and its distortion, which the board's calibration
+    (camchain) describes and md_pnl's rectifier undoes; and BASELINE from md_pnl's log line "bl: 0.0601m"."""
+    W, H, HZ, BASELINE = 640, 480, 30, 0.0601
+
+    def __init__(self, m, body, x5emu, render=True):
+        """render: as HeadCamera's."""
+        self.m, self.body, self.path, self.sent = m, body, os.path.join(x5emu, "run", "stereo.sock"), 0
+        self.c, self.told, self.lock, self.retry = None, 0., threading.Lock(), 0.
+        if render:
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        import cv2
+        m, W, H = self.m, self.W, self.H
+        cam = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "depth_front")
+        if cam < 0:
+            raise RuntimeError("stereo pair: the model has no camera 'depth_front'")
+        r, d = mujoco.Renderer(m, H, W), mujoco.MjData(m)
+        due = time.monotonic()
+        while True:
+            due += 1 / self.HZ
+            wait = due - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -0.5:
+                due = time.monotonic()
+            taken = time.time_ns()
+            with self.body.lock:
+                d.qpos[:] = self.body.d.qpos
+                if m.nmocap:
+                    d.mocap_pos[:], d.mocap_quat[:] = self.body.d.mocap_pos, self.body.d.mocap_quat
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_camlight(m, d)
+            r.update_scene(d, camera=cam)
+            left = cv2.cvtColor(r.render(), cv2.COLOR_RGB2GRAY)
+            d.cam_xpos[cam] += d.cam_xmat[cam].reshape(3, 3)[:, 0] * self.BASELINE     # the right eye: to its right
+            r.update_scene(d, camera=cam)
+            self.give(left, cv2.cvtColor(r.render(), cv2.COLOR_RGB2GRAY), taken)
+
+    def give(self, left, right, taken):
+        """One pair (grey, H x W each) of the body as it was at `taken` (this machine's clock, ns), to the emulator."""
+        W, H = self.W, self.H
+        with self.lock:
+            try:
+                if self.c is None:
+                    if time.monotonic() < self.retry:        # the socket was not there a moment ago: this pair is let go
+                        return
+                    self.retry = time.monotonic() + 0.5
+                    self.c = boardsock.stream(self.path)
+                    log(f"stereo pair: {W} x {H} grey, {self.HZ} a second, to the emulator's camera input")
+                self.c.sendall(struct.pack("<IBHHQ", 13 + 2 * W * H, 1, W, H, taken) + left.tobytes() + right.tobytes())
+                self.sent += 1
+                if time.monotonic() - self.told >= 60:
+                    self.told = time.monotonic()
+                    log(f"stereo pair: {self.sent} pairs sent; last was {(time.time_ns() - taken) / 1e6:.1f} ms old")
+            except OSError:
+                if self.c is not None:
+                    self.c.close()
+                    log("stereo pair: the emulator's camera input socket is gone; trying again")
+                self.c = None
+
+
+class Joints:
+    """The body behind the board's motor controllers, when those are beside the board and not in this process
+    (x5emu lab/robot/devices.py, which has the record formats): the motors' torques come in, the joints' states go back.
+    Nothing the board waits for is here. The clock line's command moves the body on by its dt, as it did when the
+    line was served here; while no command comes the body goes on in real time by itself."""
+    TO_BODY, FROM_BODY = struct.Struct("<BBd7dB"), struct.Struct("<BI21d")
+
+    def __init__(self, body, x5emu, booted):
+        self.body, self.path, self.booted = body, os.path.join(x5emu, "run", "joints.sock"), booted
+        self.c, self.wlock, self.clock_t, self.clock_lock = None, threading.Lock(), None, threading.Lock()
+        self.ahead = 0.                              # s the body has gone on by itself, not yet told of by the board
+        threading.Thread(target=_interactive(self.run), daemon=True).start()
+        threading.Thread(target=_interactive(self.alone), daemon=True).start()
+
+    def give(self):
+        c, b = self.c, self.body
+        if c is None:
+            return
+        snap = b.snap
+        try:
+            with self.wlock:
+                c.sendall(self.FROM_BODY.pack(2, b.ticks & 0xffffffff, *[x for n in JOINTS for x in snap[n]]))
+        except OSError:
+            pass
+
+    def run(self):
+        b, size = self.body, self.TO_BODY.size
+        while True:
+            try:
+                c = boardsock.stream(self.path)
+            except OSError:
+                time.sleep(1)
+                continue
+            self.c = c
+            log("joints: attached to the board's motor controllers")
+            self.give()                              # where the joints are now: the controllers' first readings
+            buf = bytearray()
+            while True:
+                try:
+                    d = c.recv(65536)
+                except OSError:
+                    d = b""
+                if not d:
+                    break
+                buf += d
+                while buf:
+                    if buf[0] == 3:
+                        del buf[:1]
+                        self.booted()
+                        continue
+                    if len(buf) < size:
+                        break
+                    r = self.TO_BODY.unpack_from(buf)
+                    del buf[:size]
+                    for i, n in enumerate(JOINTS):
+                        b.cmd[n] = r[3 + i]
+                    b.damp = {n for i, n in enumerate(JOINTS) if r[10] >> i & 1}
+                    if r[1]:
+                        # r[2] is all the board's time since its last record. What the body already moved through
+                        # by itself while that record was on its way (alone) is not moved through a second time.
+                        with self.clock_lock:
+                            self.clock_t = time.monotonic()
+                            took = min(self.ahead, r[2])
+                            self.ahead -= took
+                            if r[2] - took > 0:
+                                b.tick(r[2] - took)
+                        self.give()
+            self.c = None
+            c.close()
+            log("joints: the board's motor controllers are gone; trying again")
+            time.sleep(1)
+
+    def alone(self):
+        """No command for 20 ms: the body is not stopped because the board has; it goes on in real time."""
+        while True:
+            time.sleep(0.005)
+            now = time.monotonic()
+            moved = False
+            with self.clock_lock:
+                if self.clock_t is None:
+                    self.clock_t = now
+                elif now - self.clock_t > 0.02:
+                    self.body.tick(now - self.clock_t, control=False)
+                    self.ahead += now - self.clock_t
+                    self.clock_t = now
+                    moved = True
+            if moved:
+                self.give()
+
+
+class Hands:
+    """A person's hands on the robot's remote and battery button, when those are beside the board (x5emu
+    lab/robot/devices.py, which lists the words): each is said as a datagram to the device's socket."""
+
+    def __init__(self, x5emu):
+        self.run, self.socks = os.path.join(x5emu, "run"), {}
+
+    def say(self, name, text):
+        path = os.path.join(self.run, name)
+        try:
+            if name not in self.socks:
+                self.socks[name] = boardsock.datagram(path)
+            port = boardsock.port(path)              # the devices are on the board's machine, as its sockets are
+            self.socks[name].sendto(text.encode(), path if port is None else (os.environ.get("X5_HOST") or "127.0.0.1", port))
+        except OSError:
+            pass                                     # the device is not there: a hand on nothing
 
 
 class LocalLink:
     """The board's motor lines, PMU and remote, served from this process; body = the robot's state for the viewer.
     Run in a process of its own by BoardLink."""
 
-    def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
+    def __init__(self, model, start, x5emu=None, dt=0.001, clock=3, pictures_here=True):
         import collections, beni_sim
         x5emu = x5emu or os.environ.get("BENI_X5EMU", str(Path.home() / "Developer/beni-re/x5emu"))
         import v1core, v1dfu
@@ -1012,8 +1216,16 @@ class LocalLink:
         pkg = v1dfu.index_package()
         battery = v1dfu.BatteryOta(0x19, lambda s: self.note(f"[ttyS6] {s}"), pkg)
         by_port = {int(pnc["serial_ports"][k].rsplit("ttyS", 1)[1]): j for k, j in LINES.items()}
-        self.lines = [Line(p, by_port.get(p, ()), self.b, x5emu, v1core, pkg, battery if p == 6 else None)
-                      for p in (2, 3, 4, 6, 7)]
+        # BENI_JOINTS=1: the robot's own devices (motor controllers, PMU, UWB module, remote) are not here but beside
+        # the board (x5emu lab/robot/devices.py). This process is then only the body behind the motors (Joints) and a
+        # person's hands on the remote and the battery button (Hands); none of the board's lines is opened from here.
+        behind = os.environ.get("BENI_JOINTS") == "1"
+        self.lines = [] if behind else [Line(p, by_port.get(p, ()), self.b, x5emu, v1core, pkg, battery if p == 6 else None)
+                                        for p in (2, 3, 4, 6, 7)]
+        self.hands = None
+        if behind:
+            self.joints = Joints(self.b, x5emu, lambda: self.set_down(start))
+            self.hands = Hands(x5emu)
         # The lines share this interpreter with the publisher, the eye and speaker streams and the pipe to the
         # viewer. CPython lets a running thread keep the interpreter for 5 ms before a waiting one may take it: four
         # control periods (1.25 ms) during which a line could not answer. 100 us bounds that wait under a period.
@@ -1028,11 +1240,18 @@ class LocalLink:
         self.rc = (0, 0, 0)          # the remote's sticks (ch0, ch1 percent) and flags, from the viewer's keyboard
         self.rc_at = 0.              # when the viewer last sent them (it sends them at least every RC_EVERY s)
         # the remote's 20 ms reports: md_sys raises RcLost when they stop, so at the lines' priority as well
-        threading.Thread(target=_interactive(self._remote), daemon=True).start()
+        if not behind:
+            threading.Thread(target=_interactive(self._remote), daemon=True).start()
         self.eyes = None             # the latest 14 (r, g, b) from SPI5, when the board offers run/spi5.sock
         threading.Thread(target=self._eyes, args=(os.path.join(x5emu, "run/spi5.sock"),), daemon=True).start()
         self.run = os.path.join(x5emu, "run")
-        self.camera = HeadCamera(m, self.b, x5emu)
+        # pictures_here: rendered in this process. Otherwise made on another machine's graphics card and handed in
+        # (PictureGate, started by host()).
+        self.model_file = str(model)
+        self.camera = HeadCamera(m, self.b, x5emu, render=pictures_here)
+        # The stereo pair is off unless BENI_STEREO=1 asks for it by name: it needs the emulator's stereo.sock, and
+        # 60 renders a second in this process have never been measured against the motor lines.
+        self.stereo = StereoPair(m, self.b, x5emu, render=pictures_here) if os.environ.get("BENI_STEREO") == "1" or not pictures_here else None
         threading.Thread(target=self._speaker, args=(os.path.join(x5emu, "run/i2s0.sock"),), daemon=True).start()
 
     def set_down(self, start):
@@ -1107,9 +1326,9 @@ class LocalLink:
         to the Mac's speaker through sox, turned down by SPEAKER_DB (see there). Played as it arrives: nothing here
         decodes or buffers it."""
         import shutil, subprocess
-        play = shutil.which("play")
+        play = shutil.which("sox" if sys.platform == "win32" else "play")
         if not play:
-            self.note("[i2s0] no sox 'play': board audio not played")
+            self.note("[i2s0] no sox on this machine: board audio not played, and nothing hears the speaker")
             return
         while True:
             try:
@@ -1403,15 +1622,121 @@ def _serve(model, start, x5emu, clock, conn):
     _every_thread_first()                  # before any thread of this process is started
     L = LocalLink(model, start, x5emu, clock=clock)
     threading.Thread(target=_wire, daemon=True).start()
+    _attend(L, conn)
+
+
+LINK_PORT, PICTURE_PORT = 51170, 51171      # TCP, on the machine that draws (the PC): see host()
+
+
+def link_key(x5emu):
+    """The secret the two machines show each other on those ports: x5emu run/link.key, made here the first time and
+    kept; the drawing machine has a copy of the file (BENI_LINK_KEY names it there)."""
+    path = os.path.join(x5emu, "run", "link.key")
+    if not os.path.exists(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(os.urandom(32).hex().encode())
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def at_once(conn):
+    """Make a multiprocessing connection over TCP send each message when it is written. Left as it comes, the system
+    holds a small write back until the one before it is acknowledged (Nagle), and a Connection writes a message as
+    a length and then its bytes: measured between the two machines, 2 pictures a second arrived where 30 were sent
+    for, each 5 s after its state."""
+    s = socket.socket(fileno=conn.fileno()) if sys.platform == "win32" else socket.fromfd(conn.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if sys.platform == "win32":
+        s.detach()                       # the handle is the connection's own: not closed here
+    else:
+        s.close()                        # a duplicate of it: the option is the socket's, and stays
+    return conn
+
+
+def _call(address, key, what):
+    """Connect to the drawing machine's port, trying again every second until it answers."""
+    from multiprocessing.connection import Client
+    from multiprocessing import AuthenticationError
+    told = False
+    while True:
+        try:
+            return at_once(Client(address, authkey=key))
+        except AuthenticationError:
+            raise RuntimeError(f"{what} at {address[0]}:{address[1]}: it does not have this link's key (run/link.key)")
+        except OSError as e:
+            if not told:
+                log(f"{what}: nothing answers at {address[0]}:{address[1]} yet ({e}); trying every second")
+                told = True
+            time.sleep(1)
+
+
+def host(model, start, x5emu, drawer, clock=3):
+    """The board link by itself, with no viewer of its own: the machine the board runs on keeps the motor lines, the
+    body's physics, the IMU stream and the remote (everything the board waits for inside its 1.25 ms period), and
+    another machine, `drawer`, does the drawing. This link connects to two TCP ports on that machine, directly over
+    the local network (an ssh forward in between was a bottleneck), and connects again whenever one goes away:
+      LINK_PORT     its viewer (BoardLink with BENI_BOARD_LINK=listen): the same messages a viewer's own link
+                    process exchanges with it (_attend).
+      PICTURE_PORT  its picture maker (board_pictures.py): PictureGate.
+    The body is this process's; a viewer or picture maker that is slow, late or gone costs pictures, not the board."""
+    _every_thread_first()
+    key = link_key(x5emu)
+    L = LocalLink(model, start, x5emu, clock=clock, pictures_here=False)
+    threading.Thread(target=_wire, daemon=True).start()
+    PictureGate(L, key, drawer)
+    log(f"board link: by itself; its viewer and picture maker are on {drawer} (ports {LINK_PORT}, {PICTURE_PORT})")
+    while True:
+        conn = _call((drawer, LINK_PORT), key, "viewer")
+        log("board link: the viewer is attached")
+        try:
+            conn.send({"model": model_mark(L.b.m)})
+            _attend(L, conn)
+        except (OSError, EOFError, ValueError):
+            pass
+        conn.close()
+        log("board link: the viewer has left; the link goes on")
+        time.sleep(1)
+
+
+def model_mark(m):
+    """What two copies of the scene's model must agree in to be the same model for the link and a viewer."""
+    return (int(m.nq), int(m.nv), int(m.nbody), int(m.ngeom), int(m.nmocap), int(m.ncam))
+
+
+def _attend(L, conn):
+    """Serve one viewer on `conn` until it leaves: its sticks, keys, pushes and placements in, the body's state, the
+    lines' figures and the log out."""
     eyes = None
     pushed = Push(L.b.d)                   # a hand on the robot, from the viewer (Option + drag)
     box = Outbox(conn)                     # what goes to the viewer: sent by a thread of its own (see Outbox)
     while True:
         pushed.tick(time.monotonic())
-        while conn.poll():
-            m = conn.recv()
+        try:
+            waiting = conn.poll()
+        except (OSError, EOFError):
+            return
+        while waiting:
+            try:
+                m = conn.recv()
+            except (OSError, EOFError):
+                return
             if m[0] == "place":
                 L.b.place(m[1], m[2])
+            elif L.hands is not None and m[0] in ("rc", "press", "level", "move", "stop", "battery"):
+                h = L.hands
+                if m[0] == "rc":
+                    h.say("remote.sock", "sticks %d %d %d" % tuple(m[1]))
+                elif m[0] == "press":
+                    h.say("remote.sock", "press %d %s" % (m[1], m[2]))
+                elif m[0] == "level":
+                    h.say("remote.sock", "level %d %d" % (m[1], m[2]))
+                elif m[0] == "move":
+                    h.say("remote.sock", "move %d %d %s" % (m[1], m[2], m[3]))
+                elif m[0] == "stop":
+                    h.say("remote.sock", "stop")
+                else:
+                    h.say("button.sock", "%d" % round(m[1] * 1000))
             elif m[0] == "rc":
                 L.rc, L.rc_at = m[1], time.monotonic()
             elif m[0] == "press":
@@ -1430,7 +1755,13 @@ def _serve(model, start, x5emu, clock, conn):
                 for ln in L.lines:
                     if ln.button is not None:
                         ln.hold_button(m[1])
+            elif m[0] == "app_stand":
+                _app_stand(L, m[1])
             elif m[0] == "close":
+                return
+            try:
+                waiting = conn.poll()
+            except (OSError, EOFError):
                 return
         time.sleep(1 / 60)
         with L.fresh_lock:
@@ -1442,6 +1773,97 @@ def _serve(model, start, x5emu, clock, conn):
             eyes = out["eyes"] = L.eyes
         if not box.put(out):
             return
+
+
+_stand_tool = [None]
+
+
+def _app_stand(L, hold):
+    """The viewer's Stand, asked from another machine: the app's stand request is made here, where the board and
+    its Wi-Fi are (x5emu lab/applink.py --stand, as beni_view.app_stand runs it beside a local board). One at a time;
+    the tool's lines go to the link's log, which the viewer shows."""
+    import subprocess
+    p = _stand_tool[0]
+    if p is not None and p.poll() is None:
+        L.note("[applink] stand: the app link is already open")
+        return
+    x5emu = os.path.dirname(L.run)
+    p = _stand_tool[0] = subprocess.Popen(["python3", "-u", os.path.join(x5emu, "lab", "applink.py"), "--stand", "--hold", str(hold)],
+                                          cwd=x5emu, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    L.note("[applink] stand: app stand request over Wi-Fi (applink --stand)")
+
+    def relay():
+        for line in p.stdout:
+            L.note("[applink] " + line.rstrip())
+        L.note(f"[applink] exited {p.wait()}")
+    threading.Thread(target=relay, daemon=True).start()
+
+
+class PictureGate:
+    """The board link's end of the pictures made on another machine (host()). It connects to the picture maker
+    (board_pictures.py, on the PC's graphics card) at PICTURE_PORT, which is given, once, the scene's model as this link has it (the
+    .mjb file's bytes), then the body's state STATE_HZ times a second: ("state", this machine's clock in ns, qpos,
+    mocap positions, mocap quaternions). It answers with pictures of states it was sent, each with that state's own
+    time: ("head", ns, JPEG of the 960 x 720 picture) and ("stereo", ns, JPEG left, JPEG right, grey 640 x 480).
+    They are decoded here and given to the board as the cameras' pictures, with the time the body was in that state,
+    however late they arrive. A state the maker never pictures is a picture the board does not get; nothing here
+    makes one up. JPEG: about 33 MB/s of raw pictures would not fit the Wi-Fi between the two machines."""
+    STATE_HZ = 30
+
+    def __init__(self, L, key, drawer):
+        self.L, self.key, self.drawer = L, key, drawer
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        import cv2
+        L = self.L
+        while True:
+            conn = _call((self.drawer, PICTURE_PORT), self.key, "picture maker")
+            log("pictures: the picture maker is attached; the board's pictures come from it")
+            gone = threading.Event()
+            try:
+                with open(L.model_file, "rb") as f:
+                    conn.send(("model", f.read()))
+                threading.Thread(target=self.states, args=(conn, gone), daemon=True).start()
+                got, size, t0 = collections.Counter(), 0, time.monotonic()
+                while True:
+                    m = conn.recv()
+                    if m[0] == "head":
+                        L.camera.give(cv2.cvtColor(cv2.imdecode(np.frombuffer(m[2], np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB), m[1])
+                        size += len(m[2])
+                    elif m[0] == "stereo":
+                        L.stereo.give(cv2.imdecode(np.frombuffer(m[2], np.uint8), cv2.IMREAD_GRAYSCALE),
+                                      cv2.imdecode(np.frombuffer(m[3], np.uint8), cv2.IMREAD_GRAYSCALE), m[1])
+                        size += len(m[2]) + len(m[3])
+                    got[m[0]] += 1
+                    if time.monotonic() - t0 >= 60:
+                        dt = time.monotonic() - t0
+                        log(f"pictures: in the last {dt:.0f} s, head {got['head'] / dt:.1f} a second, stereo pairs "
+                            f"{got['stereo'] / dt:.1f} a second, {size / dt / 1e6:.2f} MB/s as JPEG; last one "
+                            f"{(time.time_ns() - m[1]) / 1e6:.0f} ms after its state")
+                        got, size, t0 = collections.Counter(), 0, time.monotonic()
+            except (OSError, EOFError):
+                pass
+            gone.set()
+            conn.close()
+            log("pictures: the picture maker has left; the board gets no pictures until it is back")
+            time.sleep(1)
+
+    def states(self, conn, gone):
+        L, due = self.L, time.monotonic()
+        while not gone.is_set():
+            due += 1 / self.STATE_HZ
+            wait = due - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            elif wait < -0.5:
+                due = time.monotonic()
+            with L.b.lock:
+                state = ("state", time.time_ns(), L.b.d.qpos.tobytes(), L.b.d.mocap_pos.tobytes(), L.b.d.mocap_quat.tobytes())
+            try:
+                conn.send(state)
+            except (OSError, EOFError, ValueError):
+                return
 
 
 class Outbox:
@@ -1490,14 +1912,25 @@ class BoardLink:
 
     def __init__(self, model, start, x5emu=None, dt=0.001, clock=3):
         import collections, multiprocessing as mp, types
-        ctx = mp.get_context("spawn")
-        # the venv's python, not the mjpython app (on Windows the venv keeps it in Scripts)
-        ctx.set_executable(str(Path(sys.prefix) / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python3")))
-        self._conn, child = ctx.Pipe()
-        self.proc = ctx.Process(target=_serve, args=(str(model), start, x5emu, clock, child), daemon=True)
-        self.proc.start()
+        self.down = None
+        if os.environ.get("BENI_BOARD_LINK") == "listen":
+            # The link runs by itself on the board's machine (host()) and connects to this viewer on LINK_PORT,
+            # showing the key in the file BENI_LINK_KEY names. The body is the link's own: `start` is not sent, and
+            # the two models must be the same scene. Until it has connected the viewer shows no robot state.
+            from multiprocessing.connection import Listener
+            with open(os.environ["BENI_LINK_KEY"], "rb") as f:
+                door = Listener(("0.0.0.0", LINK_PORT), authkey=f.read())
+            self._conn, self._door, self._mine = None, door, model_mark(mujoco.MjModel.from_binary_path(str(model)))
+            self.proc = None
+        else:
+            ctx = mp.get_context("spawn")
+            # the venv's python, not the mjpython app (on Windows the venv keeps it in Scripts)
+            ctx.set_executable(str(Path(sys.prefix) / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python3")))
+            self._conn, child = ctx.Pipe()
+            self.proc = ctx.Process(target=_serve, args=(str(model), start, x5emu, clock, child), daemon=True)
+            self.proc.start()
         self.programs = ("x5emu board: md_control and the stock firmware",)
-        self.ready, self.down, self.busy, self.body, self.eyes = False, None, False, None, None
+        self.ready, self.busy, self.body, self.eyes = False, False, None, None
         self.lines, self._rc, self._lock, self._rc_sent = [], (0, 0, 0), threading.Lock(), 0.
         # The link's log, for the viewer's bus panel: the last lines, and how many there have been in all (so a
         # reader knows which of them it has not taken yet).
@@ -1520,8 +1953,9 @@ class BoardLink:
     def send(self, m):
         try:
             with self._lock:
-                self._conn.send(m)
-        except OSError:
+                if self._conn is not None:
+                    self._conn.send(m)
+        except (OSError, ValueError):
             pass
 
     @property
@@ -1538,9 +1972,33 @@ class BoardLink:
     def _pull(self):
         ns = self._ns
         while True:
+            if self.proc is None and self._conn is None:           # the link is on the board's machine: wait for it
+                try:
+                    conn = at_once(self._door.accept())
+                    theirs = tuple(conn.recv()["model"])
+                except (OSError, EOFError) as e:
+                    print(f"board link: a caller did not get in ({type(e).__name__}: {e})", flush=True)
+                    continue
+                if theirs != self._mine:
+                    self.down = f"the board link's scene model {theirs} is not this viewer's {self._mine}"
+                    print("board link: " + self.down, flush=True)
+                    conn.close()
+                    return
+                with self._lock:
+                    self._conn = conn
+                self.down = None
+                print("board link: attached from the board's machine", flush=True)
+                if MUTED:
+                    self.send(("mute", True))
             try:
                 m = self._conn.recv()
             except (EOFError, OSError):
+                if self.proc is None:                              # it will connect again
+                    with self._lock:
+                        self._conn = None
+                    self.ready = False
+                    print("board link: the board's machine has gone; waiting for it", flush=True)
+                    continue
                 self.down = "board link process ended"
                 return
             self.body, self.ready, self.b.ticks = m["body"], m["ready"], m["ticks"]

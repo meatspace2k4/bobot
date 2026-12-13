@@ -4,7 +4,7 @@ the robot's body: each step it reports its state on the firmware's topics and mo
 command says. Nothing of Ego is decided here.
 
 VM: lima instance "eden", robot root at /opt/beni/root (see tools/sim/fw/setup.sh)."""
-import collections, json, math, os, subprocess, threading, time
+import collections, json, math, os, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 import mujoco
@@ -410,7 +410,7 @@ class BoardSource(FirmwareSource):
         self.kb.start(sim)
         if self.link is None:
             import beni_sim, board_robot
-            model = Path(os.environ.get("TMPDIR", "/tmp")) / "beni_board_model.mjb"
+            model = Path(tempfile.gettempdir()) / "beni_board_model.mjb"       # TMPDIR on the Mac, %TEMP% on Windows
             mujoco.mj_saveModel(sim.m, str(model), None)
             sim.reset(sitting=True)                  # the robot powers on folded, its body on the floor
             mujoco.mj_forward(sim.m, sim.d)
@@ -419,11 +419,19 @@ class BoardSource(FirmwareSource):
             # just above at this process's priority) must never wait for the viewer's drawing. From here the viewer
             # itself runs at a lower priority (nice 10), so a busy or stuttering window costs the picture, not the
             # robot's motor replies.
-            try:
-                if os.getpriority(os.PRIO_PROCESS, 0) < 10:
-                    os.setpriority(os.PRIO_PROCESS, 0, 10)
-            except OSError:
-                pass
+            if sys.platform == "win32":
+                import ctypes
+                k = ctypes.WinDLL("kernel32", use_last_error=True)
+                k.GetCurrentProcess.restype = ctypes.c_void_p
+                k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+                if not k.SetPriorityClass(k.GetCurrentProcess(), 0x4000):      # BELOW_NORMAL_PRIORITY_CLASS
+                    raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                try:
+                    if os.getpriority(os.PRIO_PROCESS, 0) < 10:
+                        os.setpriority(os.PRIO_PROCESS, 0, 10)
+                except OSError:
+                    pass
             self.down = None
 
     def camera(self, picture):
@@ -479,7 +487,10 @@ class BoardSource(FirmwareSource):
                 rows.append((f"ttyS{ln.port} {', '.join(sorted({n.split('_')[0] for n, _ in ln.v1.devs.values()}))}",
                              "", "V1 modules (x5emu v1core)"))
         b = L.b
-        rows.append(("body ticks", f"{b.ticks}", f"{b.ticks * L.lines[0].dt:.1f} s of md_control time"))
+        if L.lines:
+            rows.append(("body ticks", f"{b.ticks}", f"{b.ticks * L.lines[0].dt:.1f} s of md_control time"))
+        else:                                        # the lines' devices are beside the board (x5emu lab/robot/devices.py)
+            rows.append(("body ticks", f"{b.ticks}", "motor controllers, PMU and remote are beside the board"))
         return (" + ".join(L.programs) + ("" if L.ready else "  (waiting for md_control)"),
                 [("BOARD SERIAL LINES", rows)])
 

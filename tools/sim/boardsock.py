@@ -34,7 +34,9 @@ def stream(path):
         s = socket.socket(socket.AF_UNIX)
         s.connect(path)
         return s
-    s = socket.create_connection(("127.0.0.1", p))
+    # X5_HOST: the machine the board runs on, when it is not this one (x5emu lab/netsock.py offers the board's
+    # sockets on its LAN address). Unset: this machine, as before. The sim's own datagram sockets stay local.
+    s = socket.create_connection((os.environ.get("X5_HOST") or "127.0.0.1", p))
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return s
 
