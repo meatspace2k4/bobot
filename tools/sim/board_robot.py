@@ -1526,10 +1526,7 @@ class LocalLink:
                 self.ready = True
             with self.b.lock:
                 self.body = {"q": self.b.d.qpos.tolist(), "v": self.b.d.qvel.tolist(),
-                             "tq": [round(self.b.cmd[n], 4) for n in JOINTS]}
-                if self.seek is not None and self.seek.moved is not None:
-                    self.body["cutout"] = list(self.seek.moved)   # hide-and-seek: the viewer's own scene follows
-    # the bus is the board's own: the sim reaches it only through the hardware lines
+                             "tq": [round(self.b.cmd[n], 4) for n in JOINTS]}    # the bus is the board's own: the sim reaches it only through the hardware lines
     def pub(self, topic, fields):
         pass
 

@@ -174,7 +174,13 @@ def main():
             time.sleep(5)
             r = request(c, applink, "cmd/game/control_req", version=1, gameType=TREASURE_HUNT, action=START)
             say(f"app: start treasure hunt -> {r}")
-            if r and r.get("retCode") == 0:
+            if r is None:
+                # Seen: the firmware took the request and started the game ([game_control_rsp] ret=0) while no reply
+                # reached the app; the game key held again then ENDED that game ([GameCore] running -> inactive,
+                # event=Exit). So with no reply the key is not pressed again.
+                say("no reply to the start request reached the app; the game key is not pressed again")
+                break
+            if r.get("retCode") == 0:
                 break
         else:
             sys.exit("the robot did not start the game")

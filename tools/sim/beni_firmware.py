@@ -334,9 +334,6 @@ class FirmwareSource:
         b = self.link.body
         if b:
             sim.d.qpos[:], sim.d.qvel[:] = b["q"], b["v"]
-            if "cutout" in b:                    # hide-and-seek: the cutout has hidden at another place (seek.py)
-                import backrooms_scene
-                backrooms_scene.place(sim.m, sim.d, *b["cutout"])
             sim.head.q = float(sim.d.qpos[sim.jq["head_yaw_joint"]])
             sim.update_rig()
             mujoco.mj_forward(sim.m, sim.d)
@@ -463,9 +460,6 @@ class BoardSource(FirmwareSource):
         b = self.link.body
         if b:
             sim.d.qpos[:], sim.d.qvel[:] = b["q"], b["v"]
-            if "cutout" in b:                    # hide-and-seek: the cutout has hidden at another place (seek.py)
-                import backrooms_scene
-                backrooms_scene.place(sim.m, sim.d, *b["cutout"])
             sim.head.q = float(sim.d.qpos[sim.jq["head_yaw_joint"]])
             sim.update_rig()
             mujoco.mj_forward(sim.m, sim.d)

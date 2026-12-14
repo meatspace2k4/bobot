@@ -102,6 +102,7 @@ def room(xml, plan=None, seated=False, clutter=False):
 # The caveman cutout (backrooms/cutout/, from caveman_cutout_brmovie.glb: metres, standing on z 0, its picture facing
 # -y): a standing board 0.67 m wide and 1.88 m tall with its stand behind it.
 CUTOUT = HERE / "cutout"
+REACH = 0.45         # m the cutout reaches from its origin
 CLEAR = 0.6          # m of free floor around the cutout's spot (its own reach from its origin is 0.45 m)
 WAY = 0.3            # m from the walls a way through the rooms must keep, to count as one the robot can take
 MIDDLE = 0.8         # m from the walls a way keeps where the hall is wide enough for it (Floor.way)
@@ -149,16 +150,6 @@ def spots(solids, start=START):
     return g[ok]
 
 
-def place(m, d, x, y, yaw):
-    """Put the cutout at (x, y) turned yaw (rad) in a running scene. Nothing if the scene has no cutout."""
-    import mujoco
-    b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "cutout")
-    if b >= 0 and m.body_mocapid[b] >= 0:
-        k = m.body_mocapid[b]
-        d.mocap_pos[k] = (x, y, 0.)
-        d.mocap_quat[k] = (math.cos(yaw / 2), 0., 0., math.sin(yaw / 2))
-
-
 class Floor:
     """The hall's floor on the CELL grid, for the hide-and-seek game: where something can stand, and ways through."""
 
@@ -201,6 +192,22 @@ class Floor:
         ok = np.argwhere(self.inside & (self.dist >= clear))
         c = ok[np.argmin(np.hypot(self.xs[ok[:, 0]] - x, self.ys[ok[:, 1]] - y))]
         return self.at(c)
+
+    def around(self, x, y, r):
+        """This floor with something standing on it at (x, y) that reaches r m from there: a copy on which that is
+        in the way as the walls are (nothing stands or walks nearer to it than to a wall)."""
+        import copy
+        f = copy.copy(self)
+        gx, gy = np.meshgrid(self.xs, self.ys, indexing="ij")
+        f.dist = np.minimum(self.dist, np.hypot(gx - x, gy - y) - r)
+        f.inside = f.reach(f.cell(*START), WAY)
+        return f
+
+    def sees(self, a, b):
+        """Whether the straight line from a to b (x, y each) is clear on the floor grid: no cell of it in a wall."""
+        n = max(1, int(math.dist(a, b) / (CELL / 2)))
+        return all(self.dist[self.cell(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n)] > 0
+                   for k in range(n + 1))
 
     def way(self, a, b):
         """The shortest way from a to b (x, y each) through cells WAY from the walls: a list of (x, y), a first.
@@ -271,8 +278,8 @@ def cutout(wb, asset, solids):
             ET.SubElement(asset, "texture", name="co_tex_" + name, type="2d", file=str(CUTOUT / mat["texture"]))
             attr["texture"] = "co_tex_" + name
         ET.SubElement(asset, "material", **attr)
-    # mocap: the hide-and-seek game puts it somewhere else while the scene runs (place(), seek.py)
-    body = ET.SubElement(wb, "body", name="cutout", mocap="true", pos=f"{SPOT[0]:.4f} {SPOT[1]:.4f} 0",
+    # a fixed body of the scene: nothing moves it
+    body = ET.SubElement(wb, "body", name="cutout", pos=f"{SPOT[0]:.4f} {SPOT[1]:.4f} 0",
                          quat=f"{math.cos(SPOT[2] / 2):.6f} 0 0 {math.sin(SPOT[2] / 2):.6f}")
     for i, p in enumerate(c["pieces"]):
         for k, stem in enumerate((Path(p["mesh"]).stem, Path(p["mesh"]).stem + "__back")):    # drawn from both sides
