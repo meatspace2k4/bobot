@@ -88,11 +88,14 @@ def serve(conn):
         mujoco.mj_camlight(m, d)
         rs.update_scene(d, camera=front)
         left = cv2.cvtColor(rs.render(), cv2.COLOR_RGB2GRAY)
+        rs.enable_depth_rendering()                  # the left eye's distances (m along its axis), for SP.give_depth
+        depth = SP.small(rs.render())
+        rs.disable_depth_rendering()
         d.cam_xpos[front] += d.cam_xmat[front].reshape(3, 3)[:, 0] * SP.BASELINE        # the right eye: to its right
         rs.update_scene(d, camera=front)
         right = cv2.cvtColor(rs.render(), cv2.COLOR_RGB2GRAY)
         a, b = cv2.imencode(".jpg", left, jpeg)[1].tobytes(), cv2.imencode(".jpg", right, jpeg)[1].tobytes()
-        conn.send(("stereo", taken, a, b))
+        conn.send(("stereo", taken, a, b, depth.tobytes()))
         size += len(a) + len(b)
         if n % 2 == 0:
             mujoco.mj_camlight(m, d)

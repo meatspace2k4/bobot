@@ -1024,12 +1024,46 @@ class StereoPair:
     (camchain) describes and md_pnl's rectifier undoes; and BASELINE from md_pnl's log line "bl: 0.0601m"."""
     W, H, HZ, BASELINE = 640, 480, 30, 0.0601
 
-    def __init__(self, m, body, x5emu, render=True):
-        """render: as HeadCamera's."""
+    def __init__(self, m, body, x5emu, render=True, depth_only=False):
+        """render: as HeadCamera's. depth_only: no pictures, only the left eye's distances (give_depth), DEPTH_HZ a
+        second."""
         self.m, self.body, self.path, self.sent = m, body, os.path.join(x5emu, "run", "stereo.sock"), 0
         self.c, self.told, self.lock, self.retry = None, 0., threading.Lock(), 0.
         if render:
-            threading.Thread(target=self.run, daemon=True).start()
+            threading.Thread(target=self.run_depth if depth_only else self.run, daemon=True).start()
+
+    DEPTH_HZ = 10
+
+    def run_depth(self):
+        m = self.m
+        cam = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "depth_front")
+        if cam < 0:
+            raise RuntimeError("stereo pair: the model has no camera 'depth_front'")
+        r, d = mujoco.Renderer(m, self.DH, self.DW), mujoco.MjData(m)
+        r.enable_depth_rendering()
+        said = False
+        while True:
+            time.sleep(1 / self.DEPTH_HZ)
+            taken = time.time_ns()
+            with self.body.lock:
+                d.qpos[:] = self.body.d.qpos
+                if m.nmocap:
+                    d.mocap_pos[:], d.mocap_quat[:] = self.body.d.mocap_pos, self.body.d.mocap_quat
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_camlight(m, d)
+            r.update_scene(d, camera=cam)
+            with self.lock:
+                if self.c is None and time.monotonic() >= self.retry:
+                    self.retry = time.monotonic() + 0.5
+                    try:
+                        self.c = boardsock.stream(self.path)
+                    except OSError:
+                        self.c = None
+            self.give_depth(r.render().astype(np.float32), taken)
+            if self.c is not None and not said:
+                said = True
+                log(f"stereo pair: no pictures; the left eye's distances, {self.DW} x {self.DH}, {self.DEPTH_HZ} a "
+                    "second, to the emulator")
 
     def run(self):
         import cv2
@@ -1055,9 +1089,35 @@ class StereoPair:
             mujoco.mj_camlight(m, d)
             r.update_scene(d, camera=cam)
             left = cv2.cvtColor(r.render(), cv2.COLOR_RGB2GRAY)
+            r.enable_depth_rendering()
+            depth = self.small(r.render())
+            r.disable_depth_rendering()
             d.cam_xpos[cam] += d.cam_xmat[cam].reshape(3, 3)[:, 0] * self.BASELINE     # the right eye: to its right
             r.update_scene(d, camera=cam)
             self.give(left, cv2.cvtColor(r.render(), cv2.COLOR_RGB2GRAY), taken)
+            self.give_depth(depth, taken)
+
+    DW, DH = 160, 120        # the board's disparity network gives 160 x 120 (md_pnl: "in=640x480, out=160x120")
+
+    @classmethod
+    def small(cls, depth):
+        """The left eye's rendered distances (H x W, m) at the network's output size: the nearest of each 4 x 4."""
+        return depth.reshape(cls.DH, cls.H // cls.DH, cls.DW, cls.W // cls.DW).min(axis=(1, 3)).astype(np.float32)
+
+    def give_depth(self, depth, taken):
+        """The left eye's distances (DH x DW float32, m along the camera's axis) of the body as it was at `taken`, to
+        the emulator, on the pictures' connection: [u32 length][u8 2][u16 width][u16 height][u64 ns][float32 each].
+        The board's disparity network runs on the BPU, which the emulator does not interpret; the emulator fills that
+        network's output from these distances (x5_lz110.c, "Executing the tasks")."""
+        with self.lock:
+            if self.c is None:
+                return
+            try:
+                self.c.sendall(struct.pack("<IBHHQ", 13 + 4 * self.DW * self.DH, 2, self.DW, self.DH, taken)
+                               + np.ascontiguousarray(depth, "<f4").tobytes())
+            except OSError:
+                self.c.close()
+                self.c = None
 
     def give(self, left, right, taken):
         """One pair (grey, H x W each) of the body as it was at `taken` (this machine's clock, ns), to the emulator."""
@@ -1249,9 +1309,15 @@ class LocalLink:
         # (PictureGate, started by host()).
         self.model_file = str(model)
         self.camera = HeadCamera(m, self.b, x5emu, render=pictures_here)
+        self.seek = None
+        if mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "cutout") >= 0:     # the backrooms: hide-and-seek (seek.py)
+            import seek
+            self.seek = seek.Seek(self, x5emu, note=log)
         # The stereo pair is off unless BENI_STEREO=1 asks for it by name: it needs the emulator's stereo.sock, and
         # 60 renders a second in this process have never been measured against the motor lines.
-        self.stereo = StereoPair(m, self.b, x5emu, render=pictures_here) if os.environ.get("BENI_STEREO") == "1" or not pictures_here else None
+        # Without it only the left eye's distances go (10 small renders a second): the firmware's depth comes from them.
+        self.stereo = StereoPair(m, self.b, x5emu, render=pictures_here,
+                                 depth_only=pictures_here and os.environ.get("BENI_STEREO") != "1")
         threading.Thread(target=self._speaker, args=(os.path.join(x5emu, "run/i2s0.sock"),), daemon=True).start()
 
     def set_down(self, start):
@@ -1461,7 +1527,6 @@ class LocalLink:
             with self.b.lock:
                 self.body = {"q": self.b.d.qpos.tolist(), "v": self.b.d.qvel.tolist(),
                              "tq": [round(self.b.cmd[n], 4) for n in JOINTS]}
-
     # the bus is the board's own: the sim reaches it only through the hardware lines
     def pub(self, topic, fields):
         pass
@@ -1841,6 +1906,8 @@ class PictureGate:
                         L.stereo.give(cv2.imdecode(np.frombuffer(m[2], np.uint8), cv2.IMREAD_GRAYSCALE),
                                       cv2.imdecode(np.frombuffer(m[3], np.uint8), cv2.IMREAD_GRAYSCALE), m[1])
                         size += len(m[2]) + len(m[3])
+                        if len(m) > 4:
+                            L.stereo.give_depth(np.frombuffer(m[4], np.float32).reshape(StereoPair.DH, StereoPair.DW), m[1])
                     got[m[0]] += 1
                     if time.monotonic() - t0 >= 60:
                         dt = time.monotonic() - t0

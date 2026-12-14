@@ -5,6 +5,7 @@ backrooms/ holds the blend file's meshes, one OBJ per object and material in the
 through the blend's view transform), and scene.json: each piece's material, and the wall meshes' separate pieces
 (solids) as vertex lists. The bench floor plane stays as the ground the robot stands on, not drawn; the bench's blocks
 are taken out. The walls the robot meets are the wall meshes themselves, a mesh per piece."""
+import hashlib
 import json
 import math
 import random
@@ -65,7 +66,10 @@ def room(xml, plan=None, seated=False, clutter=False):
     for name, mat in s["materials"].items():
         attr = dict(name="br_" + name, specular="0", shininess="0")
         if "texture" in mat:
-            tex = "br_tex_" + Path(mat["texture"]).stem
+            # One texture per picture, not per file: the five Walls_lit_*.png (one per wall material) are the same
+            # picture, 2048 x 2049, and each was loaded as a texture of its own, in the model and again in every
+            # renderer the sim has (the viewer, the inset, the board's cameras). The sim held 3.4 GB.
+            tex = "br_tex_" + hashlib.md5((HERE / mat["texture"]).read_bytes()).hexdigest()[:12]
             if asset.find(f'texture[@name="{tex}"]') is None:
                 ET.SubElement(asset, "texture", name=tex, type="2d", file=str(HERE / mat["texture"]))
             attr["texture"] = tex
@@ -100,6 +104,7 @@ def room(xml, plan=None, seated=False, clutter=False):
 CUTOUT = HERE / "cutout"
 CLEAR = 0.6          # m of free floor around the cutout's spot (its own reach from its origin is 0.45 m)
 WAY = 0.3            # m from the walls a way through the rooms must keep, to count as one the robot can take
+MIDDLE = 0.8         # m from the walls a way keeps where the hall is wide enough for it (Floor.way)
 AWAY = 1.5           # m from the robot's start, at least
 CORNER = 0.5         # m: walls this little further off than the nearest one make a corner with it
 CELL = 0.1          # m, the grid the floor is searched on
@@ -144,6 +149,91 @@ def spots(solids, start=START):
     return g[ok]
 
 
+def place(m, d, x, y, yaw):
+    """Put the cutout at (x, y) turned yaw (rad) in a running scene. Nothing if the scene has no cutout."""
+    import mujoco
+    b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "cutout")
+    if b >= 0 and m.body_mocapid[b] >= 0:
+        k = m.body_mocapid[b]
+        d.mocap_pos[k] = (x, y, 0.)
+        d.mocap_quat[k] = (math.cos(yaw / 2), 0., 0., math.sin(yaw / 2))
+
+
+class Floor:
+    """The hall's floor on the CELL grid, for the hide-and-seek game: where something can stand, and ways through."""
+
+    def __init__(self, solids=None):
+        if solids is None:
+            solids = json.loads((HERE / "scene.json").read_text())["solids"]
+        polys = [hull(np.array(s["vertex"]).reshape(-1, 3)[:, :2]) for s in solids]
+        self.lo = np.min([p.min(0) for p in polys], 0)
+        hi = np.max([p.max(0) for p in polys], 0)
+        self.xs, self.ys = np.arange(self.lo[0], hi[0], CELL), np.arange(self.lo[1], hi[1], CELL)
+        g = np.stack(np.meshgrid(self.xs, self.ys, indexing="ij"), -1)
+        self.dist = np.full(g.shape[:2], np.inf)     # to the nearest wall's footprint, as in spots()
+        for p in polys:
+            e = np.roll(p, -1, 0) - p
+            out = np.stack([e[:, 1], -e[:, 0]], 1) / np.linalg.norm(e, axis=1)[:, None]
+            self.dist = np.minimum(self.dist, ((g[:, :, None, :] - p) * out).sum(-1).max(-1))
+        self.inside = self.reach(self.cell(*START), WAY)
+
+    def cell(self, x, y):
+        return (int(np.clip(round((x - self.lo[0]) / CELL), 0, len(self.xs) - 1)),
+                int(np.clip(round((y - self.lo[1]) / CELL), 0, len(self.ys) - 1)))
+
+    def at(self, c):
+        return float(self.xs[c[0]]), float(self.ys[c[1]])
+
+    def reach(self, c0, keep):
+        """The cells that can be walked to from c0 keeping `keep` m from the walls."""
+        seen, todo = np.zeros(self.dist.shape, bool), [c0]
+        seen[c0] = True
+        while todo:
+            i, k = todo.pop()
+            for a, b in ((i + 1, k), (i - 1, k), (i, k + 1), (i, k - 1)):
+                if 0 <= a < len(self.xs) and 0 <= b < len(self.ys) and not seen[a, b] and self.dist[a, b] >= keep:
+                    seen[a, b] = True
+                    todo.append((a, b))
+        return seen
+
+    def near(self, x, y, clear=CLEAR):
+        """The place nearest (x, y) that is inside the hall, can be walked to, and has `clear` m of free floor."""
+        ok = np.argwhere(self.inside & (self.dist >= clear))
+        c = ok[np.argmin(np.hypot(self.xs[ok[:, 0]] - x, self.ys[ok[:, 1]] - y))]
+        return self.at(c)
+
+    def way(self, a, b):
+        """The shortest way from a to b (x, y each) through cells WAY from the walls: a list of (x, y), a first.
+        Ends where it comes nearest b if b itself cannot be walked to. Cells nearer the walls cost more."""
+        import heapq
+        ok = self.dist >= WAY
+        s, g = self.cell(*a), self.cell(*b)
+        if not ok[s]:                                # standing nearer a wall than a way keeps: start from the nearest
+            free = np.argwhere(ok)
+            s = tuple(free[np.argmin(np.hypot(free[:, 0] - s[0], free[:, 1] - s[1]))])
+        best, came, heap, end = {s: 0.}, {}, [(0., s)], s
+        while heap:
+            f, c = heapq.heappop(heap)
+            if math.hypot(c[0] - g[0], c[1] - g[1]) < math.hypot(end[0] - g[0], end[1] - g[1]):
+                end = c
+            if c == g:
+                break
+            for di, dk in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                n = (c[0] + di, c[1] + dk)
+                if not (0 <= n[0] < len(self.xs) and 0 <= n[1] < len(self.ys)) or not ok[n]:
+                    continue
+                # the middle of a corridor is much the cheaper: the robot follows the way with some error and cuts
+                # its corners, and a way along a wall puts it into the wall
+                cost = best[c] + math.hypot(di, dk) * (1. + max(0., MIDDLE - self.dist[n]) * 30.)
+                if cost < best.get(n, math.inf):
+                    best[n], came[n] = cost, c
+                    heapq.heappush(heap, (cost + math.hypot(n[0] - g[0], n[1] - g[1]), n))
+        path = [end]
+        while path[-1] in came:
+            path.append(came[path[-1]])
+        return [self.at(c) for c in reversed(path)]
+
+
 def facing(solids, x, y):
     """The turn (rad about z) that faces the cutout's picture away from the wall nearest to (x, y); with more walls
     about as near (within CORNER of the nearest: a corner), away from them together, each counting by its nearness."""
@@ -181,7 +271,8 @@ def cutout(wb, asset, solids):
             ET.SubElement(asset, "texture", name="co_tex_" + name, type="2d", file=str(CUTOUT / mat["texture"]))
             attr["texture"] = "co_tex_" + name
         ET.SubElement(asset, "material", **attr)
-    body = ET.SubElement(wb, "body", name="cutout", pos=f"{SPOT[0]:.4f} {SPOT[1]:.4f} 0",
+    # mocap: the hide-and-seek game puts it somewhere else while the scene runs (place(), seek.py)
+    body = ET.SubElement(wb, "body", name="cutout", mocap="true", pos=f"{SPOT[0]:.4f} {SPOT[1]:.4f} 0",
                          quat=f"{math.cos(SPOT[2] / 2):.6f} 0 0 {math.sin(SPOT[2] / 2):.6f}")
     for i, p in enumerate(c["pieces"]):
         for k, stem in enumerate((Path(p["mesh"]).stem, Path(p["mesh"]).stem + "__back")):    # drawn from both sides
