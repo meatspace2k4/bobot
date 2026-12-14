@@ -2,12 +2,16 @@
 
 The game is the board's (md_function_v2's treasure hunt, changed by x5emu lab/game_patch.py: it takes its coin's
 place and the way to it from /tmp/coin on the board and drives the robot along that way itself). It is started as
-any game is: the remote's game key held (the viewer's console: `game 2000`), then started from the app or the remote.
+any game is: the remote's game key held, then the app's start request.
 
-While the scene runs, this watches the firmware's own game line ([COIN_DIAG], ten a second while a game runs) through
-the board's console (x5emu con.py). When a game has begun, or the robot has stopped short of the cutout, it asks the
-scene (seek.Seek.route) for the way from the robot to the cutout in the firmware's frame and writes it to /tmp/coin.
-The cutout stays where the scene put it."""
+The coin is where the cutout hides: the robot homes to the coin. The round is WON when the firmware sees the person
+and tracks it (md_pose_estimate's "[on_tracking_target_data] count=N" with N above 0): the cutout in the head
+camera's picture. Getting to the coin, or taking it, is not the win. After a win the cutout hides at another place of the hall and the
+coin goes with it: the next round.
+
+While the scene runs, this watches the firmware's game line ([COIN_DIAG], ten a second while a game runs) and its
+detector's lines through the board's console (x5emu con.py), and writes the way to the cutout to /tmp/coin: when a
+game has begun, when the cutout has hidden again, and when the robot has stopped short."""
 import re
 import struct
 import subprocess
@@ -59,8 +63,6 @@ def due(g, last, given, since_nearer, now):
         return False                                     # no game, or its first look: the next one tells
     if not given:
         return True
-    if g["alive"] < NEW and now - given > NEW + EVERY:   # a coin placed since: a new round, or the next coin
-        return True
     return now - since_nearer > STALLED and now - given > STALLED
 
 
@@ -80,40 +82,55 @@ class Game:
             return ""
 
     def give(self, g):
+        """The way from the robot to the cutout, to the game: its coin is the cutout's place."""
         pts = self.seek.route(g["robot"][0], g["robot"][1], g["yaw"] * 3.14159265 / 180)
         for line in way_file(pts):
             self.board(line)
-        self.note(f"[seek] a game runs on the board: it is given the way to the cutout, {len(pts)} points, its coin at "
-                  f"({pts[-1][0]:.2f}, {pts[-1][1]:.2f}) in its own frame (it has the robot at ({g['robot'][0]:.2f}, "
-                  f"{g['robot'][1]:.2f}), heading {g['yaw']:.0f} deg)")
+        self.note(f"[seek] the game's coin is at the cutout: {len(pts)} way points, the coin at ({pts[-1][0]:.2f}, "
+                  f"{pts[-1][1]:.2f}) in the firmware's frame")
+
+    def look(self):
+        """(the game's newest line, parsed, or None; how many of the firmware's tracking lines carry a target: the
+        person seen and tracked, md_pose_estimate's "[on_tracking_target_data] count=N" with N above 0)."""
+        out = self.board(f"tail -c 200000 {LOG} | grep -a 'COIN_DIAG' | tail -1; "
+                         f"echo SEEN $(grep -a -c 'on_tracking_target_data. count=[1-9]' {LOG})")
+        seen = re.search(r"SEEN (\d+)", out)
+        return parse(out), int(seen.group(1)) if seen else 0
 
     def run(self):
-        last, given, best, since, quiet = None, 0., None, time.time(), 0
+        last, given, best, since, quiet, seen0, won = None, 0., None, time.time(), 0, None, 0
         while True:
             time.sleep(EVERY)
             if self.seek.floor is None:
                 continue
-            g = parse(self.board(f"tail -c 200000 {LOG} | grep -a 'COIN_DIAG' | tail -1"))
+            g, seen = self.look()
             now = time.time()
             running = g is not None and last is not None and g["time"] != last["time"]
             if running:
                 quiet = 0
+                if seen0 is None:
+                    seen0 = seen                          # what the detector had reported before this round
+                hidden = False
+                if given and seen > seen0:                # the win: the firmware sees the person and tracks it
+                    won += 1
+                    straight = self.seek.way().split()[2]
+                    self.note(f"[seek] FOUND, round {won}: the firmware tracks a person ({seen - seen0} tracking "
+                              f"lines with a target), the robot {straight} m from the cutout. The cutout hides again")
+                    self.seek.hide()
+                    seen0, hidden = seen, True
                 straight = float(self.seek.way().split()[2])
                 if best is None or straight < best - 0.15:
                     best, since = straight, now
-                if due(g, last, given, since, now):
+                if hidden or due(g, last, given, since, now):
                     try:
                         self.give(g)
                     except (ValueError, IndexError, OSError) as e:
                         self.note(f"[seek] the way was not given: {type(e).__name__}: {e}")
                     given, best, since = now, None, now
-                elif g["score"] != last["score"]:
-                    self.note(f"[seek] the firmware took its coin at the cutout: score {g['score']}; the robot is "
-                              f"{straight:.2f} m from the cutout")
             else:
                 quiet += 1
                 if quiet == 4 and given:                 # the game is over: the next one is given its way anew
-                    given = 0.
+                    given, seen0 = 0., None
                     self.board("rm -f /tmp/coin /tmp/coin.new")
-                    self.note("[seek] the game on the board has ended")
+                    self.note(f"[seek] the game on the board has ended; rounds won: {won}")
             last = g or last

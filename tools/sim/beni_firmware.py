@@ -334,6 +334,9 @@ class FirmwareSource:
         b = self.link.body
         if b:
             sim.d.qpos[:], sim.d.qvel[:] = b["q"], b["v"]
+            if "cutout" in b:                    # hide-and-seek: the cutout has hidden at another place (seek.py)
+                import backrooms_scene
+                backrooms_scene.place(sim.m, sim.d, *b["cutout"])
             sim.head.q = float(sim.d.qpos[sim.jq["head_yaw_joint"]])
             sim.update_rig()
             mujoco.mj_forward(sim.m, sim.d)
@@ -460,12 +463,19 @@ class BoardSource(FirmwareSource):
         b = self.link.body
         if b:
             sim.d.qpos[:], sim.d.qvel[:] = b["q"], b["v"]
+            if "cutout" in b:                    # hide-and-seek: the cutout has hidden at another place (seek.py)
+                import backrooms_scene
+                backrooms_scene.place(sim.m, sim.d, *b["cutout"])
             sim.head.q = float(sim.d.qpos[sim.jq["head_yaw_joint"]])
             sim.update_rig()
             mujoco.mj_forward(sim.m, sim.d)
         if self.link is not None:
             import board_robot
-            pct = lambda v: max(-100, min(100, round((v - 1000) / 999 * 100)))
+            # A stick within DEAD percent of its centre is at rest: a resting stick read 2 % forward, the firmware
+            # took it for a hand on the remote ("idle sequence interrupted: reason=control input") and Ego's idle
+            # routine never ran.
+            DEAD = 5
+            pct = lambda v: (lambda p: 0 if abs(p) < DEAD else p)(max(-100, min(100, round((v - 1000) / 999 * 100))))
             # ch0 = turn (yaw stick), ch1 = forward (throttle); the flags carry the remote's jump field while the viewer
             # asks for an action (Space: a jump, for about ten of the remote's 20 ms reports, then 0 again)
             self.link.rc = (pct(ch[1]), pct(ch[0]), board_robot.jump_field(ch[4]))

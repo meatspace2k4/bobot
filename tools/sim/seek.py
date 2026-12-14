@@ -39,6 +39,7 @@ class Seek:
         self.L, self.note = link, note
         self.path = os.path.join(x5emu, "run", "seek.sock")
         self.floor, self.front, self.before = None, None, False
+        self.solids, self.moved = None, None     # moved: (x, y, yaw) once the cutout has hidden again (hide)
         threading.Thread(target=self.run, daemon=True).start()
         if game:
             import seek_game
@@ -52,11 +53,34 @@ class Seek:
         return float(q[0]), float(q[1]), math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
     def cutout(self):
-        """The cutout's place and turn (x, y, yaw) in the scene."""
-        m = self.L.b.m
+        """The cutout's place and turn (x, y, yaw) in the scene, where it hides now."""
+        m, d = self.L.b.m, self.L.b.d
         b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "cutout")
-        w, _, _, z = m.body_quat[b]
-        return float(m.body_pos[b][0]), float(m.body_pos[b][1]), 2 * math.atan2(z, w)
+        k = m.body_mocapid[b]
+        pos, quat = (d.mocap_pos[k], d.mocap_quat[k]) if k >= 0 else (m.body_pos[b], m.body_quat[b])
+        return float(pos[0]), float(pos[1]), 2 * math.atan2(quat[3], quat[0])
+
+    def hide(self, away=4.0):
+        """The cutout hides at another place of the hall: one with room for it, that can be walked to, `away` m or
+        more from the robot and from where it stood, chosen at random, turned away from its nearest wall or corner
+        as at the scene's start. `moved` then holds its place for the viewer's own scene."""
+        import json
+        import random
+        import numpy as np
+        f = self.floor
+        x, y, _ = self.pose()
+        cx, cy, _ = self.cutout()
+        ok = np.argwhere(f.inside & (f.dist >= backrooms_scene.CLEAR))
+        pts = np.stack([f.xs[ok[:, 0]], f.ys[ok[:, 1]]], 1)
+        far = (np.hypot(pts[:, 0] - x, pts[:, 1] - y) >= away) & (np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) >= away)
+        nx, ny = (float(v) for v in random.choice(pts[far] if far.any() else pts))
+        if self.solids is None:
+            self.solids = json.loads((backrooms_scene.HERE / "scene.json").read_text())["solids"]
+        turn = backrooms_scene.facing(self.solids, nx, ny)
+        with self.L.b.lock:
+            backrooms_scene.place(self.L.b.m, self.L.b.d, nx, ny, turn)
+        self.front, self.before, self.moved = None, False, (nx, ny, turn)
+        self.note(f"[seek] the cutout hides at ({nx:.2f}, {ny:.2f})")
 
     def in_firmware(self, fx, fy, fyaw):
         """The cutout's place in the firmware's frame, in which the robot is at (fx, fy) turned fyaw (rad)."""
@@ -75,6 +99,12 @@ class Seek:
         self.goal(x, y)
         pts = self.floor.way((x, y), self.front)
         pts += self.floor.way(self.front, (cx, cy))[1:] + [(cx, cy)]
+        return self.in_frame(pts, (cx, cy), fx, fy, fyaw, most, step)
+
+    def in_frame(self, pts, last, fx, fy, fyaw, most, step):
+        """Way points of the scene, thinned to `most` at `step` m or more, ending at `last`, in the firmware's frame."""
+        x, y, yaw = self.pose()
+        cx, cy = last
         total = sum(math.dist(a, b) for a, b in zip(pts, pts[1:]))
         step = max(step, total / (most - 1))
         out, gone = [], 0.

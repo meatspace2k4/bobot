@@ -36,6 +36,7 @@ def link(x, y, yaw, cutout=(2.0, -4.0), turn=0.3):
     s = seek.Seek.__new__(seek.Seek)
     s.L = types.SimpleNamespace(b=types.SimpleNamespace(m=m, d=d, lock=threading.Lock()))
     s.note, s.floor, s.front, s.before = (lambda t: None), FLOOR, None, False
+    s.solids, s.moved = None, None
     return s, m, d
 
 
@@ -202,9 +203,8 @@ class Due(unittest.TestCase):
         self.assertTrue(seek_game.due(self.line("b"), self.line("a"), 0., 100., 100.))
         self.assertFalse(seek_game.due(self.line("c"), self.line("b"), 100., 100., 103.))
 
-    def test_a_new_coin_gets_the_way_again(self):
-        self.assertTrue(seek_game.due(self.line("c", alive=2.), self.line("b"), 100., 118., 120.))
-        self.assertFalse(seek_game.due(self.line("c", alive=2.), self.line("b"), 100., 103., 103.))   # the one just given
+    def test_a_coin_the_game_places_itself_is_no_reason(self):
+        self.assertFalse(seek_game.due(self.line("c", alive=2.), self.line("b"), 100., 118., 120.))
 
     def test_a_robot_stopped_short_gets_the_way_again(self):
         self.assertTrue(seek_game.due(self.line("c"), self.line("b"), 100., 100., 120.))
@@ -244,7 +244,58 @@ class Watch(unittest.TestCase):
         want = s.in_firmware(1.0, 2.0, math.radians(45.0))               # the cutout, where the firmware has the robot
         np.testing.assert_allclose(v[:2], want, atol=1e-3)
         np.testing.assert_allclose(v[-2:], want, atol=1e-3)
-        self.assertTrue(any("given the way" in t for t in notes))
+        self.assertTrue(any("coin is at the cutout" in t for t in notes))
+
+    def test_the_win_is_the_tracker_reporting_a_person_and_the_cutout_hides_again(self):
+        spot = tuple(max(SPOTS, key=lambda p: math.dist(p, br.START)))
+        s, m, d = link(*br.START, 0.3, cutout=spot)
+        sent, notes, n, tracked = [], [], [0], [0]
+
+        def board(cmd):
+            sent.append(cmd)
+            if "COIN_DIAG" not in cmd:
+                return ""
+            n[0] += 1
+            if n[0] == 6:
+                tracked[0] = 3                                           # the firmware's tracker reports a target
+            return (f"12-14 09:00:{n[0]:02d}.000 I/X [COIN_DIAG] 距离=2.07m 方位=+11.2deg | 金币@(2.03,-0.08) "
+                    "机器人@(1.00,2.00) yaw=45.0deg | 音量=0.8 | prox=0.6 aim=0.9 得分=0 | 存活=30.0s 拾取半径=0.75m\n"
+                    f"SEEN {tracked[0]}\n")
+
+        every, seek_game.EVERY = seek_game.EVERY, 0.05
+        try:
+            seek_game.Game(s, "/nowhere", note=notes.append, board=board)
+            for _ in range(200):
+                if s.moved is not None and sum("mv -f" in c for c in sent) >= 2:
+                    break
+                time.sleep(0.05)
+        finally:
+            seek_game.EVERY = every
+        self.assertEqual(sum("FOUND" in t for t in notes), 1, notes)     # one win for one sighting, not one a look
+        self.assertIsNotNone(s.moved)
+        self.assertGreaterEqual(math.dist(s.moved[:2], spot), 4.0)
+        self.assertGreaterEqual(math.dist(s.moved[:2], br.START), 4.0)
+        c = FLOOR.cell(*s.moved[:2])
+        self.assertTrue(FLOOR.inside[c])
+        self.assertGreaterEqual(FLOOR.dist[c], br.CLEAR)
+        np.testing.assert_allclose(s.cutout()[:2], s.moved[:2], atol=1e-9)   # the scene's cutout is there now
+        self.assertEqual(sum("mv -f" in c for c in sent), 2)             # the first way, and the way to the new place
+
+    def test_no_win_before_the_way_was_given_or_without_a_sighting(self):
+        s, _, _ = link(*br.START, 0.3)
+        notes = []
+
+        def board(cmd):
+            return "SEEN 7\n" if "COIN_DIAG" in cmd else ""              # old sightings, no game running
+
+        every, seek_game.EVERY = seek_game.EVERY, 0.05
+        try:
+            seek_game.Game(s, "/nowhere", note=notes.append, board=board)
+            time.sleep(0.5)
+        finally:
+            seek_game.EVERY = every
+        self.assertFalse(any("FOUND" in t for t in notes))
+        self.assertIsNone(s.moved)
 
 
 class Route(unittest.TestCase):
